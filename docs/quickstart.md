@@ -3,12 +3,13 @@
 ## Install
 
 ```bash
-pip install "mixturekit"            # build and load
-pip install "mixturekit[train]"     # + training (trl, peft, ...)
-pip install "mixturekit[vis]"       # + routing visualizer
+pip install "mixturekit[train,vis]" # build, train routers and inspect routing
+pip install "mixturekit"            # build and load only
+pip install "mixturekit[bench]"     # + lm-evaluation-harness benchmarks
 ```
 
-Or from a clone: `pip install -e ".[train,vis]"`.
+Or from a clone: `pip install -e ".[train,vis]"`. Run `mixturekit doctor` to check your
+Python, PyTorch, transformers, device and optional-extra setup.
 
 Requirements: Python 3.10 or later, PyTorch 2.5 or later, transformers 4.52 to 5.x.
 
@@ -34,7 +35,8 @@ alpha: 0.01                      # load balancing weight
 ```
 
 ```bash
-mixturekit build moe.yaml        # writes models_merge/qwen3moe2x
+mixturekit build moe.yaml --dry-run  # validate config & estimate sizes/RAM without downloading weights
+mixturekit build moe.yaml            # writes models_merge/qwen3moe2x
 ```
 
 or in Python:
@@ -59,8 +61,10 @@ tokenizer = AutoTokenizer.from_pretrained("models_merge/qwen3moe2x")
 
 ## 3. Train the routers
 
-A fresh merge has random routers. Train them on a chat dataset (only the routers, or the
-stitch layers of BTS, are trained by default): copy
+By default a fresh merge has random routers (or set `router_init: cheap_embed` / `hidden` in
+`moe.yaml` for zero-shot prompt-guided initialization; see {doc}`configuration`). Train them
+on a chat dataset (only the routers, `shared_expert_gate`, or BTS stitch layers are trained
+by default): copy
 [`mixture_training/config_training.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/mixture_training/config_training.yaml),
 set `model_id: models_merge/qwen3moe2x`, your dataset and `output_dir: qwen3moe2x-trained`
 (see {doc}`training`), then:

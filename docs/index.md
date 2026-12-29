@@ -7,28 +7,44 @@ math, code or language fine-tunes) into a single MoE model, trains the routers t
 experts for every token, and shows which expert every token uses.
 
 ```bash
-pip install "mixturekit[vis]"
-mixturekit build examples/configs/traditional_qwen3.yaml   # merge the experts -> models_merge/qwen3moe2x
-mixturekit train my_training.yaml                          # train the routers -> e.g. qwen3moe2x-trained
-mixturekit visualize qwen3moe2x-trained                    # see which expert every token uses
+pip install "mixturekit[train,vis]"
+mixturekit build examples/configs/traditional_qwen3.yaml --dry-run  # preview sizes & RAM
+mixturekit build examples/configs/traditional_qwen3.yaml            # merge -> models_merge/qwen3moe2x
+mixturekit calibrate models_merge/qwen3moe2x --method ridge --output qwen3moe2x-cal
+# or full gradient router training: mixturekit train my_training.yaml
+mixturekit visualize qwen3moe2x-cal                                 # inspect routing & entropy
 ```
 
-- **Three ways to compose experts**: Branch-Train-MiX (BTX), Mixtral-style MoE and
-  Branch-Train-Stitch (BTS). See {doc}`methods`.
-- **Low memory merges**: the experts are read and the merged model written tensor by tensor.
-  Merging runs on a laptop; training the routers wants a GPU.
+- **Three ways to compose experts**: Branch-Train-MiX (BTX), Mixtral-style MoE (with optional
+  shared expert) and Branch-Train-Stitch (BTS). See {doc}`methods`.
+- **Low memory merges & flexible shared-weight strategies**: the experts are read and the merged
+  model written tensor by tensor with FP32 accumulation (`average`, `base`, `slerp`,
+  `task_arithmetic`, `ties`), plus optional zero-shot/deterministic `router_init`.
 - **Plain transformers models**: a merged model loads with
   `AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True)`, MixtureKit not needed,
   tested on transformers 4.52 to 5.19.
-- **Router training** with a load balancing loss, optionally with LoRA on the experts.
-- **Routing visualizer**: an app, a shareable HTML page, or inline in notebooks.
+- **Fast router calibration & full training**: calibrate routers in seconds with
+  `mixturekit calibrate` (closed-form `ridge` or `prototype` fitting) or run
+  `mixturekit train` with load balancing (`alpha`), DeepSeek-V3 auxiliary-loss-free
+  balancing (`router_bias_update_speed`), optional ST-MoE router z-loss
+  (`router_z_loss_coef`), and optional LoRA on the experts.
+- **Routing visualizer, diagnostics & expert pruning**: an app, shareable HTML, JSON/CSV
+  export, entropy/CV/dead-expert metrics, `mixturekit prune` to drop dead or underused
+  experts, plus `mixturekit inspect`, `doctor`, and `upgrade`.
 - **Hub ready**: `mixturekit push` uploads the model with a generated model card.
-- **Native export**: a traditional MoE of Llama, Mistral or Qwen3 experts becomes a Mixtral
-  or Qwen3-MoE model, ready for GGUF and llama.cpp, vLLM or MLX. See {doc}`export`.
+- **Native export**: a traditional MoE of Llama, Mistral, Qwen2, Qwen3 or Granite experts becomes
+  a native Mixtral, Qwen2-MoE, Qwen3-MoE or Granite-MoE model (`--verify` supported), ready for
+  GGUF and llama.cpp, vLLM, SGLang or MLX. See {doc}`export`.
 
 [Try it in Colab](https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/build_your_own_moe.ipynb):
-merge two Qwen3-0.6B models, train the routers and look at the routing in about 15 minutes on a free GPU.
-The [tutorial](https://huggingface.co/blog/AC-723/build-your-own-mixture-of-experts-from-two-fine-tu) explains each step.
+merge two Qwen3-0.6B models, train the routers and look at the routing in about 15 minutes on a free GPU
+(step-by-step [tutorial](https://huggingface.co/blog/AC-723/build-your-own-mixture-of-experts-from-two-fine-tu)).
+For the full end-to-end practitioner workflow (Unsloth LoRA specialists → MixtureKit TIES MoE →
+Ridge calibration → native `Qwen3MoeForCausalLM` → GGUF & Ollama), open the
+[Unsloth → MixtureKit → GGUF notebook](https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/unsloth_to_mixturekit_gguf.ipynb)
+or start from the flagship configs
+[`qwen3_3x_coder_math_chat.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen3_3x_coder_math_chat.yaml)
+and [`qwen2_shared_expert.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen2_shared_expert.yaml).
 
 ```{toctree}
 :maxdepth: 2

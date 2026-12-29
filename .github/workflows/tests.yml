@@ -6,6 +6,18 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install ruff
+      - name: Lint
+        run: ruff check MixtureKit tests
+
   tests:
     runs-on: ubuntu-latest
     strategy:
@@ -35,4 +47,32 @@ jobs:
       - name: Run the tests
         env:
           HF_HUB_OFFLINE: "1"
-        run: python -m pytest -q
+        run: python -m pytest -rs
+
+  extras:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {extra: "vis", target: "tests/test_routing.py"}
+          - {extra: "bench", target: "tests/test_benchmark.py"}
+          - {extra: "train", target: "tests/test_training.py tests/test_cli.py"}
+    name: extras [${{ matrix.extra }}]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[test,${{ matrix.extra }}]"
+      - name: Run the tests
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: python -m pytest -rs ${{ matrix.target }}

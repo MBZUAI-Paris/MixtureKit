@@ -22,7 +22,7 @@ It runs on CUDA, Apple silicon (MPS) or CPU (`--device` to choose) and shows:
 | --- | --- |
 | Main expert of every token | Each token coloured by its main expert, averaged over the layers; hover a token for its weights |
 | Expert weights per token | The weight of every expert for every token, in % |
-| Load of every expert per layer | The mean weight of each expert in each layer: a layer where one expert takes everything has collapsed routing |
+| Load of every expert per layer | The mean weight of each expert in each layer alongside routing health metrics: **mean normalized entropy** (0 = collapsed, 1 = balanced), **load imbalance CV**, and a **dead-expert warning** banner when any expert falls below 1% load |
 
 Pick layers in the sidebar to see their routing alone. The `MIXTUREKIT_MODEL` environment
 variable, when set, chooses the model and locks it: visitors cannot load another one.
@@ -41,13 +41,16 @@ Share the visualizer of your model with a public demo:
 The model is fixed by the variable because a merged model runs its own modeling code
 (`trust_remote_code`): only show models you trust.
 
-## An HTML view
+## HTML, JSON and CSV exports
 
 ```bash
-mixturekit visualize models_merge/gemmax --text "Bonjour ! صباح الخير" --html routing.html
+mixturekit visualize models_merge/gemmax --text "Bonjour ! صباح الخير" \
+    --html routing.html --json routing.json --csv routing.csv
 ```
 
-prints the share of the tokens of every expert and writes a self-contained page you can share.
+prints the share of the tokens of every expert along with routing entropy, load imbalance CV,
+and any dead-expert warnings, and writes a self-contained HTML page plus structured JSON/CSV
+exports for downstream analysis.
 
 ## In Python or a notebook
 
@@ -60,6 +63,12 @@ trace                      # displayed inline in Jupyter and Colab
 trace.dominant_experts()   # the main expert of every token
 trace.expert_share()       # the share of the tokens of every expert
 trace.layer_load()         # (layers, experts) mean weights
+trace.layer_entropy()      # per-layer normalized Shannon entropy in [0, 1]
+trace.mean_entropy()       # mean normalized entropy across layers
+trace.token_entropy()      # (tokens,) per-token normalized entropy
+trace.summary()            # structured dict: shares, loads, entropy, load_imbalance_cv, dead_experts
+trace.to_json()            # JSON with summary, per-token weights and per-layer loads
+trace.to_csv()             # RFC-4180 CSV of per-token weights and token entropy
 trace.layers               # layer -> (tokens, experts) weights
 ```
 

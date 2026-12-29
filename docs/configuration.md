@@ -10,19 +10,54 @@
 | `experts` | A list of `{expert_name, model_id}`, Hub ids or local directories; with BTS the first one is the hub |
 | `router_layers` | BTX: the projections turned into routed experts, e.g. `mlp.gate_proj`, `self_attn.q_proj` |
 | `router_layers_index` | BTX: the decoder blocks to convert, `[]` for all of them (traditional converts every block) |
-| `num_experts_per_tok` | The number of experts used for every token (top-k), 2 by default |
-| `alpha` | BTX, traditional: the weight of the load balancing loss, `0` (the default) to disable it; `0.01` is a common choice |
+| `num_experts_per_tok` | The number of experts used for every token (top-k), 2 by default (for `top_k = 1`, `norm_topk_prob` defaults to `false` so LM loss trains the routers) |
+| `alpha` | BTX, traditional: the weight of the load balancing loss, `0` (the default) to disable it; `0.01` is a common choice (requires `num_experts_per_tok < num_experts` for non-zero gradient) |
+| `router_bias_update_speed` | BTX, traditional: DeepSeek-V3 auxiliary-loss-free load balancing update step size (`0.0` by default to disable; e.g. `0.001` dynamically nudges per-expert routing biases during training so you can set `alpha: 0.0` without load-balancing gradient interference) |
+| `router_z_loss_coef` | BTX, traditional: optional ST-MoE router z-loss weight (`0.0` by default; e.g. `0.001`) |
+| `norm_topk_prob` | BTX, traditional: renormalize top-k probabilities (`true` for `top_k > 1`, `false` for `top_k = 1` by default) |
+| `shared_expert` | Traditional only: add an always-active shared MLP (`int` expert index, `expert_name`, `model_id`, or `"average"`), gated by a zero-initialized `shared_expert_gate` |
 | `stitch_freq` | BTS: a stitch layer every `stitch_freq` blocks (and on the last block), 5 by default |
 | `stitch_layers_index` | BTS: the blocks followed by a stitch layer, instead of `stitch_freq` |
 
+## Shared-weight merging (`shared_weights`)
+
+For BTX and traditional MoE, non-routed parameters (embeddings, norms, non-routed projections)
+are merged in float32 accumulation before casting to the target dtype:
+
+| Key | Meaning |
+| --- | --- |
+| `shared_weights` | `average` (default), `base`, `slerp` (2 experts), `task_arithmetic`, or `ties` |
+| `base_expert` | Reference expert for `base` (int index, `expert_name`, or `model_id`; `0` by default) |
+| `base_model` | Base anchor model id or path for `task_arithmetic` / `ties` |
+| `expert_weights` | Top-level list of non-negative weights (mutually exclusive with per-expert `weight`) |
+| `slerp_t` | Interpolation factor in `[0, 1]` for `slerp` |
+| `ties_density` | Fraction of largest task-vector parameters kept in `(0, 1]` for `ties` (`0.5` by default) |
+| `merge_scale` / `ties_scale` | Scaling factor applied to task vectors (`1.0` by default) |
+
+## Router initialization (`router_init`)
+
+| Key | Meaning |
+| --- | --- |
+| `router_init` | `none` (default: omit gates, random on load), `uniform` (zeros), `random` (seeded), `cheap_embed` (input-embedding centroids), or `hidden` (hidden-state centroids) |
+| `router_seed` | Random seed for `router_init: random` (`42` by default) |
+| `positive_prompts` | Per-expert list of prompts describing that expert's domain (required for `cheap_embed` / `hidden`) |
+| `negative_prompts` | Optional per-expert list of contrast prompts |
+| `negative_prompt_weight` | Weight subtracted for `negative_prompts` (`0.5` by default) |
+
+When `router_init` is not `none`, `*.gate.weight` tensors are saved directly into the merged
+checkpoint (zero missing keys on load).
+
+## Build options
+
 Options of the build itself: with `mixturekit build`, in the file or on the command line
-(which wins); with `build_moe`, as arguments:
+(which wins); with `build_moe`, as arguments (or inside `config`):
 
 | Key | Option | `build_moe` | Meaning |
 | --- | --- | --- | --- |
 | `dtype` | `--dtype` | `torch_dtype` | `bfloat16` (default), `float16` or `float32` |
 | `output_dir` | `--output` | `output_dir` | Where to write the merged model, `models_merge/<model_type>` by default |
 | `streaming` | `--no-streaming` | `streaming` | Read and write tensor by tensor (default), or load the full experts |
+| — | `--dry-run` | — | Validate the config and estimate parameter counts, shards and peak RAM without loading weights |
 
 ## Memory
 
@@ -54,3 +89,16 @@ path = build_moe(config, torch_dtype=torch.bfloat16)
 
 `model_cls` loads the experts with another class than `AutoModelForCausalLM`, e.g.
 `Gemma3ForCausalLM`.
+
+## Flagship recipes
+
+- [`examples/configs/qwen3_3x_coder_math_chat.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen3_3x_coder_math_chat.yaml):
+  3-expert Qwen3 Traditional MoE (`chat`, `coder`, `math`) with FP32 `ties` shared merging,
+  `cheap_embed` router initialization, load balancing (`alpha: 0.01`), and ST-MoE z-loss
+  (`router_z_loss_coef: 0.001`).
+- [`examples/configs/qwen2_shared_expert.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen2_shared_expert.yaml):
+  3-expert Qwen 2.5 Traditional MoE with `shared_expert: 0` and DeepSeek-V3 auxiliary-loss-free
+  balancing (`router_bias_update_speed: 0.001`), ready for native `Qwen2MoeForCausalLM` export.
+- [`examples/unsloth_to_mixturekit_gguf.ipynb`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/unsloth_to_mixturekit_gguf.ipynb):
+  end-to-end Unsloth specialist LoRA → MixtureKit build → Ridge router calibration → routing
+  diagnostics → native `Qwen3MoeForCausalLM` export → `llama.cpp` GGUF and Ollama.

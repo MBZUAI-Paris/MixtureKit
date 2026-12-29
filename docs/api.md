@@ -8,6 +8,13 @@
 .. autofunction:: MixtureKit.upgrade_checkpoint
 ```
 
+## Inspection and diagnostics
+
+```{eval-rst}
+.. automodule:: MixtureKit.inspect
+   :members: inspect_config, inspect_checkpoint, inspect_target, doctor_report, format_inspect_report, format_doctor_report
+```
+
 ## Routing
 
 ```{eval-rst}
@@ -41,4 +48,18 @@
 ```{eval-rst}
 .. automodule:: MixtureKit.training
    :members: moe_loss_function, load_balancing_weight, mark_trained
+```
+
+## Router calibration
+
+```{eval-rst}
+.. automodule:: MixtureKit.calibrate
+   :members: calibrate_routers
+```
+
+## Expert analysis and pruning
+
+```{eval-rst}
+.. automodule:: MixtureKit.prune
+   :members: analyze_experts, prune_experts
 ```

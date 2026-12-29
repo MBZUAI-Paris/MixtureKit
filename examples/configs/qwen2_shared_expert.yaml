@@ -1,0 +1,52 @@
+# Qwen 2.5 Traditional MoE with an always-active shared expert and DeepSeek-V3
+# auxiliary-loss-free load balancing, ready for native Qwen2MoeForCausalLM export.
+#
+# All three official Qwen 2.5 1.5B checkpoints share the same architecture and tokenizer.
+# Expert 0 (general) also serves as the always-active shared_expert MLP, gated by a
+# zero-initialized shared_expert_gate that maps directly to Qwen2MoeForCausalLM.
+#
+# Recommended workflow:
+#   mixturekit build examples/configs/qwen2_shared_expert.yaml --dry-run
+#   mixturekit build examples/configs/qwen2_shared_expert.yaml
+#   mixturekit calibrate models_merge/qwen25_shared_moe --method ridge --output models_merge/qwen25_shared_cal
+#   # Or train routers + shared_expert_gate with aux-loss-free balancing:
+#   #   mixturekit train my_training.yaml
+#   mixturekit export models_merge/qwen25_shared_cal qwen25_shared_native --verify
+
+moe_method: traditional
+model_type: qwen25_shared_moe
+num_experts_per_tok: 2
+
+shared_expert: 0                   # always-active generalist MLP (native Qwen2Moe shared_expert)
+shared_weights: average            # FP32 average of non-routed attention and embedding weights
+
+router_init: cheap_embed           # prompt-guided semantic initialization (persists *.gate.weight)
+alpha: 0.0                         # disabled when using aux-loss-free balancing below
+router_bias_update_speed: 0.001    # DeepSeek-V3 auxiliary-loss-free load-balancing step size
+router_z_loss_coef: 0.001          # optional ST-MoE z-loss to prevent router logit drift
+dtype: bfloat16
+
+experts:
+  - expert_name: general
+    model_id: Qwen/Qwen2.5-1.5B-Instruct
+    positive_prompts:
+      - "Draft a clear executive summary of quarterly product metrics."
+      - "Compare the pros and cons of remote and hybrid engineering teams."
+      - "Rewrite this paragraph to be more direct and easier to read."
+      - "Answer general knowledge questions concisely and accurately."
+
+  - expert_name: coder
+    model_id: Qwen/Qwen2.5-Coder-1.5B-Instruct
+    positive_prompts:
+      - "Write a Python script to parse nested JSON logs and emit Prometheus metrics."
+      - "Fix a race condition in a Go HTTP server using sync.RWMutex and context."
+      - "Write unit tests with pytest fixtures and monkeypatch for an API client."
+      - "Refactor a recursive dynamic programming function into an iterative O(n) solution."
+
+  - expert_name: math
+    model_id: Qwen/Qwen2.5-Math-1.5B-Instruct
+    positive_prompts:
+      - "Solve the system of linear equations and verify the determinant is non-zero."
+      - "Derive the variance of a binomial distribution with parameters n and p."
+      - "Evaluate the limit of (sin(3x) - 3x) / x^3 as x approaches 0."
+      - "Compute the number of ways to partition 10 identical items into 4 labeled bins."

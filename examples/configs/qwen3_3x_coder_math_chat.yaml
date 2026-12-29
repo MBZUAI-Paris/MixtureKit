@@ -1,0 +1,53 @@
+# Flagship 3-expert Qwen3 Traditional MoE (chat + coder + math)
+# Uses FP32 TIES shared-weight merging anchored on expert 0, prompt-guided cheap_embed
+# router initialization, load balancing (alpha), and ST-MoE router z-loss.
+#
+# Replace the local coder/math paths below with your own Qwen3 fine-tunes (for example,
+# produced by examples/unsloth_to_mixturekit_gguf.ipynb) or matching Hugging Face repos
+# fine-tuned from the same Qwen3 base architecture.
+#
+# Recommended workflow:
+#   mixturekit build examples/configs/qwen3_3x_coder_math_chat.yaml --dry-run
+#   mixturekit build examples/configs/qwen3_3x_coder_math_chat.yaml
+#   mixturekit calibrate models_merge/qwen3_3x_moe --method ridge --output models_merge/qwen3_3x_cal
+#   # Or train routers with gradients: mixturekit train my_training.yaml
+#   mixturekit export models_merge/qwen3_3x_cal qwen3_3x_native --verify
+
+moe_method: traditional
+model_type: qwen3_3x_moe
+num_experts_per_tok: 2             # top-2 over 3 experts keeps load-balancing gradients active
+
+shared_weights: ties               # TIES-merge shared attention/embedding weights in FP32
+base_expert: 0                     # anchor task vectors on the generalist chat expert
+ties_density: 0.5                  # keep top 50% magnitude task-vector parameters
+ties_scale: 1.0
+
+router_init: cheap_embed           # zero-shot semantic router init from prompt embeddings
+alpha: 0.01                        # auxiliary load-balancing loss weight
+router_z_loss_coef: 0.001          # ST-MoE router z-loss for stable router logits
+dtype: bfloat16
+
+experts:
+  - expert_name: chat
+    model_id: Qwen/Qwen3-4B
+    positive_prompts:
+      - "Summarize the main takeaways from a team meeting in three concise bullet points."
+      - "Write a friendly email explaining a two-day delay on a project deliverable."
+      - "Explain how photosynthesis works in plain, everyday language."
+      - "Plan a three-day cultural itinerary for a first-time visitor to Kyoto."
+
+  - expert_name: coder
+    model_id: ./experts/qwen3-4b-coder
+    positive_prompts:
+      - "Write a Python async worker pool with bounded concurrency and graceful shutdown."
+      - "Debug a Rust borrow-checker lifetime error in a zero-copy JSON parser."
+      - "Implement an LRU cache in TypeScript with O(1) get and put operations."
+      - "Optimize a PostgreSQL query using composite indexes and EXPLAIN ANALYZE."
+
+  - expert_name: math
+    model_id: ./experts/qwen3-4b-math
+    positive_prompts:
+      - "Prove by induction that the sum of the first n odd integers equals n squared."
+      - "Compute the definite integral of x^2 * exp(-x) from 0 to infinity step by step."
+      - "Find all eigenvalues and eigenvectors of a 3x3 real symmetric matrix."
+      - "Solve a constrained optimization problem using Lagrange multipliers."

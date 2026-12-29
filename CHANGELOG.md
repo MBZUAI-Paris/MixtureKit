@@ -1,0 +1,127 @@
+# Changelog
+
+All notable changes to MixtureKit are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.2.0] - Unreleased
+
+### Added
+
+- **Fast router calibration (`mixturekit calibrate` / `MixtureKit.calibrate`)**:
+  Closed-form, gradient-free router calibration (`ridge` and `prototype` solvers on
+  per-expert calibration prompts or build-config `positive_prompts`) to specialize routers
+  in a single forward pass without GPU gradient training, or as a warm-start before
+  `mixturekit train`.
+- **Expert utilization analysis & pruning (`mixturekit prune` / `MixtureKit.prune`)**:
+  Analyze per-expert routing load (`analyze_experts`) and drop dead or explicitly selected
+  experts (`prune_experts`) from `traditional` and `btx` checkpoints, streaming compacted
+  safetensors shards with contiguously re-indexed experts, sliced router rows, and updated
+  metadata (`--dry-run` and `--json` supported).
+- **Pre-flight inspection & environment diagnostics**:
+  - `mixturekit build --dry-run` validates build configs and estimates total/active
+    parameter counts, disk footprint, shard count, peak streaming RAM, and native export
+    eligibility without downloading or loading weights.
+  - `mixturekit inspect` inspects YAML build configs (meta-device skeletons) and merged
+    checkpoints (safetensors headers only, zero tensor reads), with `--json` output.
+  - `mixturekit doctor` checks Python, PyTorch, CUDA/MPS/CPU devices, transformers version,
+    optional extras (`train`, `bench`, `vis`), and Hugging Face Hub auth (`--json` supported).
+  - `mixturekit upgrade` CLI command for atomic in-place checkpoint upgrades with automatic
+    `base_model_class` detection on current checkpoints.
+- **DeepSeek-V3 auxiliary-loss-free load balancing (`router_bias_update_speed`)**:
+  Dynamically adjusts per-expert routing biases during training to balance expert load
+  without introducing auxiliary loss gradient interference.
+- **ST-MoE router z-loss (`router_z_loss_coef`)**: Stabilizes router logits during training
+  in both built-in `outputs.loss` and external trainers via `MixtureKit.training.moe_loss_function`,
+  with runtime control via `model.set_router_z_loss_coef(...)`.
+- **Always-active shared expert (`shared_expert`)**: Traditional MoEs can attach a
+  designated expert (`int` index, `expert_name`, `model_id`) or `"average"` MLP gated by a
+  zero-initialized `shared_expert_gate`, trained automatically by `mixturekit train` and
+  natively exportable to `Qwen2MoeForCausalLM`.
+- **FP32 shared-weight merging strategies (`shared_weights`)**: Non-routed parameters now
+  accumulate in float32 before casting to target dtype, supporting weighted `average`,
+  `base` (`base_expert`), `slerp` (`slerp_t`), `task_arithmetic`, and `ties`
+  (`ties_density`, `ties_scale` / `merge_scale`, optional `base_model`).
+- **Semantic and deterministic router initialization (`router_init`)**: Initialize and persist
+  `*.gate.weight` tensors directly in merged checkpoints using `uniform`, seeded `random`
+  (`router_seed`), or prompt-guided `cheap_embed` / `hidden` centroids (`positive_prompts`,
+  `negative_prompts`, `negative_prompt_weight`).
+- **Expanded native export & verification (`mixturekit export --verify`)**:
+  - Added native export targets for **`Qwen2MoeForCausalLM`** (preserving `shared_expert` or
+    writing a zeroed minimal shared expert for exact parity) and **`GraniteMoeForCausalLM`**
+    (streaming stacked `input_linear` / `output_linear` tensors per layer), alongside
+    `MixtralForCausalLM` and `Qwen3MoeForCausalLM`.
+  - `--verify` (`export_native(..., verify=True)`) validates staged exports on the `meta`
+    device under native transformers (`trust_remote_code=False`) with zero missing or
+    unexpected keys before atomically committing the output directory.
+- **Routing health diagnostics & structured exports**:
+  - `RoutingTrace.layer_entropy()`, `mean_entropy()`, `token_entropy()`, and `summary()`
+    report normalized Shannon entropy, load imbalance CV, and dead-expert warnings across
+    the CLI, Python API, and Streamlit visualizer app.
+  - Added `--json` and `--csv` export flags to `mixturekit visualize` (`trace.to_json()` /
+    `trace.to_csv()`).
+- **Practitioner recipes, end-to-end notebook & PEP 561 typing**:
+  - Added `examples/unsloth_to_mixturekit_gguf.ipynb` (Unsloth specialist LoRA fine-tuning →
+    MixtureKit TIES + `cheap_embed` MoE → Ridge calibration → routing diagnostics →
+    native `Qwen3MoeForCausalLM` export → `llama.cpp` GGUF & Ollama).
+  - Added flagship configs `examples/configs/qwen3_3x_coder_math_chat.yaml` and
+    `examples/configs/qwen2_shared_expert.yaml`.
+  - Added `MixtureKit/py.typed` package marker.
+
+### Changed
+
+- Top-1 routing (`num_experts_per_tok: 1`) now defaults `norm_topk_prob` to `false` (Switch
+  Transformer weighting) so language modeling loss provides non-zero gradients to routers;
+  exporting top-1 checkpoints to Mixtral or Granite-MoE emits a warning because those native
+  architectures always renormalize top-k probabilities.
+- `mixturekit push` automatically refreshes unmodified auto-generated model cards (tracked
+  via digest) while preserving user-edited cards, excludes DeepSpeed/optimizer artifacts
+  (including `zero_to_fp32.py`), and refuses `--private` uploads to existing public repos.
+- `mixturekit build` validates `model_type`, `experts`, `num_experts_per_tok`, and YAML
+  null values eagerly before loading configs or weights.
+
+### Fixed
+
+- **Atomic checkpoint upgrades & exports**: `upgrade_checkpoint` and `export_native` now
+  stage safetensors, JSON files, and modeling scripts atomically before replacing targets or
+  removing obsolete `.py` files, preventing partial/corrupted checkpoints on failure.
+- **Multi-GPU BTS `device_map="auto"` & KV-cache correctness**: Aligned tensors across hub
+  and expert stream devices, added BTS shared-state cleanup, and fixed cache reconstruction.
+- **LoRA + router training reliability**: Preserved exact router, `shared_expert_gate`, and
+  BTS stitch module paths in `modules_to_save`, avoided unsafe FP32 casting under
+  DeepSpeed/FSDP, and fixed cross-device aux/z-loss aggregation and empty-target batches in
+  `moe_loss_function`.
+- **Streaming weight mapping & tied embeddings**: Preserved unprefixed top-level keys (such
+  as `lm_head.weight`), respected `_tied_weights_keys` when `tie_word_embeddings` is enabled,
+  handled extended vocabularies with per-row normalization in FP32 merges, and rejected
+  unsafe or colliding `model_type` names.
+- **Routing trace & benchmark accuracy**: Fixed slow-tokenizer token alignment in
+  `trace_routing`, stopped multiplying non-fraction metrics (such as perplexity or BLEU) by
+  100 in `mixturekit benchmark`, and escaped Markdown table cells in model cards and
+  benchmark reports.
+
+## [1.1.1] - 2026-10-15
+
+### Changed
+
+- Added citation for the ACL 2026 System Demonstrations paper (`2026.acl-demo.15`).
+- Updated installation instructions for PyPI (`pip install mixturekit`) and polished README
+  branding and tutorial links.
+
+## [1.1.0] - 2026-10-15
+
+### Added
+
+- Full `mixturekit` CLI (`build`, `train`, `visualize`, `card`, `push`, `export`, `benchmark`).
+- Native export of traditional Llama/Mistral and Qwen3 MoEs to `MixtralForCausalLM` and
+  `Qwen3MoeForCausalLM` for GGUF / llama.cpp, vLLM, SGLang, and MLX.
+- Interactive routing visualizer app, Hugging Face Space template, inline notebook HTML view,
+  and 15-minute Colab notebook (`examples/build_your_own_moe.ipynb`).
+- `lm-evaluation-harness` benchmarking (`mixturekit benchmark`), Sphinx documentation site,
+  and transformers 5 / Gemma 3 / Gemma 4 / Qwen 3.5 support.
+
+### Fixed
+
+- Excluded padding tokens from load-balancing loss computation and defaulted builds to
+  `bfloat16` with Python 3.13 support.
