@@ -23,6 +23,12 @@ from transformers import (
 )
 
 from MixtureKit import build_moe
+from MixtureKit.export import _fix_strict_hf_config_class
+
+for _cfg_name in ("OlmoeConfig", "OLMoEConfig"):
+    _cfg_cls = getattr(transformers, _cfg_name, None)
+    if _cfg_cls is not None:
+        _fix_strict_hf_config_class(_cfg_cls)
 
 WORDS = "the quick brown fox jumps over lazy dog hello world what is plus answer one two three four".split()
 SPECIAL = ["<pad>", "<unk>", "<bos>", "<eos>"]

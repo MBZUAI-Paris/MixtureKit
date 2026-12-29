@@ -236,6 +236,20 @@ def _native_key(name: str, layout: str) -> str:
     return f"{before}.block_sparse_moe.{'.'.join(parts)}"
 
 
+def _fix_strict_hf_config_class(config_class) -> None:
+    """Repairs upstream transformers strict-dataclass field typos (e.g. OlmoeConfig 5.4.0
+    declaring ``tie_word_embeddings: int = False`` which fails huggingface_hub @strict)."""
+    fields = getattr(config_class, "__dataclass_fields__", None)
+    if not isinstance(fields, dict):
+        return
+    anns = getattr(config_class, "__annotations__", None)
+    for name, field_obj in fields.items():
+        if field_obj.type is int and isinstance(field_obj.default, bool):
+            field_obj.type = bool
+            if isinstance(anns, dict) and anns.get(name) is int:
+                anns[name] = bool
+
+
 def native_config(config: Dict[str, Any], target: Optional[str] = None):
     """
     This function returns the configuration of the native MoE model for the configuration
@@ -251,6 +265,7 @@ def native_config(config: Dict[str, Any], target: Optional[str] = None):
             f"{config_class_name} is not available in transformers {transformers.__version__}"
         )
 
+    _fix_strict_hf_config_class(config_class)
     allowed = set(config_class().to_dict()) | _ALWAYS_KEPT
     values = {k: v for k, v in config.items() if k in allowed and k not in _MERGE_KEYS}
 

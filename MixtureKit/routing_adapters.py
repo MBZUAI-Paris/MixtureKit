@@ -487,7 +487,11 @@ def _extract_traced_weights(
         return w.reshape(-1, num_experts)
 
     if isinstance(output, (tuple, list)) and len(output) >= 2:
-        # 3-tuple: Transformers 5.x TopKRouter (router_logits, routing_weights, selected_experts)
+        # 3-tuple: Transformers 5.x TopKRouter in any permutation:
+        # (router_logits, routing_weights, selected_experts),
+        # (router_logits, selected_experts, routing_weights),
+        # (selected_experts, routing_weights, router_logits) [GraniteMoe 5.19+],
+        # (routing_weights, selected_experts, router_logits)
         if len(output) == 3:
             a, b, c = output
             if (
@@ -504,6 +508,20 @@ def _extract_traced_weights(
                 and b.ndim >= 2
             ):
                 return _scatter_sparse_weights(c, b, num_experts)
+            if (
+                _is_int_tensor(a)
+                and _is_float_tensor(b)
+                and a.shape == b.shape
+                and a.ndim >= 2
+            ):
+                return _scatter_sparse_weights(b, a, num_experts)
+            if (
+                _is_float_tensor(a)
+                and _is_int_tensor(b)
+                and a.shape == b.shape
+                and a.ndim >= 2
+            ):
+                return _scatter_sparse_weights(a, b, num_experts)
             if _is_float_tensor(a) and a.shape[-1] == num_experts:
                 w = compute_routing_weights(
                     a.detach(),
@@ -1045,7 +1063,11 @@ class RoutingAdapter(ABC):
                     if scaling is None:
                         scaling = float(cfg_scaling) if cfg_scaling is not None else 1.0
 
-                    # 3-tuple: Transformers 5.x (router_logits, router_weights, selected_experts)
+                    # 3-tuple: Transformers 5.x router outputs in any permutation:
+                    #   (router_logits, router_weights, selected_experts)
+                    #   (router_logits, selected_experts, router_weights)
+                    #   (selected_experts, router_weights, router_logits)  # GraniteMoeTopKRouter 5.19+
+                    #   (router_weights, selected_experts, router_logits)
                     if len(output) == 3:
                         a, b, c = output
                         if _is_float_tensor(a) and a.shape[-1] == n_experts:
@@ -1078,6 +1100,38 @@ class RoutingAdapter(ABC):
                                     steered_logits,
                                     new_idx.reshape(b.shape).to(dtype=b.dtype),
                                     new_w.reshape(c.shape).to(dtype=c.dtype),
+                                )
+                                return list(res) if is_list else res
+                        if _is_float_tensor(c) and c.shape[-1] == n_experts:
+                            steered_logits = _apply_bias_and_mask(c)
+                            if _is_int_tensor(a) and _is_float_tensor(b) and a.shape == b.shape:
+                                new_w, new_idx = _recompute_topk_tuple(
+                                    steered_logits,
+                                    top_k=a.shape[-1],
+                                    strategy=strat,
+                                    score_bias=score_bias,
+                                    norm_topk_prob=bool(norm_flag),
+                                    routed_scaling_factor=float(scaling),
+                                )
+                                res = (
+                                    new_idx.reshape(a.shape).to(dtype=a.dtype),
+                                    new_w.reshape(b.shape).to(dtype=b.dtype),
+                                    steered_logits,
+                                )
+                                return list(res) if is_list else res
+                            if _is_float_tensor(a) and _is_int_tensor(b) and a.shape == b.shape:
+                                new_w, new_idx = _recompute_topk_tuple(
+                                    steered_logits,
+                                    top_k=b.shape[-1],
+                                    strategy=strat,
+                                    score_bias=score_bias,
+                                    norm_topk_prob=bool(norm_flag),
+                                    routed_scaling_factor=float(scaling),
+                                )
+                                res = (
+                                    new_w.reshape(a.shape).to(dtype=a.dtype),
+                                    new_idx.reshape(b.shape).to(dtype=b.dtype),
+                                    steered_logits,
                                 )
                                 return list(res) if is_list else res
 
