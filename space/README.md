@@ -1,36 +1,54 @@
 ---
-title: MixtureKit Routing Visualizer
+title: MixtureKit Studio
 emoji: 🔀
 colorFrom: indigo
 colorTo: pink
 sdk: docker
-app_port: 8501
+app_port: 7860
 license: bsd-3-clause
-short_description: See which expert every token uses in a MixtureKit MoE
+short_description: Interactive React + FastAPI routing workbench for MixtureKit MoE models
 tags:
   - mixturekit
   - mixture-of-experts
   - moe
   - visualization
+  - studio
 ---
 
-# MixtureKit Routing Visualizer
+# MixtureKit Studio
 
-Type any prompt—or click one of the demo chips—to see which expert of a Mixture-of-Experts model
-built with [MixtureKit](https://github.com/MBZUAI-Paris/MixtureKit) handles every token, overall
-and layer by layer, complete with routing health metrics (entropy, load imbalance CV, dead
-experts) and one-click **HTML** / **JSON** export.
+Type any prompt—or click one of the demo chips—to inspect token-by-token expert routing in a
+Mixture-of-Experts model built with [MixtureKit](https://github.com/MBZUAI-Paris/MixtureKit)
+at 60fps in a modern React/TypeScript + FastAPI workbench:
+
+- **Instant layer scrubbing**: glide smoothly across all layers (or aggregated mean routing)
+  with live token coloring, hover probability breakdowns, and routing health KPIs (normalized
+  entropy, load imbalance CV, dead-expert warnings).
+- **Live SteerMoE sliders**: adjust per-expert router logit biases or disable experts at
+  inference time without touching checkpoint weights.
+- **Before-vs-After diff**: compare two checkpoints side by side with token flip rates,
+  entropy/CV deltas, and recovered dead experts.
+- **Domain Specialization heatmap**: evaluate multi-domain prompt corpora and inspect
+  Domain × Expert specialization matrices and domain purity.
+- **1-click PNG Social Card export** plus downloadable HTML, JSON, and CSV routing artifacts.
 
 ## Deploy your own Space
 
-1. Duplicate this Space (or push the `space/` folder to a new Docker Hugging Face Space).
-2. In **Settings → Variables and secrets**, set:
-   - **`MIXTUREKIT_MODEL`** *(required)*: Hugging Face repo ID of your merged MoE model (e.g.
-     `MBZUAI-Paris/Nile-Chat-MoE` or `your-org/qwen3-code-math-moe`). Setting this locks the
-     model selector so visitors cannot execute arbitrary remote code.
+1. Duplicate this Space (or build the repository with `space/Dockerfile` in a Docker Hugging
+   Face Space; the 2-stage Dockerfile builds `web/` into `MixtureKit/_studio_dist` and serves
+   the FastAPI backend on port `7860`).
+2. In **Settings → Variables and secrets**, configure:
+   - **`MIXTUREKIT_MODEL`** *(required for locked public Spaces)*: Hugging Face repo ID (or
+     local path) of your merged MoE model (e.g. `MBZUAI-Paris/Nile-Chat-MoE` or
+     `your-org/qwen3-code-math-moe`).
+   - **`MIXTUREKIT_COMPARE_MODEL`** *(optional)*: Second Hugging Face repo ID (or local path)
+     pre-loaded for side-by-side Before-vs-After routing diff analysis.
+   - **`MIXTUREKIT_LOCK_MODEL`** *(default `1` in Docker)*: Locks the model selector so public
+     visitors cannot load arbitrary remote checkpoints (`trust_remote_code`). Set to `0` for
+     private/local experimentation.
    - **`MIXTUREKIT_DEMO_PROMPTS`** *(optional)*: JSON array of `{"label": "...", "text": "..."}`
-     objects shown as one-click prompt chips above the text box.
-3. Share pre-filled links with `?text=Your+prompt+here`.
+     objects shown as one-click prompt chips above the prompt editor.
+   - **`HF_TOKEN`** *(secret, optional)*: Required only if your model repository is private.
 
 ### Example `MIXTUREKIT_DEMO_PROMPTS`
 
@@ -53,3 +71,6 @@ experts) and one-click **HTML** / **JSON** export.
   {"label": "Multilingual", "text": "Bonjour ! The integral of x^2 is x^3 / 3. صباح الخير يا صاحبي"}
 ]
 ```
+
+> **Legacy Streamlit fallback**: `space/app.py` remains available if you prefer running the
+> classic Streamlit visualizer (`mixturekit visualize MODEL --backend streamlit`).

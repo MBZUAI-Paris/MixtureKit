@@ -35,8 +35,9 @@ mixturekit calibrate models_merge/qwen3_della_moe --method ridge --output qwen3_
 mixturekit expand qwen3_della_moe-cal qwen3_della_moe-expanded --add-experts 1 --prompts examples/corpus_prompts.yaml
 mixturekit steer qwen3_della_moe-cal --pos pos_prompts.txt --neg neg_prompts.txt  # SteerMoE (ICLR 2026) behavioral discovery
 mixturekit compress qwen3_della_moe-cal qwen3_della_moe-d2 --rank 16              # D²-MoE Delta-SVD expert compression
+mixturekit studio qwen3_della_moe-cal --compare models_merge/qwen3_della_moe      # MixtureKit Studio (React + FastAPI)
 mixturekit visualize qwen3_della_moe-cal --prompts-file examples/corpus_prompts.yaml --html report.html
-# or compare before vs. after on a single prompt (or steer live in Streamlit):
+# or compare before vs. after on a single prompt (or use --backend streamlit for the legacy app):
 # mixturekit visualize models_merge/qwen3_della_moe --compare qwen3_della_moe-cal --text "Prove O(log n) binary search."
 mixturekit audit-quant qwen3_della_moe-cal --format mxfp4 --prompts examples/corpus_prompts.yaml
 # or consolidate redundant co-activating experts via Sub-MoE subspace SVD:
@@ -71,7 +72,8 @@ verified native export → vLLM / Ollama / GGUF serving bundle).
   experts (`discover_behavioral_experts`) from contrasting prompt pairs, steer generation at
   inference time without touching weights on disk (`expert_steering`, `steered_generate`,
   `mixturekit steer`), and tune per-expert boost/suppress weights interactively via live
-  **Streamlit steering sliders** in `mixturekit visualize`.
+  **SteerMoE steering sliders** in **MixtureKit Studio** (`mixturekit studio` /
+  `mixturekit visualize`) and the legacy Streamlit fallback.
 * **Delta-SVD expert compression (D²-MoE)**: decompose routed expert weights into a shared
   mean base plus truncated SVD low-rank per-expert deltas (`mixturekit compress`,
   `compress_experts_svd`) to cut checkpoint size and memory footprint while preserving expert
@@ -121,9 +123,13 @@ verified native export → vLLM / Ollama / GGUF serving bundle).
   `mixturekit train`, supporting auxiliary load balancing (`alpha`), DeepSeek-V3
   auxiliary-loss-free balancing (`router_bias_update_speed`), ST-MoE router z-loss
   (`router_z_loss_coef`), live `RouterHealthCallback` telemetry, and optional LoRA on one GPU or many.
-* **Routing visualizer, interactive corpus reports, steering, Sub-MoE merging & OCP MXFP4 auditing**:
-  an app with live **SteerMoE steering sliders**, single-prompt HTML/JSON/CSV exports,
-  multi-prompt **interactive HTML Routing Reports**
+* **MixtureKit Studio, interactive corpus reports, steering, Sub-MoE merging & OCP MXFP4 auditing**:
+  **MixtureKit Studio** (`mixturekit studio [MODEL]`, also auto-selected by
+  `mixturekit visualize MODEL` with seamless `--backend streamlit` fallback) is a 60fps
+  React/TypeScript + FastAPI routing workbench featuring **instant layer scrubbing**, live
+  **SteerMoE steering sliders**, side-by-side **Before-vs-After diff**, a **Domain
+  Specialization heatmap**, and **1-click PNG Social Card export**. Also includes
+  single-prompt HTML/JSON/CSV exports, multi-prompt **interactive HTML Routing Reports**
   (`mixturekit visualize MODEL --prompts-file examples/corpus_prompts.yaml --html report.html`,
   `trace_corpus()`, `RoutingCorpus`) with domain-by-expert specialization heatmaps, routing
   health metrics (normalized entropy, load imbalance CV, dead-expert warnings,
@@ -168,7 +174,7 @@ Both tools help build MoE models from Hugging Face checkpoints, with different f
 | Router initialization & execution | `none`, `uniform`, `random`, `cheap_embed`, `hidden`, **`routing_strategy: softmax_topk`**, `router_top_p`, `expert_capacity_factor`, `use_batched_experts`, **SteerMoE (`steer`)** | `random`, `cheap_embed`, `hidden`, `pseudo_gate` |
 | Shared-weight merging & vocabularies | `average` (FP32 weighted), `base`, `slerp`, **`multi_slerp`**, `task_arithmetic`, `ties`, `dare_ties`, **`della` (DELLA-MagPrune)**, **`activation` (RegMean)**, plus **`align_vocabularies: true`** | Full dense merge library (two-step or inline) |
 | Built-in router calibration & training | Yes (`mixturekit calibrate` + `mixturekit train`: SFT, aux-loss-free balancing, z-loss, `RouterHealthCallback`, LoRA) | Bring your own trainer |
-| Routing visualizer, steering, compression, consolidation & quant audit | Yes (Streamlit app + **live SteerMoE sliders**, `--prompts-file` interactive HTML Routing Reports / `RoutingCorpus`, `--compare` diff, `coactivation_matrix()`, HTML/JSON/CSV, `steer`, `compress`, `expand`, `prune`, **`merge-experts --method subspace_svd`**, **`audit-quant --format mxfp4`**, `ablate`) | No |
+| Routing visualizer, steering, compression, consolidation & quant audit | Yes (**MixtureKit Studio** 60fps React/TS + FastAPI workbench with instant layer scrubbing, live **SteerMoE sliders**, Before-vs-After diff, Domain Specialization heatmap, 1-click PNG Social Card export + legacy Streamlit fallback; `--prompts-file` interactive HTML Routing Reports / `RoutingCorpus`, `--compare` diff, `coactivation_matrix()`, HTML/JSON/CSV, `steer`, `compress`, `expand`, `prune`, **`merge-experts --method subspace_svd`**, **`audit-quant --format mxfp4`**, `ablate`) | No |
 | Native export, vLLM plugin & serving bundles | `mixturekit export --target --verify --verify-logits --fused-experts --gguf-script` (Mixtral, Qwen2/3-MoE, Granite-MoE, **OLMoE**, **2-stage `llama-imatrix` + `ffn_gate_inp=f32`**) + **out-of-tree `vllm.general_plugins` plugin** + `mixturekit serve-config` | Writes native Mixtral/MoE directly |
 
 Use **MergeKit** when you primarily want dense weight-space merges across many algorithms; use

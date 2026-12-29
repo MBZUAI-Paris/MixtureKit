@@ -9,6 +9,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **MixtureKit Studio (`mixturekit studio` / `MixtureKit.studio_api` / `MixtureKit.create_studio_app`)**:
+  Added a 60fps React/TypeScript + FastAPI interactive MoE routing workbench featuring
+  **instant layer scrubbing**, **live SteerMoE sliders**, **Before-vs-After diff**, a
+  **Domain Specialization heatmap**, and **1-click PNG Social Card export**.
+  - Added the `mixturekit studio [MODEL] [--compare MODEL_B] [--device DEV] [--host 127.0.0.1] [--port 7860] [--lock-model]` CLI command and `--backend {auto,studio,streamlit}` on `mixturekit visualize` (auto-launching Studio on port `7860` when `fastapi`, `uvicorn`, and `MixtureKit/_studio_dist/index.html` are available, with seamless fallback to the legacy Streamlit visualizer on port `8501`).
+  - Added lazy top-level export `MixtureKit.create_studio_app`, new optional extra `mixturekit[studio]` (also bundled in `mixturekit[vis]`), wheel artifact packaging for `MixtureKit/_studio_dist/**`, and a 2-stage `node:22-slim` + `python:3.12-slim` Hugging Face Space `space/Dockerfile` on port `7860` with `MIXTUREKIT_LOCK_MODEL=1` and `/api/health` healthcheck.
 - **SteerMoE behavioral expert discovery & inference-time steering (`mixturekit steer` / `MixtureKit.steer`, ICLR 2026)**:
   Added `discover_behavioral_experts`, `expert_steering`, and `steered_generate` to identify
   behaviorally selective `(layer, expert)` pairs from contrasting positive/negative prompt

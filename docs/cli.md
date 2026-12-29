@@ -23,9 +23,12 @@ mixturekit compress MODEL OUTPUT [--rank 16] [--base-strategy mean|expert_0] [--
 mixturekit expand MODEL OUTPUT [--add-experts 1] [--source EXPERT ...] [--prompts FILE]
                                [--noise-std 1e-4] [--seed 42]
                                [--device cuda|mps|cpu] [--json]
-mixturekit visualize MODEL [--compare MODEL_B] [--text TEXT] [--prompts-file FILE]
+mixturekit studio [MODEL] [--compare MODEL_B] [--device cuda|mps|cpu]
+                          [--host 127.0.0.1] [--port 7860] [--lock-model]
+mixturekit visualize MODEL [--compare MODEL_B] [--backend auto|studio|streamlit]
+                           [--text TEXT] [--prompts-file FILE]
                            [--html FILE] [--json FILE] [--csv FILE]
-                           [--device cuda|mps|cpu] [--port 8501]
+                           [--device cuda|mps|cpu] [--port PORT]
 mixturekit card MODEL [--repo-id ORG/NAME]
 mixturekit push MODEL ORG/NAME [--private]
 mixturekit export MODEL OUTPUT [--target TARGET] [--verify] [--verify-logits]
@@ -138,9 +141,23 @@ mixturekit benchmark CONFIG.yaml
   so initial routing affinity is preserved for continued pre-training or fine-tuning. Writes
   the expanded checkpoint atomically to `OUTPUT`. Supports `--device` and `--json`.
 
+`studio`
+: Launches **MixtureKit Studio** (React/TypeScript + FastAPI interactive MoE routing
+  workbench backed by `MixtureKit.studio_api.run_studio`) with 60fps instant layer
+  scrubbing, live SteerMoE steering sliders, Before-vs-After diff, Domain Specialization
+  heatmap, and 1-click PNG Social Card export (see {doc}`visualizer`). Optionally pre-load
+  `MODEL` and `--compare MODEL_B`, select `--device`, bind `--host` (default `127.0.0.1`)
+  and `--port` (default `7860`), or pass `--lock-model` to prevent browser visitors from
+  switching checkpoints. Needs `mixturekit[studio]` (or `mixturekit[vis]`).
+
 `visualize`
-: Opens the routing app (optionally pre-loaded with `--compare MODEL_B` for side-by-side
-  Before vs. After comparison), or runs headless CLI analysis:
+: Opens the interactive routing workbench (optionally pre-loaded with `--compare MODEL_B`
+  for side-by-side Before vs. After comparison), or runs headless CLI analysis:
+  - Interactive mode (when `--text`, `--prompts-file`, `--html`, `--json`, and `--csv` are
+    not given): `--backend` chooses between `auto` (default — launches **MixtureKit Studio**
+    on port `7860` when `fastapi`, `uvicorn`, and `MixtureKit/_studio_dist/index.html` are
+    available, otherwise falls back seamlessly to Streamlit on port `8501`), `studio`, or
+    `streamlit`. Pass `--port` to override the default port.
   - With `--text`, `--html`, `--json`, or `--csv`: prints the share of every expert plus
     routing entropy, load imbalance CV, and dead-expert warnings, and writes the requested
     view/export files (see {doc}`visualizer`).
@@ -152,7 +169,7 @@ mixturekit benchmark CONFIG.yaml
   - With `--compare MODEL_B --text "..."`: computes a Before-vs-After routing diff (token
     flip rate, entropy and CV deltas, recovered dead experts) and writes a side-by-side
     comparison HTML.
-  Needs `mixturekit[vis]` for the interactive Streamlit app.
+  Needs `mixturekit[vis]` (or `mixturekit[studio]` for Studio).
 
 `card`
 : Writes the model card (`README.md`) of a merged model.

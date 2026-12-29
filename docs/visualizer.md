@@ -8,42 +8,63 @@ See **which experts every token is sent to**, layer by layer: whether the expert
 An example: a BTX MoE of the Nile 4B Arabic-script and Latin-script experts, built for this
 illustration, with its routers trained briefly (250 steps) on Egyptian chat in both scripts.
 
-## The app
+## MixtureKit Studio (and legacy Streamlit app)
+
+**MixtureKit Studio** is a 60fps React/TypeScript + FastAPI interactive routing workbench
+designed for exploring MoE routing traces without page-reload lag:
 
 ```bash
-pip install "mixturekit[vis]"
-mixturekit visualize models_merge/gemmax                 # a local merged model
-mixturekit visualize my-org/my-moe                       # or the Hub id of a model built with MixtureKit
+pip install "mixturekit[vis]"                            # or "mixturekit[studio]" for Studio only
+mixturekit studio models_merge/gemmax                    # launch Studio directly on http://127.0.0.1:7860
+mixturekit studio my-org/my-moe --compare my-org/my-moe-cal --lock-model
+mixturekit visualize models_merge/gemmax                 # auto-launches Studio if available, else Streamlit
+mixturekit visualize models_merge/gemmax --backend streamlit   # force legacy Streamlit app on port 8501
 ```
 
-It runs on CUDA, Apple silicon (MPS) or CPU (`--device` to choose) and shows:
+It runs on CUDA, Apple silicon (MPS) or CPU (`--device` to choose) and includes:
 
-| Section | What it tells you |
+| Capability | What it gives you |
 | --- | --- |
-| Main expert of every token | Each token coloured by its main expert, averaged over the layers; hover a token for its weights |
-| Expert weights per token | The weight of every expert for every token, in % |
-| Load of every expert per layer | The mean weight of each expert in each layer alongside routing health metrics: **mean normalized entropy** (0 = collapsed, 1 = balanced), **load imbalance CV**, and a **dead-expert warning** banner when any expert falls below 1% load |
-| Expert co-activation matrix | Symmetric heatmap and table showing the percentage of `(layer, token)` positions where each pair of experts is active simultaneously (diagonal = expert activation rate) |
-| Before vs. After comparison | Optional side-by-side comparison against a second checkpoint (via `--compare MODEL_B` or the sidebar input) showing **token flip rate**, **entropy** & **CV deltas**, **dead experts recovered**, side-by-side highlighted tokens, and a downloadable comparison HTML |
-| Live SteerMoE steering sliders | Expandable **Test-time expert steering (SteerMoE)** panel with per-expert router logit bias sliders (`-5.0` to `+5.0`, step `0.25`) and a **Disable experts** multiselect (`-inf` masking, keeping at least 1 expert active): token routing colors and layer charts update live without modifying checkpoint weights |
+| **Instant layer scrubbing** | Glide across every routed layer (or aggregated mean routing) at 60fps with color-coded tokens, hover probability bars, per-layer load charts, **mean normalized entropy** (0 = collapsed, 1 = balanced), **load imbalance CV**, and **dead-expert warning** banners |
+| **Live SteerMoE sliders** | Tune per-expert router logit bias sliders (`-5.0` to `+5.0`) and disable experts (`-inf` masking, keeping at least 1 active) to see token routing colors and layer charts update immediately without modifying checkpoint weights |
+| **Before-vs-After diff** | Compare two checkpoints side by side (via `--compare MODEL_B` or the Studio compare control) showing **token flip rate**, **entropy** & **CV deltas**, **dead experts recovered**, side-by-side highlighted tokens, and downloadable comparison artifacts |
+| **Domain Specialization heatmap** | Run multi-domain prompt corpora directly in the workbench to inspect the Domain × Expert specialization matrix, domain purity score, and expert co-activation matrix |
+| **1-click PNG Social Card export** | Export a clean, high-DPI PNG routing card ready for papers, blog posts, and social media, alongside HTML, JSON, and CSV exports |
 
-Pick layers in the sidebar to see their routing alone. The `MIXTUREKIT_MODEL` environment
-variable, when set, chooses the model and locks it: visitors cannot load another one (set
-`MIXTUREKIT_COMPARE_MODEL` alongside it to lock a Before-vs-After comparison pair in a Space).
+When `fastapi`, `uvicorn`, and the pre-built `MixtureKit/_studio_dist` bundle are present,
+`mixturekit visualize MODEL` selects MixtureKit Studio automatically (`--backend auto`,
+default port `7860`). If Studio dependencies or static assets are absent—or when you pass
+`--backend streamlit`—it falls back seamlessly to the classic Streamlit visualizer
+(`MixtureKit/visualizer_app.py`, default port `8501`).
+
+Environment variables configure both Studio and Space deployments:
+
+- `MIXTUREKIT_MODEL`: pre-loads a local path or Hugging Face Hub model ID.
+- `MIXTUREKIT_COMPARE_MODEL`: optional second checkpoint for Before-vs-After comparison.
+- `MIXTUREKIT_LOCK_MODEL`: when set to `1` / `true` (or `--lock-model`), locks the model
+  selector so visitors cannot load arbitrary remote code (`trust_remote_code`).
+- `MIXTUREKIT_DEMO_PROMPTS`: optional JSON array of `{"label": "...", "text": "..."}`
+  objects rendered as one-click prompt chips.
 
 ## As a Hugging Face Space
 
-Share the visualizer of your model with a public demo:
+Share **MixtureKit Studio** for your model with a public Docker Space:
 
 1. Create a Space with the **Docker** SDK (CPU basic is enough for models up to a few
-   billion parameters).
-2. Upload the files of
-   [`space/`](https://github.com/MBZUAI-Paris/MixtureKit/tree/main/space) to it.
-3. In the Space settings, add the variable `MIXTUREKIT_MODEL` with the Hub id of your merged
-   model (and the secret `HF_TOKEN` if the model is private).
+   billion parameters; set build arg `TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124`
+   for GPU Spaces).
+2. Build from the repository with
+   [`space/Dockerfile`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/space/Dockerfile)
+   (a 2-stage `node:22-slim` + `python:3.12-slim` build that compiles `web/` into
+   `MixtureKit/_studio_dist`, sets `MIXTUREKIT_LOCK_MODEL=1`, exposes port `7860`, health-checks
+   `/api/health`, and launches `uvicorn MixtureKit.studio_api:create_app --factory`).
+3. In the Space settings, add `MIXTUREKIT_MODEL` with the Hub ID of your merged model (plus
+   optional `MIXTUREKIT_COMPARE_MODEL`, `MIXTUREKIT_DEMO_PROMPTS`, and the secret `HF_TOKEN`
+   if the model is private).
 
-The model is fixed by the variable because a merged model runs its own modeling code
-(`trust_remote_code`): only show models you trust.
+The model is locked by default (`MIXTUREKIT_LOCK_MODEL=1`) because a merged model runs its
+own modeling code (`trust_remote_code`): only expose models you trust. The legacy Streamlit
+entry point (`space/app.py`) remains available if you prefer Streamlit.
 
 ## Before-vs-after routing diff (`--compare`)
 
@@ -119,12 +140,12 @@ inference-time steering across the CLI, Python API, and Streamlit visualizer app
   This ranks every `(layer, expert)` pair by differential routing activation between the
   positive and negative prompt sets and prints a suggested steering vector.
 
-- **Steer live in the Streamlit visualizer**: open `mixturekit visualize MODEL` and expand
-  **Test-time expert steering (SteerMoE)** to adjust per-expert router logit bias sliders
-  (`-5.0` to `+5.0`) or mask experts out via **Disable experts** (retaining at least 1
-  active expert). Because MixtureKit attaches a steering hook on each router gate, the
-  live token-routing highlights, entropy metrics, and layer charts reflect your active
-  steering state immediately.
+- **Steer live in MixtureKit Studio (or the Streamlit fallback)**: open
+  `mixturekit studio MODEL` (or `mixturekit visualize MODEL`) and use the **SteerMoE**
+  panel to adjust per-expert router logit bias sliders (`-5.0` to `+5.0`) or disable experts
+  (retaining at least 1 active expert). Because MixtureKit attaches a steering hook on each
+  router gate, the live token-routing highlights, entropy metrics, and layer charts reflect
+  your active steering state immediately.
 
 - **Steer in Python (`MixtureKit.steer`)**:
 

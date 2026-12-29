@@ -47,6 +47,50 @@ included in `RoutingTrace.summary()`). `trace_corpus()` returns a `RoutingCorpus
 `to_csv()`. See {doc}`visualizer` for single-prompt, corpus report, and comparison usage
 examples.
 
+## MixtureKit Studio
+
+```{eval-rst}
+.. py:module:: MixtureKit.studio_api
+
+.. py:function:: MixtureKit.studio_api.create_app(default_model: Optional[str] = None, compare_model: Optional[str] = None, device: Optional[str] = None, lock_model: Optional[bool] = None, demo_prompts: Optional[List[Dict[str, str]]] = None, max_cached_models: int = 2) -> Any
+
+   Create the FastAPI application backing **MixtureKit Studio** (React/TypeScript routing
+   workbench with instant layer scrubbing, live SteerMoE sliders, Before-vs-After diff,
+   Domain Specialization heatmap, 1-click PNG Social Card export, and ``/api/health``).
+
+   Reads ``MIXTUREKIT_MODEL``, ``MIXTUREKIT_COMPARE_MODEL``, ``MIXTUREKIT_DEVICE``,
+   ``MIXTUREKIT_LOCK_MODEL``, and ``MIXTUREKIT_DEMO_PROMPTS`` from the environment when
+   arguments are omitted, and serves the pre-built React bundle from
+   ``MixtureKit/_studio_dist`` when present.
+
+   :param default_model: Optional local directory or Hub id to pre-load on startup.
+   :param compare_model: Optional second model for Before-vs-After routing diff.
+   :param device: Compute device (``"cuda"``, ``"mps"``, or ``"cpu"``).
+   :param lock_model: When ``True``, restricts requests to ``{default_model, compare_model}`` and pins the device.
+   :param demo_prompts: Optional list of ``{"label": str, "text": str}`` prompt chips.
+   :param max_cached_models: Maximum number of ``(model, tokenizer)`` pairs kept in the LRU cache (default ``2``).
+   :returns: Configured ``fastapi.FastAPI`` application instance (requires ``mixturekit[studio]`` or ``mixturekit[vis]``).
+
+.. py:function:: MixtureKit.studio_api.run_studio(default_model: Optional[str] = None, *, compare_model: Optional[str] = None, device: Optional[str] = None, host: str = '127.0.0.1', port: int = 7860, lock_model: Optional[bool] = None, demo_prompts: Optional[List[Dict[str, str]]] = None, max_cached_models: int = 2, log_level: str = 'info') -> None
+
+   Launch **MixtureKit Studio** using ``uvicorn`` on ``host:port``.
+
+   :param default_model: Optional local directory or Hub id to pre-load.
+   :param compare_model: Optional second model for Before-vs-After routing diff.
+   :param device: Compute device (``"cuda"``, ``"mps"``, or ``"cpu"``).
+   :param host: Network interface to bind (default ``"127.0.0.1"``).
+   :param port: TCP port to listen on (default ``7860``).
+   :param lock_model: Lock the pre-loaded checkpoint against client-side switching.
+   :param demo_prompts: Optional list of ``{"label": str, "text": str}`` prompt chips.
+   :param max_cached_models: Maximum number of cached models (default ``2``).
+   :param log_level: Uvicorn log level (default ``"info"``).
+```
+
+`create_app` is also lazily re-exported at top level as `MixtureKit.create_studio_app`
+(without importing `fastapi` until accessed). Launch from the CLI via
+`mixturekit studio [MODEL]` or `mixturekit visualize MODEL` (see {doc}`visualizer` and
+{doc}`cli`).
+
 ## Model cards and the Hub
 
 ```{eval-rst}
