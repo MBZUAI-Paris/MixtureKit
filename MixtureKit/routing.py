@@ -14,10 +14,14 @@ the weights are the share of every stream (hub and experts) in the hub at the st
 layers that merge the experts into the hub.
 """
 
+import csv
 import html
+import io
+import json
+import math
 import threading
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 
@@ -108,11 +112,16 @@ class RoutingTrace:
 
     def mean_weights(self, layers: Optional[List[str]] = None) -> torch.Tensor:
         """(tokens, experts): the weights averaged over the layers."""
-        chosen = [self.layers[name] for name in (layers or list(self.layers))]
+        names = list(self.layers) if layers is None else list(layers)
+        if not names:
+            return torch.zeros((len(self.tokens), len(self.experts)), dtype=torch.float)
+        chosen = [self.layers[name] for name in names]
         return torch.stack(chosen).mean(dim=0)
 
     def dominant_experts(self, layers: Optional[List[str]] = None) -> List[int]:
         """The expert with the largest average weight, for every token."""
+        if not self.tokens or not self.experts:
+            return []
         return self.mean_weights(layers).argmax(dim=-1).tolist()
 
     def expert_share(self, layers: Optional[List[str]] = None) -> List[float]:
@@ -122,7 +131,113 @@ class RoutingTrace:
 
     def layer_load(self) -> torch.Tensor:
         """(layers, experts): the mean weight of every expert in every layer."""
-        return torch.stack([weights.mean(dim=0) for weights in self.layers.values()])
+        if not self.layers:
+            return torch.zeros((0, len(self.experts)), dtype=torch.float)
+        loads = []
+        for weights in self.layers.values():
+            if weights.shape[0] == 0:
+                loads.append(torch.zeros(weights.shape[1], dtype=torch.float))
+            else:
+                loads.append(weights.float().mean(dim=0))
+        return torch.stack(loads)
+
+    def layer_entropy(self) -> Dict[str, float]:
+        """
+        Normalized Shannon entropy H(p) / log(num_experts) in [0, 1] of the mean expert
+        distribution in every layer (0.0 = total routing collapse, 1.0 = uniform balance).
+        """
+        entropies = {}
+        for name, weights in self.layers.items():
+            if weights.shape[0] == 0 or len(self.experts) <= 1:
+                entropies[name] = 0.0
+            else:
+                mean_dist = weights.float().mean(dim=0)
+                entropies[name] = float(_normalized_entropy(mean_dist).item())
+        return entropies
+
+    def mean_entropy(self) -> float:
+        """Mean normalized Shannon entropy across all traced layers, in [0, 1]."""
+        entropies = self.layer_entropy()
+        if not entropies:
+            return 0.0
+        return sum(entropies.values()) / len(entropies)
+
+    def token_entropy(self, layers: Optional[List[str]] = None) -> torch.Tensor:
+        """(tokens,): per-token normalized Shannon entropy across experts, in [0, 1]."""
+        weights = self.mean_weights(layers).float()
+        if weights.shape[0] == 0:
+            return torch.zeros(0, dtype=torch.float)
+        return _normalized_entropy(weights)
+
+    def summary(self, dead_threshold: float = 0.01) -> Dict[str, Any]:
+        """
+        Structured routing health summary including entropy, load imbalance (coefficient
+        of variation), and dead experts (receiving less than `dead_threshold` average load).
+        """
+        shares = self.expert_share()
+        entropies = self.layer_entropy()
+        mean_ent = sum(entropies.values()) / len(entropies) if entropies else 0.0
+        load = self.layer_load()
+        if load.numel() > 0:
+            avg_load = load.mean(dim=0)
+            mean_val = avg_load.mean().item()
+            std_val = avg_load.std(unbiased=False).item()
+            load_imbalance_cv = float(std_val / mean_val) if mean_val > 0 else 0.0
+            avg_load_list = avg_load.tolist()
+            dead_experts = [
+                name for name, val in zip(self.experts, avg_load_list) if val < dead_threshold
+            ]
+        else:
+            avg_load_list = [0.0] * len(self.experts)
+            load_imbalance_cv = 0.0
+            dead_experts = []
+        return {
+            "method": self.method,
+            "num_tokens": len(self.tokens),
+            "num_layers": len(self.layers),
+            "experts": list(self.experts),
+            "expert_share": {name: float(s) for name, s in zip(self.experts, shares)},
+            "expert_load": {name: float(v) for name, v in zip(self.experts, avg_load_list)},
+            "mean_entropy": float(mean_ent),
+            "layer_entropy": entropies,
+            "load_imbalance_cv": float(load_imbalance_cv),
+            "dead_experts": dead_experts,
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        """Serializes the routing summary, per-token weights, and per-layer loads to JSON."""
+        weights = self.mean_weights().tolist()
+        dominant = self.dominant_experts()
+        tok_ent = self.token_entropy().tolist()
+        token_rows = [
+            {
+                "index": i,
+                "token": token,
+                "dominant_expert": self.experts[dom] if self.experts else "",
+                "entropy": float(ent),
+                "weights": {name: float(w) for name, w in zip(self.experts, row)},
+            }
+            for i, (token, dom, ent, row) in enumerate(zip(self.tokens, dominant, tok_ent, weights))
+        ]
+        layer_rows = {
+            layer_name: {name: float(val) for name, val in zip(self.experts, row)}
+            for layer_name, row in zip(self.layers, self.layer_load().tolist())
+        }
+        payload = {**self.summary(), "tokens": token_rows, "layers": layer_rows}
+        return json.dumps(payload, indent=indent, ensure_ascii=False)
+
+    def to_csv(self) -> str:
+        """Serializes per-token expert weights and token entropy as CSV."""
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["token_index", "token", "dominant_expert", "token_entropy", *self.experts])
+        weights = self.mean_weights().tolist()
+        dominant = self.dominant_experts()
+        tok_ent = self.token_entropy().tolist()
+        for i, (token, dom, ent, row) in enumerate(zip(self.tokens, dominant, tok_ent, weights)):
+            dom_name = self.experts[dom] if self.experts else ""
+            writer.writerow([i, token, dom_name, f"{ent:.6f}", *(f"{w:.6f}" for w in row)])
+        return buf.getvalue()
 
     def to_html(self, layers: Optional[List[str]] = None, title: Optional[str] = None) -> str:
         """
@@ -131,7 +246,7 @@ class RoutingTrace:
         display it inline.
         """
         weights = self.mean_weights(layers)
-        dominant = weights.argmax(dim=-1).tolist()
+        dominant = self.dominant_experts(layers)
         share = self.expert_share(layers)
         legend = "".join(
             f"<span style='display:inline-block;margin:2px 10px 2px 0'>"
@@ -157,7 +272,7 @@ class RoutingTrace:
             "<div style='font-family:system-ui,sans-serif;line-height:2;color:#1f2328;"
             "background:#ffffff;padding:12px 16px;border-radius:8px;border:1px solid #d0d7de'>"
             f"<div style='font-weight:600;font-size:15px'>{header}</div>"
-            f"<div style='font-size:12px;opacity:.75;margin-bottom:6px'>{self.method.upper()} · "
+            f"<div style='font-size:12px;opacity:.75;margin-bottom:6px'>{html.escape(self.method.upper())} · "
             f"main expert per token, averaged over {n_layers} {what}; hover a token for its weights</div>"
             f"<div style='font-size:13px;margin-bottom:8px'>{legend}</div>"
             f"<div dir='auto' style='font-size:15px'>{''.join(spans)}</div></div>"
@@ -165,6 +280,19 @@ class RoutingTrace:
 
     def _repr_html_(self):
         return self.to_html()
+
+
+def _normalized_entropy(probs: torch.Tensor) -> torch.Tensor:
+    """Normalized Shannon entropy H(p) / log(K) along the last dimension, in [0, 1]."""
+    k = probs.shape[-1]
+    if k <= 1:
+        return torch.zeros(probs.shape[:-1], dtype=torch.float, device=probs.device)
+    p = probs.float().clamp(min=0.0)
+    total = p.sum(dim=-1, keepdim=True)
+    p = torch.where(total > 0, p / total.clamp(min=1e-12), torch.zeros_like(p))
+    log_p = torch.where(p > 0, p.clamp(min=1e-12).log(), torch.zeros_like(p))
+    entropy = -(p * log_p).sum(dim=-1)
+    return (entropy / math.log(k)).clamp(0.0, 1.0)
 
 
 def _rgba(hex_colour, alpha):
@@ -189,7 +317,9 @@ def _layer_label(name):
     return name
 
 
-def trace_routing(model, tokenizer, text, add_special_tokens=True) -> RoutingTrace:
+def trace_routing(
+    model, tokenizer, text, add_special_tokens=True, max_length=None
+) -> RoutingTrace:
     """
     This function runs the model on a text and records the routing of every token.
 
@@ -203,25 +333,45 @@ def trace_routing(model, tokenizer, text, add_special_tokens=True) -> RoutingTra
         The text to route.
     add_special_tokens: bool, default=True
         Whether the tokenizer adds its special tokens (e.g. BOS). They are not shown.
+    max_length: int, optional
+        Maximum token sequence length (truncates the encoded input when set).
     """
     config = model.config
     method = getattr(config, "moe_method", None)
     if method not in ("btx", "traditional", "bts"):
         raise ValueError("This model was not merged with MixtureKit (no moe_method in its config)")
+    if max_length is not None and max_length <= 0:
+        raise ValueError("max_length must be a positive integer")
     names = {id(module): name for name, module in model.named_modules()}
     top_k = getattr(config, "num_experts_per_tok", 1)
     recorded = {}
 
-    encoded = _encode(tokenizer, text, add_special_tokens)
-    input_ids = encoded["input_ids"].to(model.device)
+    encoded = _encode(tokenizer, text, add_special_tokens, max_length=max_length)
+    input_ids = encoded["input_ids"]
     if input_ids.shape[-1] == 0:
         raise ValueError("The text has no token to route")
+    tokens, keep = _token_texts(tokenizer, text, encoded, add_special_tokens=add_special_tokens)
+    if not keep:
+        raise ValueError("The text has no token to route")
+
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+    max_pos = getattr(text_config, "max_position_embeddings", None) or getattr(
+        text_config, "n_positions", None
+    )
+    if max_pos is not None and input_ids.shape[-1] > max_pos:
+        raise ValueError(
+            f"Input has {input_ids.shape[-1]} tokens, exceeding the model's maximum sequence "
+            f"length ({max_pos}). Pass max_length={max_pos} to truncate."
+        )
+    input_ids = input_ids.to(model.device)
 
     # One trace at a time: the hooks of a shared model (e.g. a Space) would otherwise
     # also record the forward passes of other users
     with _TRACE_LOCK:
         hooks = []
+        was_training = model.training
         try:
+            model.eval()
             if method == "bts":
                 for name, module in model.named_modules():
                     if name.endswith(".stitches") and getattr(module, "merge_into_hub", False):
@@ -240,8 +390,8 @@ def trace_routing(model, tokenizer, text, add_special_tokens=True) -> RoutingTra
         finally:
             for hook in hooks:
                 hook.remove()
+            model.train(was_training)
 
-    tokens, keep = _token_texts(tokenizer, text, encoded)
     n_ids = input_ids.shape[-1]
     layers = {}
     for name, weights in recorded.items():
@@ -276,17 +426,61 @@ def _stream_share_hook(recorded, name):
     return record
 
 
-def _encode(tokenizer, text, add_special_tokens):
+def _encode(tokenizer, text, add_special_tokens, max_length=None):
     if not isinstance(text, str):
         raise TypeError("text must be a string")
+    kwargs = {"return_tensors": "pt", "add_special_tokens": add_special_tokens}
+    if max_length is not None:
+        kwargs["truncation"] = True
+        kwargs["max_length"] = max_length
     if getattr(tokenizer, "is_fast", False):
-        return tokenizer(
-            text, return_tensors="pt", add_special_tokens=add_special_tokens, return_offsets_mapping=True
+        kwargs["return_offsets_mapping"] = True
+    return tokenizer(text, **kwargs)
+
+
+def _safe_decode(tokenizer, token_ids):
+    try:
+        return tokenizer.decode(
+            token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
         )
-    return tokenizer(text, return_tensors="pt", add_special_tokens=add_special_tokens)
+    except TypeError:
+        return tokenizer.decode(token_ids)
 
 
-def _token_texts(tokenizer, text, encoded):
+def _slow_keep_positions(tokenizer, text, ids, special, add_special_tokens):
+    """Positions in `ids` belonging to `text`, dropping only tokenizer-added special tokens."""
+    if not add_special_tokens:
+        return list(range(len(ids)))
+    raw_ids = tokenizer.encode(text, add_special_tokens=False)
+    if not raw_ids:
+        return [i for i, token_id in enumerate(ids) if token_id not in special]
+    # Common case: raw_ids (or a truncated prefix of it) sits contiguously inside ids
+    n_raw = min(len(raw_ids), len(ids))
+    raw_prefix = raw_ids[:n_raw]
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    matches = [
+        s
+        for s in range(len(ids) - n_raw + 1)
+        if ids[s : s + n_raw] == raw_prefix
+        and all(t in special for t in ids[:s])
+        and all(t in special for t in ids[s + n_raw :])
+    ]
+    if matches:
+        # If text starts with a typed BOS token and BOS was also prepended, prefer the non-0 match
+        start = next((s for s in matches if s > 0 and ids[0] == bos_id), matches[0])
+        return list(range(start, start + n_raw))
+    # Fallback two-pointer alignment
+    keep, j = [], 0
+    for i, token_id in enumerate(ids):
+        if j < len(raw_ids) and token_id == raw_ids[j]:
+            keep.append(i)
+            j += 1
+        elif token_id not in special:
+            keep.append(i)
+    return keep
+
+
+def _token_texts(tokenizer, text, encoded, add_special_tokens=True):
     """
     The text of every token and the positions kept (the special tokens the tokenizer
     added are dropped, special tokens written in the text are kept). With a fast
@@ -295,7 +489,7 @@ def _token_texts(tokenizer, text, encoded):
     (pieces of one character show the character once).
     """
     ids = encoded["input_ids"][0].tolist()
-    special = set(tokenizer.all_special_ids)
+    special = set(getattr(tokenizer, "all_special_ids", None) or ())
     if "offset_mapping" in encoded:
         offsets = encoded["offset_mapping"][0].tolist()
         keep, tokens, previous_end = [], [], 0
@@ -303,16 +497,42 @@ def _token_texts(tokenizer, text, encoded):
             if token_id in special and start == end:
                 continue  # added by the tokenizer
             keep.append(i)
-            tokens.append(text[min(previous_end, start) : end] if end > previous_end else "")
+            tokens.append(text[previous_end:end] if end > previous_end else "")
             previous_end = max(previous_end, end)
         return tokens, keep
-    # Slow tokenizers: each token is what it adds to the decoded text
-    keep = [i for i, token_id in enumerate(ids) if token_id not in special]
-    tokens, decoded = [], ""
+
+    # Slow tokenizers: keep typed special tokens and decode incrementally in O(N),
+    # buffering split multi-byte UTF-8 sequences until the character completes.
+    keep = _slow_keep_positions(tokenizer, text, ids, special, add_special_tokens)
+    tokens: List[str] = []
+    anchor_ids: List[int] = []
+    anchor_text = ""
+    pending: List[int] = []
+    last_piece = ""
+
     for i in keep:
-        upto = tokenizer.decode([ids[k] for k in keep if k <= i])
-        tokens.append(upto[len(decoded):])
-        decoded = upto
+        pending.append(ids[i])
+        if anchor_ids:
+            combined = _safe_decode(tokenizer, anchor_ids + pending)
+            if combined.startswith(anchor_text):
+                piece = combined[len(anchor_text) :]
+            else:
+                piece = _safe_decode(tokenizer, pending)
+        else:
+            piece = _safe_decode(tokenizer, pending)
+
+        if piece.endswith("\ufffd") and len(pending) < 4:
+            tokens.append("")
+            last_piece = piece
+        else:
+            tokens.append(piece)
+            anchor_ids = list(pending)
+            anchor_text = _safe_decode(tokenizer, anchor_ids)
+            pending.clear()
+            last_piece = ""
+
+    if pending and tokens:
+        tokens[-1] = tokens[-1] + last_piece
     return tokens, keep
 
 

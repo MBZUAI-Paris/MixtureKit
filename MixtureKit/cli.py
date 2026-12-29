@@ -1,73 +1,210 @@
 """
 The `mixturekit` command.
 
-    mixturekit build config.yaml [--output DIR] [--push-to-hub ORG/NAME]
+    mixturekit build config.yaml [--output DIR] [--dry-run] [--push-to-hub ORG/NAME]
+    mixturekit inspect MODEL_OR_CONFIG [--json]
+    mixturekit upgrade MODEL [--base-model-class CLS]
+    mixturekit doctor [--json]
     mixturekit train config_training.yaml
-    mixturekit visualize MODEL [--text "..." --html routing.html]
+    mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--output DIR]
+    mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE] [--dry-run]
+    mixturekit visualize MODEL [--text "..." --html routing.html --json out.json --csv out.csv]
     mixturekit card MODEL [--repo-id ORG/NAME]
     mixturekit push MODEL ORG/NAME [--private]
-    mixturekit export MODEL OUTPUT
+    mixturekit export MODEL OUTPUT [--verify]
     mixturekit benchmark benchmark.yaml
 """
 
+from __future__ import annotations
+
 import argparse
+import csv
 import importlib.util
+import inspect as py_inspect
+import io
 import json
 import os
 import subprocess
 import sys
+from typing import Any, Dict, List, Optional, Sequence
+
+DEFAULT_TEXT = "Bonjour ! The integral of x^2 is x^3 / 3. صباح الخير يا صاحبي"
+DTYPES = ("bfloat16", "float16", "float32")
+VALID_METHODS = ("btx", "traditional", "bts")
 
 
-def _visualize(args):
-    if args.text is None and args.html is None:
-        if importlib.util.find_spec("streamlit") is None:
-            sys.exit("The visualizer app needs streamlit: install the vis extra, pip install 'mixturekit[vis]'")
+def _ensure_parent_dir(path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def _format_trace_json(trace: Any) -> str:
+    if hasattr(trace, "to_json"):
+        payload = trace.to_json()
+        return payload if isinstance(payload, str) else json.dumps(payload, indent=2)
+    data = {
+        "method": trace.method,
+        "tokens": trace.tokens,
+        "experts": trace.experts,
+        "expert_share": trace.expert_share(),
+        "layers": {name: weights.tolist() for name, weights in trace.layers.items()},
+    }
+    return json.dumps(data, indent=2)
+
+
+def _format_trace_csv(trace: Any) -> str:
+    if hasattr(trace, "to_csv"):
+        return trace.to_csv()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["token_index", "token", "dominant_expert", *trace.experts])
+    weights = trace.mean_weights().tolist()
+    dominant = trace.dominant_experts()
+    for idx, (tok, dom, row) in enumerate(zip(trace.tokens, dominant, weights)):
+        writer.writerow([idx, tok, trace.experts[dom], *[f"{w:.6f}" for w in row]])
+    return buf.getvalue()
+
+
+def _print_trace_summary(trace: Any) -> None:
+    if not hasattr(trace, "summary"):
+        return
+    try:
+        summary = trace.summary()
+    except Exception:
+        return
+    if not isinstance(summary, dict):
+        return
+    entropy = summary.get("normalized_entropy")
+    if entropy is None:
+        entropy = summary.get("mean_entropy", summary.get("entropy"))
+    cv = summary.get("load_imbalance_cv")
+    if isinstance(entropy, (int, float)) and isinstance(cv, (int, float)):
+        print(f"  routing entropy: {entropy:.3f} · load imbalance CV: {cv:.3f}")
+    elif isinstance(entropy, (int, float)):
+        print(f"  routing entropy: {entropy:.3f}")
+    dead = summary.get("dead_experts") or []
+    if dead:
+        names = [trace.experts[e] if isinstance(e, int) and 0 <= e < len(trace.experts) else str(e) for e in dead]
+        print(f"  WARNING: dead experts (unused): {', '.join(names)}")
+
+
+def _visualize(args: argparse.Namespace) -> int:
+    cli_mode = any(getattr(args, flag, None) is not None for flag in ("text", "html", "json", "csv"))
+    if not cli_mode:
+        missing = [pkg for pkg in ("streamlit", "pandas") if importlib.util.find_spec(pkg) is None]
+        if missing:
+            sys.exit(
+                f'The visualizer app needs {", ".join(missing)}: install the vis extra, '
+                'pip install "mixturekit[vis]"'
+            )
         app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "visualizer_app.py")
         command = [sys.executable, "-m", "streamlit", "run", app, "--server.port", str(args.port), "--"]
         command += [args.model] + (["--device", args.device] if args.device else [])
-        return subprocess.call(command)
+        try:
+            return subprocess.call(command)
+        except KeyboardInterrupt:
+            return 0
 
     from .routing import load_model, trace_routing
 
-    model, tokenizer = load_model(args.model, device=args.device)
-    text = args.text if args.text is not None else DEFAULT_TEXT
-    trace = trace_routing(model, tokenizer, text)
+    try:
+        model, tokenizer = load_model(args.model, device=args.device)
+        text = args.text if args.text is not None else DEFAULT_TEXT
+        trace = trace_routing(model, tokenizer, text)
+    except (ValueError, TypeError, OSError) as error:
+        sys.exit(str(error))
+
     share = trace.expert_share()
     print(f"{trace.method.upper()} · {len(trace.tokens)} tokens · {len(trace.layers)} layers")
     for name, fraction in zip(trace.experts, share):
         print(f"  {fraction:6.1%}  {name}")
-    path = args.html or "routing.html"
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("<!doctype html><meta charset='utf-8'><title>Token routing</title>")
-        f.write(trace.to_html(title=f"Token routing · {args.model}"))
-    print(f"written to {path}")
+    _print_trace_summary(trace)
+
+    try:
+        # Write HTML when requested, or as the default output when only --text is given
+        if args.html is not None or (args.json is None and args.csv is None):
+            html_path = args.html or "routing.html"
+            _ensure_parent_dir(html_path)
+            with open(html_path, "w", encoding="utf-8") as f:
+                f.write("<!doctype html><meta charset='utf-8'><title>Token routing</title>")
+                f.write(trace.to_html(title=f"Token routing · {args.model}"))
+            print(f"written to {html_path}")
+        if args.json is not None:
+            _ensure_parent_dir(args.json)
+            with open(args.json, "w", encoding="utf-8") as f:
+                f.write(_format_trace_json(trace))
+            print(f"written to {args.json}")
+        if args.csv is not None:
+            _ensure_parent_dir(args.csv)
+            with open(args.csv, "w", encoding="utf-8") as f:
+                f.write(_format_trace_csv(trace))
+            print(f"written to {args.csv}")
+    except OSError as error:
+        sys.exit(str(error))
     return 0
 
 
-DEFAULT_TEXT = "Bonjour ! The integral of x^2 is x^3 / 3. صباح الخير يا صاحبي"
-
-DTYPES = ("bfloat16", "float16", "float32")
-
-
-def _build(args):
-    import torch
+def _load_yaml_file(path: str) -> Any:
     import yaml
+
+    if not os.path.isfile(path):
+        sys.exit(f"{path}: no such file")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return yaml.safe_load(f)
+    except (yaml.YAMLError, OSError) as error:
+        sys.exit(f"{path}: {error}")
+
+
+def _validate_build_config(config: Any, source: str) -> Dict[str, Any]:
+    missing = [
+        key for key in ("moe_method", "model_type", "experts")
+        if not isinstance(config, dict) or key not in config or config[key] is None
+    ]
+    if missing:
+        sys.exit(f"{source}: missing {', '.join(missing)} (see examples/configs)")
+    if config["moe_method"] not in VALID_METHODS:
+        sys.exit(f"{source}: moe_method must be one of {', '.join(VALID_METHODS)}, got {config['moe_method']!r}")
+    if not isinstance(config["model_type"], str) or not config["model_type"].strip():
+        sys.exit(f"{source}: model_type must be a non-empty string")
+    experts = config["experts"]
+    if not isinstance(experts, list) or not experts:
+        sys.exit(f"{source}: experts must be a non-empty list")
+    for idx, entry in enumerate(experts):
+        if not isinstance(entry, dict) or not entry.get("model_id") or not isinstance(entry["model_id"], str):
+            sys.exit(f"{source}: experts[{idx}] must be a mapping with a string 'model_id'")
+
+    # Normalize explicit YAML null values as well as missing keys
+    if config.get("router_layers") is None:
+        config["router_layers"] = []
+    if config.get("router_layers_index") is None:
+        config["router_layers_index"] = []
+    if config.get("num_experts_per_tok") is None:
+        config["num_experts_per_tok"] = 2
+
+    if config["moe_method"] in ("btx", "traditional"):
+        top_k = config["num_experts_per_tok"]
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or not (1 <= top_k <= len(experts)):
+            sys.exit(
+                f"{source}: num_experts_per_tok must be an integer between 1 and {len(experts)}, got {top_k!r}"
+            )
+    return config
+
+
+def _build(args: argparse.Namespace) -> int:
+    import torch
 
     from . import build_moe
 
-    if not os.path.isfile(args.config):
-        sys.exit(f"{args.config}: no such file")
-    with open(args.config, encoding="utf-8") as f:
-        config = yaml.safe_load(f)
-    missing = [key for key in ("moe_method", "model_type", "experts") if not isinstance(config, dict) or key not in config]
-    if missing:
-        sys.exit(f"{args.config}: missing {', '.join(missing)} (see examples/configs)")
-    config.setdefault("router_layers", [])
-    config.setdefault("router_layers_index", [])
-    config.setdefault("num_experts_per_tok", 2)
+    config = _validate_build_config(_load_yaml_file(args.config), args.config)
+
     # Options of the build itself may sit in the file; the command line wins
-    file_dtype, file_output = config.pop("dtype", None), config.pop("output_dir", None)
+    file_dtype = config.pop("dtype", None)
+    file_output = config.pop("output_dir", None)
     file_streaming = config.pop("streaming", True)
+    if file_streaming is None:
+        file_streaming = True
     if not isinstance(file_streaming, bool):
         sys.exit(f"{args.config}: streaming must be true or false")
     dtype = args.dtype or file_dtype or "bfloat16"
@@ -75,7 +212,23 @@ def _build(args):
     streaming = file_streaming and not args.no_streaming
     if dtype not in DTYPES:
         sys.exit(f"dtype must be one of {', '.join(DTYPES)}")
-    path = build_moe(config, torch_dtype=getattr(torch, dtype), streaming=streaming, output_dir=output)
+
+    if args.dry_run:
+        from .inspect import format_inspect_report, inspect_config
+
+        try:
+            report = inspect_config(config, dtype=dtype)
+        except (ValueError, FileNotFoundError, OSError) as error:
+            sys.exit(str(error))
+        report["source"] = args.config
+        print(format_inspect_report(report))
+        return 0
+
+    try:
+        path = build_moe(config, torch_dtype=getattr(torch, dtype), streaming=streaming, output_dir=output)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
     # The configuration it was built from, with the datatype actually used
     saved = os.path.join(path, "mixturekit_config.json")
     with open(saved, encoding="utf-8") as f:
@@ -87,75 +240,404 @@ def _build(args):
     if args.push_to_hub:
         from .hub import push_to_hub
 
-        push_to_hub(path, args.push_to_hub, private=args.private)
+        try:
+            push_to_hub(path, args.push_to_hub, private=args.private)
+        except (ValueError, OSError) as error:
+            sys.exit(str(error))
         print(f"uploaded to https://huggingface.co/{args.push_to_hub}")
     return 0
 
 
-def _train(args):
-    if not os.path.isfile(args.config):
-        sys.exit(f"{args.config}: no such file")
-    if importlib.util.find_spec("trl") is None:
-        sys.exit("Training needs the training dependencies: pip install 'mixturekit[train]'")
-    from .train import main as train
+def _inspect(args: argparse.Namespace) -> int:
+    import yaml
 
-    train(args.config)
+    from .inspect import format_inspect_report, inspect_target
+
+    try:
+        report = inspect_target(args.target, dtype=args.dtype)
+    except (ValueError, FileNotFoundError, OSError, yaml.YAMLError) as error:
+        sys.exit(str(error))
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(format_inspect_report(report))
     return 0
 
 
-def _card(args):
-    from .hub import write_model_card
+def _suggest_base_model_class(model_dir: str) -> Optional[str]:
+    config_file = os.path.join(model_dir, "config.json")
+    if not os.path.isfile(config_file):
+        return None
+    try:
+        with open(config_file, encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if config.get("base_model_class"):
+        return str(config["base_model_class"])
+
+    import transformers
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING
+
+    for arch in config.get("architectures") or []:
+        if arch != "MixtureKitForCausalLM" and hasattr(transformers, arch):
+            return str(arch)
+
+    model_type = str(config.get("model_type") or "")
+    candidates = [model_type]
+    if model_type.endswith("_text"):
+        candidates.append(model_type[: -len("_text")])
+    for cand in candidates:
+        if cand in CONFIG_MAPPING:
+            cfg_cls = CONFIG_MAPPING[cand]
+            model_cls = MODEL_FOR_CAUSAL_LM_MAPPING.get(cfg_cls)
+            if model_cls is not None:
+                return model_cls.__name__
+    return None
+
+
+def _upgrade(args: argparse.Namespace) -> int:
+    from .upgrade import upgrade_checkpoint
+
+    if not os.path.isdir(args.model):
+        sys.exit(f"{args.model}: directory does not exist")
+
+    base_cls = args.base_model_class
+    if not base_cls:
+        config_file = os.path.join(args.model, "config.json")
+        existing_base = None
+        if os.path.isfile(config_file):
+            try:
+                with open(config_file, encoding="utf-8") as f:
+                    existing_base = json.load(f).get("base_model_class")
+            except (OSError, json.JSONDecodeError):
+                pass
+        if existing_base:
+            base_cls = existing_base
+        else:
+            suggestion = _suggest_base_model_class(args.model)
+            hint = f" (suggested: --base-model-class {suggestion})" if suggestion else " (e.g. --base-model-class Qwen3ForCausalLM)"
+            sys.exit(f"{args.model}: --base-model-class is required to upgrade this checkpoint{hint}")
 
     try:
-        print(write_model_card(args.model, repo_id=args.repo_id, overwrite=True))
-    except ValueError as error:
+        upgrade_checkpoint(args.model, base_cls)
+    except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
     return 0
 
 
-def _push(args):
+def _doctor(args: argparse.Namespace) -> int:
+    from .inspect import doctor_report, format_doctor_report
+
+    report = doctor_report()
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(format_doctor_report(report))
+    return 0
+
+
+def _train(args: argparse.Namespace) -> int:
+    if not os.path.isfile(args.config):
+        sys.exit(f"{args.config}: no such file")
+    missing = [pkg for pkg in ("trl", "datasets") if importlib.util.find_spec(pkg) is None]
+    if missing:
+        sys.exit(
+            f'Training needs {", ".join(missing)}: install the training dependencies, '
+            'pip install "mixturekit[train]"'
+        )
+    from .train import main as train
+
+    try:
+        train(args.config)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+    return 0
+
+
+def _card(args: argparse.Namespace) -> int:
+    from .hub import write_model_card
+
+    try:
+        print(write_model_card(args.model, repo_id=args.repo_id, overwrite=True))
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+    return 0
+
+
+def _push(args: argparse.Namespace) -> int:
     from .hub import push_to_hub
 
     try:
         push_to_hub(args.model, args.repo_id, private=args.private)
-    except ValueError as error:
+    except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
     print(f"uploaded to https://huggingface.co/{args.repo_id}")
     return 0
 
 
-def _export(args):
+def _export(args: argparse.Namespace) -> int:
     from .export import export_native
 
     try:
-        path = export_native(args.model, args.output)
-    except ValueError as error:
+        params = py_inspect.signature(export_native).parameters
+        if args.verify:
+            if "verify" not in params:
+                raise ValueError("This version of export_native does not support --verify")
+            path = export_native(args.model, args.output, verify=True)
+        elif "verify" in params:
+            path = export_native(args.model, args.output, verify=False)
+        else:
+            path = export_native(args.model, args.output)
+    except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
     print(f"native model: {path}")
     return 0
 
 
-def _benchmark(args):
-    import yaml
-
-    if not os.path.isfile(args.config):
-        sys.exit(f"{args.config}: no such file")
-    with open(args.config, encoding="utf-8") as f:
-        config = yaml.safe_load(f)
+def _benchmark(args: argparse.Namespace) -> int:
+    config = _load_yaml_file(args.config)
     if not isinstance(config, dict) or not config.get("models") or not config.get("tasks"):
         sys.exit(f"{args.config}: needs models and tasks (see examples/benchmark.yaml)")
     if importlib.util.find_spec("lm_eval") is None:
-        sys.exit("Benchmarks need lm-evaluation-harness: install the bench extra, pip install 'mixturekit[bench]'")
+        sys.exit(
+            'Benchmarks need lm-evaluation-harness: install the bench extra, pip install "mixturekit[bench]"'
+        )
     from .benchmark import run
 
     try:
         print(run(config))
-    except ValueError as error:
+    except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
     return 0
 
 
-def main(argv=None):
+def _load_prompts_file(path: str) -> List[str]:
+    if not os.path.isfile(path):
+        sys.exit(f"{path}: no such file")
+    _, ext = os.path.splitext(path.lower())
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw_text = f.read()
+    except OSError as error:
+        sys.exit(f"{path}: {error}")
+
+    prompts: List[str] = []
+    if ext in (".json", ".yaml", ".yml"):
+        try:
+            if ext == ".json":
+                parsed = json.loads(raw_text)
+            else:
+                import yaml
+
+                parsed = yaml.safe_load(raw_text)
+        except Exception as error:
+            sys.exit(f"{path}: {error}")
+        if isinstance(parsed, dict) and isinstance(parsed.get("prompts"), list):
+            parsed = parsed["prompts"]
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            sys.exit(f"{path}: expected a list of prompt strings")
+        prompts = [item.strip() for item in parsed if item.strip()]
+    else:
+        prompts = [line.strip() for line in raw_text.splitlines() if line.strip()]
+
+    if not prompts:
+        sys.exit(f"{path}: no prompts found")
+    return prompts
+
+
+def _print_calibrate_summary(result: Any, method: str) -> None:
+    if not isinstance(result, dict):
+        print(f"calibrated model ({method}): {result}")
+        return
+    output_dir = result.get("output_dir") or result.get("model_dir") or result.get("path")
+    used_method = result.get("method", method)
+    header = f"calibrated model ({used_method})"
+    if output_dir:
+        header += f": {output_dir}"
+    print(header)
+    n_routers = result.get(
+        "num_layers_calibrated",
+        result.get("num_routers", result.get("calibrated_routers", result.get("num_layers"))),
+    )
+    if n_routers is not None:
+        print(f"  routers calibrated: {n_routers}")
+    prompts_per_expert = result.get("prompts_per_expert")
+    if isinstance(prompts_per_expert, dict) and prompts_per_expert:
+        total = sum(prompts_per_expert.values())
+        detail = ", ".join(f"{name}={count}" for name, count in prompts_per_expert.items())
+        print(f"  calibration prompts: {total} ({detail})")
+    else:
+        n_samples = result.get("num_samples", result.get("num_prompts"))
+        n_tokens = result.get("num_tokens")
+        if n_samples is not None or n_tokens is not None:
+            parts = []
+            if n_samples is not None:
+                parts.append(f"{n_samples} samples")
+            if n_tokens is not None:
+                parts.append(f"{n_tokens} tokens")
+            print(f"  calibration data: {', '.join(parts)}")
+    accuracy = result.get(
+        "mean_train_accuracy",
+        result.get("accuracy", result.get("train_accuracy", result.get("mean_accuracy"))),
+    )
+    if isinstance(accuracy, (int, float)):
+        print(f"  router fit accuracy: {accuracy:.1%}")
+    entropy = result.get("mean_entropy")
+    if isinstance(entropy, (int, float)):
+        print(f"  mean routing entropy: {entropy:.3f}")
+
+
+def _calibrate(args: argparse.Namespace) -> int:
+    import contextlib
+
+    from .calibrate import calibrate_routers
+
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    try:
+        with ctx:
+            result = calibrate_routers(
+                args.model,
+                data=args.data,
+                method=args.method,
+                ridge_alpha=args.ridge_alpha,
+                output_dir=args.output,
+                device=args.device,
+                max_length=args.max_length,
+            )
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = result if isinstance(result, dict) else {"output_dir": str(result), "method": args.method}
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        _print_calibrate_summary(result, args.method)
+    return 0
+
+
+def _print_prune_summary(result: Any, dry_run: bool) -> None:
+    if not isinstance(result, dict):
+        prefix = "prune plan (dry-run)" if dry_run else "pruned model"
+        print(f"{prefix}: {result}")
+        return
+
+    is_dry = bool(result.get("dry_run", dry_run))
+    output_dir = result.get("output_dir") or result.get("path")
+    if is_dry:
+        print("Expert pruning plan (dry-run)")
+    elif output_dir:
+        print(f"pruned model: {output_dir}")
+    else:
+        print("Expert utilization analysis")
+
+    # Expert loads (dict or list paired with expert names)
+    loads = result.get("expert_loads") or result.get("expert_load") or result.get("loads")
+    experts = result.get("experts") or result.get("expert_names")
+    if isinstance(loads, dict) and loads:
+        print("  expert loads:")
+        for name, val in loads.items():
+            if isinstance(val, (int, float)):
+                print(f"    {val:6.1%}  {name}")
+            else:
+                print(f"    {val}  {name}")
+    elif isinstance(loads, list) and loads:
+        labels = experts if isinstance(experts, list) and len(experts) == len(loads) else [f"expert {i}" for i in range(len(loads))]
+        print("  expert loads:")
+        for name, val in zip(labels, loads):
+            if isinstance(val, (int, float)):
+                print(f"    {val:6.1%}  {name}")
+            else:
+                print(f"    {val}  {name}")
+
+    dead = result.get("dead_experts")
+    if dead is not None:
+        threshold = result.get("threshold")
+        suffix = f" (<{threshold:.1%})" if isinstance(threshold, (int, float)) else ""
+        if dead:
+            print(f"  dead experts{suffix}: {', '.join(str(e) for e in dead)}")
+        else:
+            print(f"  dead experts{suffix}: none")
+
+    mean_entropy = result.get("mean_entropy")
+    if isinstance(mean_entropy, (int, float)):
+        print(f"  mean routing entropy: {mean_entropy:.3f}")
+
+    dropped = result.get("dropped_experts", result.get("drop_experts", result.get("pruned_experts")))
+    if dropped is not None:
+        label = "would drop" if is_dry else "dropped"
+        print(f"  {label}: {', '.join(str(e) for e in dropped) if dropped else 'none'}")
+
+    kept = result.get("kept_experts", result.get("remaining_experts"))
+    if kept is not None:
+        label = "would keep" if is_dry else "kept"
+        print(f"  {label}: {', '.join(str(e) for e in kept) if kept else 'none'}")
+
+    before = result.get("old_num_experts", result.get("num_experts_before"))
+    after = result.get("new_num_experts", result.get("num_experts_after"))
+    if before is not None and after is not None:
+        top_k = result.get("num_experts_per_tok")
+        top_k_note = f" (top-{top_k})" if top_k is not None else ""
+        print(f"  experts: {before} -> {after}{top_k_note}")
+
+    p_before = result.get("parameters_before", result.get("params_before"))
+    p_after = result.get("parameters_after", result.get("params_after"))
+    if isinstance(p_before, (int, float)) and isinstance(p_after, (int, float)):
+        print(f"  parameters: {p_before:,} -> {p_after:,}")
+
+
+def _prune(args: argparse.Namespace) -> int:
+    from .prune import analyze_experts, prune_experts
+
+    prompts = _load_prompts_file(args.prompts) if args.prompts else None
+    drop_experts: Optional[List[Any]] = None
+    if args.drop:
+        drop_experts = [int(item) if item.isdigit() else item for item in args.drop]
+
+    analyze_only = args.output is None and prompts is not None and not drop_experts
+    is_dry = bool(args.dry_run or analyze_only)
+
+    if not analyze_only and not args.dry_run and args.output is None:
+        sys.exit("Specify --output DIR to write the pruned model, or pass --dry-run / --prompts FILE to analyze.")
+    if not analyze_only and not drop_experts and not prompts:
+        sys.exit("Provide --drop EXPERT ... or --prompts FILE to select experts to prune.")
+
+    import contextlib
+
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    try:
+        with ctx:
+            if analyze_only:
+                result = analyze_experts(
+                    args.model,
+                    prompts,
+                    threshold=args.threshold,
+                    device=args.device,
+                )
+            else:
+                result = prune_experts(
+                    args.model,
+                    args.output,
+                    drop_experts=drop_experts,
+                    prompts=prompts,
+                    threshold=args.threshold,
+                    device=args.device,
+                    dry_run=bool(args.dry_run),
+                )
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = result if isinstance(result, dict) else {"output_dir": str(result), "dry_run": is_dry}
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        _print_prune_summary(result, dry_run=is_dry)
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="mixturekit", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -164,13 +646,88 @@ def main(argv=None):
     build.add_argument("--output", help="the output directory (default: models_merge/<model_type>)")
     build.add_argument("--dtype", choices=DTYPES, help="weights datatype (default: bfloat16)")
     build.add_argument("--no-streaming", action="store_true", help="load the full experts")
+    build.add_argument("--dry-run", action="store_true", help="validate config and estimate sizes without loading weights")
     build.add_argument("--push-to-hub", metavar="ORG/NAME", help="upload the merged model with its card")
     build.add_argument("--private", action="store_true", help="create the Hub repository as private")
     build.set_defaults(handler=_build)
 
+    inspect_cmd = commands.add_parser(
+        "inspect", help="inspect a YAML build config or a merged model checkpoint without loading weights"
+    )
+    inspect_cmd.add_argument("target", help="a merged model directory or a YAML build config")
+    inspect_cmd.add_argument("--dtype", choices=DTYPES, help="override dtype when inspecting a YAML config")
+    inspect_cmd.add_argument("--json", action="store_true", help="print the inspection report as JSON")
+    inspect_cmd.set_defaults(handler=_inspect)
+
+    upgrade = commands.add_parser(
+        "upgrade", help="upgrade a merged model checkpoint to the current MixtureKit modeling files"
+    )
+    upgrade.add_argument("model", help="the directory of the merged model")
+    upgrade.add_argument(
+        "--base-model-class",
+        help="transformers causal LM class of the experts, e.g. Qwen3ForCausalLM or Gemma3ForCausalLM",
+    )
+    upgrade.set_defaults(handler=_upgrade)
+
+    doctor = commands.add_parser(
+        "doctor", help="check Python, PyTorch, transformers, devices, optional extras, and Hub auth"
+    )
+    doctor.add_argument("--json", action="store_true", help="print diagnostics as JSON")
+    doctor.set_defaults(handler=_doctor)
+
     train = commands.add_parser("train", help="train the routers (or stitch layers) of a merged model")
     train.add_argument("config", help="a YAML training configuration (see config_training.yaml)")
     train.set_defaults(handler=_train)
+
+    calibrate = commands.add_parser(
+        "calibrate", help="calibrate routers in closed form without gradient training (ridge or prototype)"
+    )
+    calibrate.add_argument("model", help="the directory of the merged model")
+    calibrate.add_argument("--data", help="JSON/YAML/JSONL calibration prompts file (defaults to expert prompts)")
+    calibrate.add_argument(
+        "--method",
+        choices=("ridge", "prototype"),
+        default="ridge",
+        help="closed-form router calibration solver (default: ridge)",
+    )
+    calibrate.add_argument(
+        "--ridge-alpha",
+        type=float,
+        default=1.0,
+        help="L2 regularization strength for ridge calibration (default: 1.0)",
+    )
+    calibrate.add_argument("--output", help="output directory for the calibrated checkpoint (default: in-place)")
+    calibrate.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    calibrate.add_argument("--max-length", type=int, default=512, help="maximum sequence length (default: 512)")
+    calibrate.add_argument("--json", action="store_true", help="print calibration summary as JSON")
+    calibrate.set_defaults(handler=_calibrate)
+
+    prune = commands.add_parser(
+        "prune", help="analyze expert utilization and prune dead or selected experts from a merged model"
+    )
+    prune.add_argument("model", help="the directory of the merged model")
+    prune.add_argument("--output", help="output directory for the pruned checkpoint")
+    prune.add_argument(
+        "--drop",
+        action="extend",
+        nargs="+",
+        metavar="EXPERT",
+        help="expert index or name to remove (repeatable)",
+    )
+    prune.add_argument(
+        "--prompts",
+        help="text, JSON, or YAML file of prompts used to measure expert utilization",
+    )
+    prune.add_argument(
+        "--threshold",
+        type=float,
+        default=0.01,
+        help="average load threshold below which an expert is considered dead (default: 0.01)",
+    )
+    prune.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    prune.add_argument("--dry-run", action="store_true", help="print expert loads and pruning plan without writing files")
+    prune.add_argument("--json", action="store_true", help="print analysis or pruning summary as JSON")
+    prune.set_defaults(handler=_prune)
 
     visualize = commands.add_parser(
         "visualize", help="see which experts every token is routed to"
@@ -178,6 +735,8 @@ def main(argv=None):
     visualize.add_argument("model", help="a local directory or a Hub id of a merged model")
     visualize.add_argument("--text", help="route this text and write an HTML view instead of opening the app")
     visualize.add_argument("--html", help="where to write the HTML view (default: routing.html)")
+    visualize.add_argument("--json", help="write the routing trace as JSON to this path")
+    visualize.add_argument("--csv", help="write the routing trace as CSV to this path")
     visualize.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
     visualize.add_argument("--port", type=int, default=8501, help="port of the app (default: 8501)")
     visualize.set_defaults(handler=_visualize)
@@ -194,10 +753,16 @@ def main(argv=None):
     push.set_defaults(handler=_push)
 
     export = commands.add_parser(
-        "export", help="write a traditional MoE as a native Mixtral or Qwen3-MoE model (GGUF, vLLM, ...)"
+        "export",
+        help="write a traditional MoE as a native Mixtral, Qwen2-MoE, Qwen3-MoE, or Granite-MoE model (GGUF, vLLM, ...)",
     )
     export.add_argument("model", help="the directory of the merged model")
     export.add_argument("output", help="the directory of the native model")
+    export.add_argument(
+        "--verify",
+        action="store_true",
+        help="validate exported config and safetensors keys against the native target architecture",
+    )
     export.set_defaults(handler=_export)
 
     benchmark = commands.add_parser(

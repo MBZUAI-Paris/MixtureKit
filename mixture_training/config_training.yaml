@@ -25,23 +25,24 @@ response_template: "<start_of_turn>model\n"
 # Training Arguments (SFTConfig)
 output_dir: "Output Directory"
 num_train_epochs: 1
-warmup_ratio: 0.05 # Or warmpu_steps
+warmup_steps: 100
 per_device_train_batch_size: 4
 per_device_eval_batch_size: 1
-# The number of forward passes with batch_size before applying the forward pass
+# The number of forward passes with batch_size before applying the optimizer step
 gradient_accumulation_steps: 1
 # Recomputing the gradients instead of storing in the memory
 gradient_checkpointing: True
 learning_rate: 3.0e-6
 lr_scheduler_type: "cosine"
 logging_steps: 1
-logging_dir: "logs-training"
+# Set the TENSORBOARD_LOGGING_DIR environment variable to customize TensorBoard log output
 save_strategy: "steps"
 save_steps: 4000
 eval_strategy: "no"
 group_by_length: False
 bf16: True
-dataset_text_field: "messages"
+# Leave dataset_text_field unset so TRL auto-detects conversational "messages" datasets
+# and applies chat_template (or defaults to the "text" column)
 report_to: "none"
 run_name: "Run Name"
 # Trainer Arguments

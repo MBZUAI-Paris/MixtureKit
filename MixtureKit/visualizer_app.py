@@ -6,13 +6,72 @@ The routing visualizer, a Streamlit app.
 """
 
 import argparse
+import gc
+import json
 import os
 import sys
 
 import streamlit as st
+import torch
 
 from MixtureKit.cli import DEFAULT_TEXT
 from MixtureKit.routing import PALETTE, available_devices, default_device, load_model, trace_routing
+
+DEFAULT_DEMO_PROMPTS = [
+    {
+        "label": "Multilingual",
+        "text": DEFAULT_TEXT,
+    },
+    {
+        "label": "Code + Math",
+        "text": (
+            "Write a Python function to compute the integral of x^2 from 0 to n:\n"
+            "def integrate_square(n: float) -> float:\n"
+            "    return (n ** 3) / 3.0"
+        ),
+    },
+    {
+        "label": "Reasoning",
+        "text": (
+            "A train leaves Paris at 09:00 traveling at 120 km/h. Another leaves Lyon "
+            "460 km away at 10:00 at 140 km/h. At what time do they meet? Let's solve step by step."
+        ),
+    },
+]
+
+
+def _demo_prompts():
+    raw = os.environ.get("MIXTUREKIT_DEMO_PROMPTS", "").strip()
+    if not raw:
+        return DEFAULT_DEMO_PROMPTS
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return DEFAULT_DEMO_PROMPTS
+    if not isinstance(parsed, list):
+        return DEFAULT_DEMO_PROMPTS
+    valid = [
+        {"label": item["label"].strip(), "text": item["text"]}
+        for item in parsed
+        if isinstance(item, dict)
+        and isinstance(item.get("label"), str)
+        and item["label"].strip()
+        and isinstance(item.get("text"), str)
+        and item["text"].strip()
+    ]
+    return valid or DEFAULT_DEMO_PROMPTS
+
+
+def _set_prompt(prompt_text):
+    st.session_state["routing_text"] = prompt_text
+
+
+def _streamlit_version():
+    parts = []
+    for part in st.__version__.split(".")[:2]:
+        digits = "".join(ch for ch in part if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
 
 
 def _arguments():
@@ -28,9 +87,54 @@ def _arguments():
     return args
 
 
-@st.cache_resource(show_spinner="Loading the model...")
+@st.cache_resource(max_entries=1, show_spinner="Loading the model...")
 def _load(model_id, device):
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return load_model(model_id, device=device)
+
+
+def _render_layer_load_chart(load_df, experts, order):
+    colours = [PALETTE[i % len(PALETTE)] for i in range(len(experts))]
+    try:
+        import altair as alt
+
+        long_df = load_df.reset_index(names="layer").melt(
+            id_vars="layer", var_name="expert", value_name="load"
+        )
+        expert_rank = {name: i for i, name in enumerate(experts)}
+        long_df["expert_order"] = long_df["expert"].map(expert_rank)
+        chart = (
+            alt.Chart(long_df)
+            .mark_bar()
+            .encode(
+                y=alt.Y("layer:N", sort=order, title=None),
+                x=alt.X("load:Q", stack="normalize", title="Mean expert load"),
+                color=alt.Color(
+                    "expert:N",
+                    scale=alt.Scale(domain=list(experts), range=colours),
+                    legend=alt.Legend(title="Expert", orient="bottom"),
+                ),
+                order=alt.Order("expert_order:Q"),
+                tooltip=[
+                    alt.Tooltip("layer:N", title="Layer"),
+                    alt.Tooltip("expert:N", title="Expert"),
+                    alt.Tooltip("load:Q", title="Mean weight", format=".1%"),
+                ],
+            )
+        )
+        if _streamlit_version() >= (1, 50):
+            st.altair_chart(chart, width="stretch")
+        else:
+            st.altair_chart(chart, use_container_width=True)
+    except ImportError:
+        # Fallback when Altair is unavailable: match Vega-Lite's alphabetical colour domain
+        sorted_colours = [
+            PALETTE[i % len(PALETTE)]
+            for i in sorted(range(len(experts)), key=experts.__getitem__)
+        ]
+        st.bar_chart(load_df, horizontal=True, stack=True, color=sorted_colours)
 
 
 def main():
@@ -39,11 +143,24 @@ def main():
 
     with st.sidebar:
         st.header("Model")
-        model_id = st.text_input("Merged model (directory or Hub id)", value=args.model, disabled=args.fixed)
+        model_id = st.text_input(
+            "Merged model (directory or Hub id)", value=args.model, disabled=args.fixed
+        )
         devices = available_devices()
-        if args.device and args.device not in devices:
-            devices.insert(0, args.device)
-        device = st.selectbox("Device", devices, index=devices.index(args.device or default_device()))
+        default_dev = args.device or default_device()
+        if default_dev not in devices:
+            devices.insert(0, default_dev)
+        device = st.selectbox(
+            "Device",
+            devices,
+            index=devices.index(default_dev),
+            disabled=args.fixed,
+        )
+
+    # Enforce server-side locks when MIXTUREKIT_MODEL fixes the Space configuration
+    if args.fixed:
+        model_id = args.model
+        device = default_dev
 
     st.title("Which expert does every token use?")
     if not model_id:
@@ -58,11 +175,35 @@ def main():
     # A link can carry the text: ?text=...
     initial = st.query_params.get("text") or DEFAULT_TEXT
     limit = 2000 if args.fixed else None
-    text = st.text_area("Text", value=initial[:limit] if limit else initial, height=120, max_chars=limit)
+    if "routing_text" not in st.session_state:
+        st.session_state["routing_text"] = initial[:limit] if limit else initial
+
+    stretch_kwargs = {"width": "stretch"} if _streamlit_version() >= (1, 50) else {"use_container_width": True}
+
+    demo_prompts = _demo_prompts()
+    if demo_prompts:
+        chip_cols = st.columns(len(demo_prompts))
+        for idx, (col, chip) in enumerate(zip(chip_cols, demo_prompts)):
+            chip_text = chip["text"][:limit] if limit else chip["text"]
+            col.button(
+                chip["label"],
+                key=f"demo_prompt_{idx}",
+                on_click=_set_prompt,
+                args=(chip_text,),
+                **stretch_kwargs,
+            )
+
+    text = st.text_area("Text", key="routing_text", height=120, max_chars=limit)
+    if limit is not None:
+        text = text[:limit]
     if not text.strip():
         st.warning("Type some text to route.")
         return
-    trace = trace_routing(model, tokenizer, text)
+    try:
+        trace = trace_routing(model, tokenizer, text)
+    except Exception as error:
+        st.error(f"Cannot trace routing: {error}")
+        return
     layer_names = list(trace.layers)
 
     with st.sidebar:
@@ -73,7 +214,28 @@ def main():
         )
     layers = chosen or None
 
-    st.html(trace.to_html(layers=layers, title="Main expert of every token"))
+    html_card = trace.to_html(layers=layers, title="Main expert of every token")
+    st.html(html_card)
+
+    html_document = (
+        "<!doctype html><meta charset='utf-8'><title>Token routing</title>"
+        + trace.to_html(layers=layers, title=f"Token routing · {model_id}")
+    )
+    dl_html, dl_json, _ = st.columns([1, 1, 4])
+    dl_html.download_button(
+        "Download HTML",
+        data=html_document,
+        file_name="routing.html",
+        mime="text/html",
+        **stretch_kwargs,
+    )
+    dl_json.download_button(
+        "Download JSON",
+        data=trace.to_json(),
+        file_name="routing.json",
+        mime="application/json",
+        **stretch_kwargs,
+    )
 
     import pandas as pd
 
@@ -85,16 +247,38 @@ def main():
     left, right = st.columns(2)
     with left:
         st.subheader("Expert weights per token (%)")
-        st.dataframe(table, width="stretch")
+        if _streamlit_version() >= (1, 49):
+            st.dataframe(table, width="stretch")
+        else:
+            st.dataframe(table, use_container_width=True)
     with right:
         st.subheader("Load of every expert per layer")
-        # Numbered labels, padded: the chart sorts its categories as text
-        width = len(str(len(layer_names) - 1))
+        health = trace.summary()
+        m1, m2, m3 = st.columns(3)
+        m1.metric(
+            "Mean entropy",
+            f"{health['mean_entropy']:.2f}",
+            help="Normalized Shannon entropy across layers (0 = collapsed, 1 = uniform).",
+        )
+        m2.metric(
+            "Load imbalance (CV)",
+            f"{health['load_imbalance_cv']:.2f}",
+            help="Coefficient of variation of expert loads (lower is more balanced).",
+        )
+        m3.metric(
+            "Dead experts",
+            str(len(health["dead_experts"])),
+            help="Experts receiving <1% average load across layers.",
+        )
+        if health["dead_experts"]:
+            st.warning(
+                f"Dead experts (<1% average load): {', '.join(health['dead_experts'])}"
+            )
+        # Numbered labels, padded: preserves layer order on the axis
+        width = len(str(max(len(layer_names) - 1, 0)))
         order = [f"{i:0{width}d} · {name}" for i, name in enumerate(layer_names)]
         load = pd.DataFrame(trace.layer_load().tolist(), columns=trace.experts, index=order)
-        # The colours of the experts in the token view
-        colours = [PALETTE[i % len(PALETTE)] for i in range(len(trace.experts))]
-        st.bar_chart(load, horizontal=True, stack=True, color=colours)
+        _render_layer_load_chart(load, trace.experts, order)
         st.caption(
             "Mean weight of each expert over the tokens. A layer where one expert takes "
             "everything has collapsed routing."
