@@ -111,7 +111,7 @@ artifacts = ["MixtureKit/_studio_dist/**"]
 [tool.hatch.version]
 source = "vcs"
 # Used when installing from a zip archive, without the git history
-raw-options = { fallback_version = "1.2.0" }
+raw-options = { fallback_version = "2.0.0" }
 
 [tool.ruff]
 target-version = "py310"

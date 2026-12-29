@@ -5,16 +5,25 @@ All notable changes to MixtureKit are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] - Unreleased
+## [2.0.0] - 2026-12-29
 
 ### Added
 
-- **MixtureKit Studio (`mixturekit studio` / `MixtureKit.studio_api` / `MixtureKit.create_studio_app`)**:
-  Added a 60fps React/TypeScript + FastAPI interactive MoE routing workbench featuring
-  **instant layer scrubbing**, **live SteerMoE sliders**, **Before-vs-After diff**, a
-  **Domain Specialization heatmap**, and **1-click PNG Social Card export**.
+- **Universal Pluggable `RoutingAdapter` Registry & Hook-Based SteerMoE (`MixtureKit.routing_adapters`)**:
+  Generalized `trace_routing()`, `trace_generation()`, `expert_steering()`, `discover_behavioral_experts()`, `steered_generate()`, and **MixtureKit Studio** so they work out of the box on **any MoE architecture**—MixtureKit merges (`traditional`, `btx`, `bts`), exported native checkpoints, native Hugging Face MoEs (`Mixtral`, `Qwen2-MoE`, `Qwen3-MoE`, `OLMoE`, `DeepSeek-V2/V3`, `Granite-MoE`, `Phi-MoE`, `DBRX`, `Switch`, `JetMoE`, `Llama-4`, `Gemma-4` across Transformers 4.x and 5.x fused 3D tuple routers), and custom PyTorch `nn.Module` MoEs (`GenericPyTorchMoeAdapter`), plus `register_routing_adapter()` for custom architectures. Added `compute_routing_weights()` supporting `topk_softmax`, `softmax_topk`, `sigmoid_topk`, `e_score_correction_bias`, and adaptive `router_top_p`.
+- **Autoregressive Generation Tracing & Unified Studio JSON Schema (`trace_generation`, `to_studio_json`, `POST /api/trace-generation`)**:
+  Added `GenerationRoutingTrace` and `trace_generation()` capturing layer-by-layer routing across both prefill and autoregressive decode tokens (KV-cached and uncached), plus `RoutingTrace.to_studio_json()` / `from_studio_json()` for lossless client-side Studio import/export.
+- **MixtureKit Studio v2 (`mixturekit studio` / `MixtureKit.studio_api` / `MixtureKit.create_studio_app`)**:
+  Added a universal 60fps React 19 / TypeScript / Tailwind v4 + FastAPI MoE routing observatory scaled to **256+ experts**, featuring:
+  - **3-Way Routing Inspector**: **Token Ribbon** (60fps layer scrubber), **Layer × Token Matrix** (HiDPI Canvas heatmap with Dominant Expert & Routing Entropy modes), and **Token Flow** (interactive SVG layer-to-layer trajectory river for any clicked token).
+  - **Live Generation Tab**: prefill vs. decode token routing with Prefill/Decode share comparison and animated Demo Mode playback.
+  - **64–256+ Expert Scale**: golden-angle procedural palette beyond 8 experts, Top-K + `"Other (N)"` stacked bars & Top-12×12 co-activation heatmap, searchable/sortable SteerMoE sliders with 1-click Boost/Mute actions, and a built-in **OLMoE-1B-7B (64 Experts · Top-8 · 16 Layers)** showcase preset.
+  - **Offline Trace JSON Drop-In**: drag-and-drop any `trace.json` straight into the browser Studio (100% client-side on GitHub Pages at `https://mbzuai-paris.github.io/MixtureKit/studio/` with zero backend).
+  - **Before-vs-After diff**, **Domain Specialization heatmap**, **Contrastive SteerMoE Discovery**, and **1-click 2x PNG Social Card export**.
   - Added the `mixturekit studio [MODEL] [--compare MODEL_B] [--device DEV] [--host 127.0.0.1] [--port 7860] [--lock-model]` CLI command and `--backend {auto,studio,streamlit}` on `mixturekit visualize` (auto-launching Studio on port `7860` when `fastapi`, `uvicorn`, and `MixtureKit/_studio_dist/index.html` are available, with seamless fallback to the legacy Streamlit visualizer on port `8501`).
   - Added lazy top-level export `MixtureKit.create_studio_app`, new optional extra `mixturekit[studio]` (also bundled in `mixturekit[vis]`), wheel artifact packaging for `MixtureKit/_studio_dist/**`, and a 2-stage `node:22-slim` + `python:3.12-slim` Hugging Face Space `space/Dockerfile` on port `7860` with `MIXTUREKIT_LOCK_MODEL=1` and `/api/health` healthcheck.
+- **Zero-Friction Onboarding & Ecosystem Discovery (`mixturekit init`, Hub Badges, `docs/llms.txt`)**:
+  Added `mixturekit init` scaffolding 8 curated starter YAML presets (`traditional`, `lora-moe`, `della`, `btx`, `bts`, `vlm`, `heterogeneous`, `ablation`), viral `Built with MixtureKit` + `Inspect in MixtureKit Studio` badges on every generated HF Model Card, and `docs/llms.txt` deployed automatically to GitHub Pages.
 - **SteerMoE behavioral expert discovery & inference-time steering (`mixturekit steer` / `MixtureKit.steer`, ICLR 2026)**:
   Added `discover_behavioral_experts`, `expert_steering`, and `steered_generate` to identify
   behaviorally selective `(layer, expert)` pairs from contrasting positive/negative prompt
