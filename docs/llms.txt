@@ -25,7 +25,7 @@ pip install "mixturekit[bench]"         # + lm-evaluation-harness benchmarking
 - `mixturekit upcycle MODEL MODEL_TYPE --num-splits 4 --top-k 2 [--shared-expert]`: dense-to-MoE fine-grained neuron upcycling.
 - `mixturekit calibrate MODEL [--data FILE] --method ridge|prototype`: closed-form router calibration in seconds.
 - `mixturekit train train_config.yaml`: router / stitch training with Switch aux loss, DeepSeek-V3 aux-loss-free bias (`router_bias_update_speed`), ST-MoE z-loss (`router_z_loss_coef`), live `RouterHealthCallback`, and optional LoRA.
-- `mixturekit studio [MODEL] [--compare MODEL_B] [--port 7860]`: 60fps React/TypeScript + FastAPI routing & SteerMoE workbench.
+- `mixturekit studio [MODEL] [--compare MODEL_B] [--port 7860]`: universal 60fps React/TypeScript + FastAPI MoE routing & SteerMoE observatory for MixtureKit merges AND any native HF MoE (Mixtral, Qwen2/3-MoE, OLMoE, DeepSeek, Granite, up to 256+ experts) with Layer × Token Matrix, Token Flow, Live Autoregressive Generation tracing, and drag-and-drop JSON trace import.
 - `mixturekit visualize MODEL [--text ...] [--compare MODEL_B] [--prompts-file corpus.yaml] [--html OUT] [--json OUT] [--csv OUT]`: HTML routing trace, before-vs-after diff, or interactive corpus report.
 - `mixturekit steer MODEL --pos pos.txt --neg neg.txt`: SteerMoE (ICLR 2026) contrastive behavioral expert discovery.
 - `mixturekit compress MODEL OUT --rank 16`: D²-MoE / MoE-SVD Delta-SVD expert compression.
@@ -60,7 +60,8 @@ from MixtureKit import (
     compress_experts_svd, expand_experts,
     discover_behavioral_experts, expert_steering, steered_generate,
     audit_quantization, run_ablation, generate_serving_bundle,
-    trace_corpus, create_studio_app,
+    trace_corpus, trace_generation, RoutingAdapter, register_routing_adapter,
+    detect_routing_adapter, create_studio_app,
 )
 ```
 

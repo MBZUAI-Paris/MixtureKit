@@ -10,12 +10,16 @@ illustration, with its routers trained briefly (250 steps) on Egyptian chat in b
 
 ## MixtureKit Studio (and legacy Streamlit app)
 
-**MixtureKit Studio** is a 60fps React/TypeScript + FastAPI interactive routing workbench
-designed for exploring MoE routing traces without page-reload lag:
+**MixtureKit Studio** is a universal 60fps React/TypeScript + FastAPI MoE routing
+observatory that works on **MixtureKit merges** (Traditional, BTX, BTS), **exported native
+checkpoints**, **any Hugging Face MoE** (Mixtral, Qwen2/3-MoE, OLMoE, DeepSeek-V2/V3,
+Granite-MoE, Phi-MoE, DBRX, Switch, JetMoE, Llama-4 / Gemma-4 MoE across Transformers 4.x
+and 5.x), and **custom PyTorch MoE models** via the pluggable `RoutingAdapter` registry:
 
 ```bash
 pip install "mixturekit[vis]"                            # or "mixturekit[studio]" for Studio only
-mixturekit studio models_merge/gemmax                    # launch Studio directly on http://127.0.0.1:7860
+mixturekit studio models_merge/gemmax                    # launch Studio on a MixtureKit merge
+mixturekit studio allenai/OLMoE-1B-7B-0924               # or ANY native Hugging Face MoE!
 mixturekit studio my-org/my-moe --compare my-org/my-moe-cal --lock-model
 mixturekit visualize models_merge/gemmax                 # auto-launches Studio if available, else Streamlit
 mixturekit visualize models_merge/gemmax --backend streamlit   # force legacy Streamlit app on port 8501
@@ -25,11 +29,13 @@ It runs on CUDA, Apple silicon (MPS) or CPU (`--device` to choose) and includes:
 
 | Capability | What it gives you |
 | --- | --- |
-| **Instant layer scrubbing** | Glide across every routed layer (or aggregated mean routing) at 60fps with color-coded tokens, hover probability bars, per-layer load charts, **mean normalized entropy** (0 = collapsed, 1 = balanced), **load imbalance CV**, and **dead-expert warning** banners |
-| **Live SteerMoE sliders** | Tune per-expert router logit bias sliders (`-5.0` to `+5.0`) and disable experts (`-inf` masking, keeping at least 1 active) to see token routing colors and layer charts update immediately without modifying checkpoint weights |
-| **Before-vs-After diff** | Compare two checkpoints side by side (via `--compare MODEL_B` or the Studio compare control) showing **token flip rate**, **entropy** & **CV deltas**, **dead experts recovered**, side-by-side highlighted tokens, and downloadable comparison artifacts |
-| **Domain Specialization heatmap** | Run multi-domain prompt corpora directly in the workbench to inspect the Domain × Expert specialization matrix, domain purity score, and expert co-activation matrix |
-| **1-click PNG Social Card export** | Export a clean, high-DPI PNG routing card ready for papers, blog posts, and social media, alongside HTML, JSON, and CSV exports |
+| **Universal MoE Adapter Registry** | Auto-detects MixtureKit (`traditional`/`btx`/`bts`), native HF MoEs (both 4.x raw-logit routers and 5.x fused 3D tuple routers, `softmax_topk`, `sigmoid_topk`, `router_top_p`, and `e_score_correction_bias`), and generic PyTorch MoEs—or register your own via `register_routing_adapter()` |
+| **3-Way Routing Inspector** | Switch seamlessly between **Token Ribbon** (color-coded text + 60fps layer scrubber), **Layer × Token Matrix** (HiDPI 60fps Canvas heatmap with Dominant Expert & Routing Entropy modes), and **Token Flow** (interactive SVG layer-to-layer trajectory river for any clicked token) |
+| **64–256+ Expert Scalability** | Procedural perceptually distinct palette for arbitrary $E$, Top-$K$ + `"Other (N)"` stacked layer bars, Top-$K \times K$ co-activation submatrix, and searchable/sortable SteerMoE sliders with 1-click Boost/Mute actions (try the built-in **OLMoE-1B-7B 64-expert** preset!) |
+| **Live Autoregressive Generation** | Trace prefill + token-by-token decode routing (`POST /api/trace-generation` or Python `trace_generation()`) with separate Prefill vs. Decode expert share comparison and animated Demo Mode playback |
+| **Universal SteerMoE sliders** | Tune per-expert router logit biases (`-5.0` to `+5.0`) and disable experts (`-inf` masking) on MixtureKit *or* native HF MoE models via universal router hooks |
+| **Offline Trace JSON Drop-In** | Drag and drop any `trace.to_studio_json()` or `mixturekit visualize --json` file straight into the browser Studio (works 100% client-side on GitHub Pages with zero backend) |
+| **Before-vs-After diff & Corpus** | Compare two checkpoints side by side (flip rate, entropy/CV deltas, dead experts recovered), run multi-domain Corpus Specialization heatmaps, and export 1-click high-DPI PNG Social Cards, HTML, JSON, and CSV |
 
 When `fastapi`, `uvicorn`, and the pre-built `MixtureKit/_studio_dist` bundle are present,
 `mixturekit visualize MODEL` selects MixtureKit Studio automatically (`--backend auto`,

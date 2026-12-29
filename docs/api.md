@@ -34,18 +34,26 @@ recipes.
 
 ```{eval-rst}
 .. automodule:: MixtureKit.routing
-   :members: load_model, trace_routing, RoutingTrace, trace_corpus, RoutingCorpus, expert_names, available_devices, default_device
+   :members: load_model, trace_routing, trace_generation, RoutingTrace, GenerationRoutingTrace, trace_corpus, RoutingCorpus, expert_names, available_devices, default_device
+
+.. automodule:: MixtureKit.routing_adapters
+   :members: RoutingAdapter, MixtureKitBTSAdapter, MixtureKitBTXTraditionalAdapter, NativeHFMoeAdapter, GenericPyTorchMoeAdapter, compute_routing_weights, register_routing_adapter, unregister_routing_adapter, list_routing_adapters, detect_routing_adapter
 ```
 
 Key `RoutingTrace` diagnostics and comparison methods include `RoutingTrace.compare()` (token
 flip rate, entropy and load-imbalance CV deltas, and recovered dead experts between two traces),
-`RoutingTrace.compare_html()` (self-contained side-by-side HTML diff card), and
+`RoutingTrace.compare_html()` (self-contained side-by-side HTML diff card),
+`RoutingTrace.to_studio_json()` / `RoutingTrace.from_studio_json()` (unified schema shared
+with MixtureKit Studio's drag-and-drop JSON importer), and
 `RoutingTrace.coactivation_matrix()` (symmetric `(E, E)` expert pair co-activation rates, also
-included in `RoutingTrace.summary()`). `trace_corpus()` returns a `RoutingCorpus` with
+included in `RoutingTrace.summary()`). `trace_routing()` and `trace_generation()` use
+`detect_routing_adapter()` so they work universally across MixtureKit merges, exported native
+checkpoints, native Hugging Face MoEs (Mixtral, Qwen2/3-MoE, OLMoE, DeepSeek-V2/V3, Granite-MoE,
+etc.), and custom PyTorch MoEs. `trace_corpus()` returns a `RoutingCorpus` with
 `specialization_matrix()`, `domain_purity()`, `mean_entropy()`, `expert_share()`,
 `dead_experts()`, `coactivation_matrix()`, `summary()`, `to_report_html()`, `to_json()`, and
-`to_csv()`. See {doc}`visualizer` for single-prompt, corpus report, and comparison usage
-examples.
+`to_csv()`. See {doc}`visualizer` for single-prompt, generation, corpus report, and comparison
+usage examples.
 
 ## MixtureKit Studio
 

@@ -1,6 +1,6 @@
 export type ThemeMode = "dark" | "light";
 
-export type StudioTab = "inspector" | "compare" | "corpus" | "discover";
+export type StudioTab = "inspector" | "generate" | "compare" | "corpus" | "discover";
 
 export interface DemoPrompt {
   label: string;
@@ -17,6 +17,7 @@ export interface HealthResponse {
   lock_model: boolean;
   demo_prompts: DemoPrompt[];
   loaded_models: string[];
+  adapters?: string[];
 }
 
 export interface TraceSummary {
@@ -46,6 +47,16 @@ export interface TraceResponse {
   layer_load: number[][];
   summary: TraceSummary;
   html: string;
+  adapter?: string;
+}
+
+export interface GenerationTraceResponse {
+  prompt: string;
+  generated_text: string;
+  prompt_token_count: number;
+  generated_token_count: number;
+  trace: TraceResponse;
+  adapter?: string;
 }
 
 export interface RoutingDiff {

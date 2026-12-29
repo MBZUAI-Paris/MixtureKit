@@ -14,11 +14,14 @@ the weights are the share of every stream (hub and experts) in the hub at the st
 layers that merge the experts into the hub.
 """
 
+import colorsys
 import csv
 import html
+import inspect
 import io
 import json
 import math
+import os
 import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -26,8 +29,25 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
+from MixtureKit.routing_adapters import RoutingAdapter, detect_routing_adapter
+
 # Distinct colours that stay readable under dark text
 PALETTE = ["#4C78A8", "#F58518", "#54A24B", "#E45756", "#72B7B2", "#B279A2", "#EECA3B", "#9D755D"]
+
+
+def _expert_color(index: int) -> str:
+    """Returns a perceptually distinct ``#RRGGBB`` hex color for any expert index."""
+    idx = int(index)
+    if 0 <= idx < len(PALETTE):
+        return PALETTE[idx]
+    offset = (idx - len(PALETTE)) if idx >= len(PALETTE) else abs(idx)
+    hue = ((28.0 + offset * 137.50776405003785) % 360.0) / 360.0
+    lightness_tiers = (0.46, 0.56, 0.40)
+    sat_tiers = (0.66, 0.58)
+    lightness = lightness_tiers[offset % len(lightness_tiers)]
+    saturation = sat_tiers[(offset // len(lightness_tiers)) % len(sat_tiers)]
+    r, g, b = colorsys.hls_to_rgb(hue, lightness, saturation)
+    return f"#{round(r * 255):02X}{round(g * 255):02X}{round(b * 255):02X}"
 
 
 def available_devices():
@@ -45,14 +65,41 @@ def default_device():
     return available_devices()[0]
 
 
+def _load_pretrained_with_fallback(loader_fn, model_id, **kwargs):
+    """
+    Loads a Hugging Face model or tokenizer cleanly for both MixtureKit checkpoints
+    (which define ``auto_map`` and require ``trust_remote_code=True``) and native HF MoE
+    checkpoints (which do not require remote code).
+    """
+    prefer_remote = False
+    if isinstance(model_id, str) and os.path.isdir(model_id):
+        cfg_path = os.path.join(model_id, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, encoding="utf-8") as fh:
+                    prefer_remote = bool(json.load(fh).get("auto_map"))
+            except (OSError, ValueError, TypeError):
+                prefer_remote = False
+
+    order = (True, False) if prefer_remote else (False, True)
+    last_exc: Optional[Exception] = None
+    for trust_remote in order:
+        try:
+            return loader_fn(model_id, trust_remote_code=trust_remote, **kwargs)
+        except (ValueError, KeyError, ImportError) as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
+
+
 def load_model(model_id, device=None, dtype=None):
     """
-    This function loads a merged model and its tokenizer for inspection.
+    Loads a MixtureKit or native Hugging Face MoE model and its tokenizer for inspection.
 
     Parameters
     ----------
     model_id: str
-        A local directory or a Hub id of a model merged with MixtureKit.
+        A local directory or a Hub id of a MixtureKit or native HF MoE model.
     device: str, default=None
         "cuda", "mps" or "cpu"; the first one available by default.
     dtype: torch.dtype, default=None
@@ -62,22 +109,86 @@ def load_model(model_id, device=None, dtype=None):
 
     device = device or default_device()
     if dtype is None:
-        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
     from ._streaming import dtype_kwargs
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id, trust_remote_code=True, **dtype_kwargs(dtype)
+    tokenizer = _load_pretrained_with_fallback(AutoTokenizer.from_pretrained, model_id)
+    model = _load_pretrained_with_fallback(
+        AutoModelForCausalLM.from_pretrained,
+        model_id,
+        **dtype_kwargs(dtype),
     )
     return model.to(device).eval(), tokenizer
 
 
-def expert_names(config):
-    """The names of the experts (streams for BTS) stored in the merged configuration."""
-    names = list(getattr(config, "expert_names", None) or [])
-    n_experts = getattr(config, "num_experts", len(names))
+def _config_candidates_from_obj(config_or_model: Any) -> List[Any]:
+    cfg = (
+        getattr(config_or_model, "config", None)
+        if isinstance(config_or_model, torch.nn.Module)
+        else config_or_model
+    )
+    if cfg is None:
+        return []
+    candidates: List[Any] = [cfg]
+    if hasattr(cfg, "get_text_config"):
+        try:
+            text_cfg = cfg.get_text_config()
+            if text_cfg is not None and text_cfg is not cfg:
+                candidates.append(text_cfg)
+        except Exception:
+            pass
+    text_sub = getattr(cfg, "text_config", None)
+    if text_sub is not None and text_sub not in candidates:
+        candidates.append(text_sub)
+    for item in list(candidates):
+        ffn_cfg = getattr(item, "ffn_config", None)
+        if ffn_cfg is not None and ffn_cfg not in candidates:
+            candidates.append(ffn_cfg)
+    return candidates
+
+
+def expert_names(config_or_model):
+    """
+    The names of the experts (streams for BTS) from a model or its configuration.
+
+    Supports both MixtureKit configurations and native Hugging Face MoE configs
+    (``num_experts``, ``num_local_experts``, ``n_routed_experts``, etc.).
+    """
+    if isinstance(config_or_model, torch.nn.Module):
+        try:
+            return detect_routing_adapter(config_or_model).expert_names(config_or_model)
+        except ValueError:
+            pass
+
+    candidates = _config_candidates_from_obj(config_or_model)
+    raw_names: Optional[List[str]] = None
+    n_experts: Optional[int] = None
+    is_bts = False
+    for cfg in candidates:
+        if raw_names is None:
+            cand_names = getattr(cfg, "expert_names", None)
+            if cand_names:
+                raw_names = [str(n) for n in cand_names]
+        if n_experts is None:
+            for attr in (
+                "num_experts",
+                "num_local_experts",
+                "n_routed_experts",
+                "num_routed_experts",
+                "moe_num_experts",
+            ):
+                val = getattr(cfg, attr, None)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    n_experts = val
+                    break
+        if getattr(cfg, "moe_method", None) == "bts":
+            is_bts = True
+
+    names = list(raw_names) if raw_names is not None else []
+    if n_experts is None:
+        n_experts = len(names)
     names = names[:n_experts] + [f"expert {i}" for i in range(len(names), n_experts)]
-    if getattr(config, "moe_method", None) == "bts" and names:
+    if is_bts and names and not names[0].endswith("(hub)"):
         names[0] = f"{names[0]} (hub)"
     # Copies of one model share a name: they are numbered
     return [f"{name} #{i}" if names.count(name) > 1 else name for i, name in enumerate(names)]
@@ -105,6 +216,7 @@ class RoutingTrace:
     experts: List[str]
     layers: Dict[str, torch.Tensor] = field(default_factory=dict)
     method: str = "btx"
+    adapter: Optional[str] = None
 
     @property
     def text(self) -> str:
@@ -316,7 +428,7 @@ class RoutingTrace:
         for name in other.experts:
             if name not in all_experts:
                 all_experts.append(name)
-        color_map = {name: PALETTE[i % len(PALETTE)] for i, name in enumerate(all_experts)}
+        color_map = {name: _expert_color(i) for i, name in enumerate(all_experts)}
 
         esc_title = html.escape(title, quote=True)
         esc_before = html.escape(title_before, quote=True)
@@ -394,7 +506,7 @@ class RoutingTrace:
                 if trace.experts and idx < len(dominant):
                     exp_idx = dominant[idx]
                     exp_name = trace.experts[exp_idx]
-                    colour = color_map.get(exp_name, PALETTE[exp_idx % len(PALETTE)])
+                    colour = color_map.get(exp_name, _expert_color(exp_idx))
                     row = weights[idx]
                     alpha = 0.25 + 0.65 * row[exp_idx]
                     tip_parts = [
@@ -537,6 +649,166 @@ class RoutingTrace:
         payload = {**self.summary(), "tokens": token_rows, "layers": layer_rows}
         return json.dumps(payload, indent=indent, ensure_ascii=False)
 
+    def to_studio_json(
+        self,
+        *,
+        title: Optional[str] = None,
+        include_html: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Produces the unified MixtureKit Studio JSON payload containing the full 3D
+        layer-by-token-by-expert routing tensor, mean token weights, per-layer loads,
+        and routing health summary.
+        """
+        layer_names = sorted(self.layers.keys(), key=_layer_order)
+        num_experts = len(self.experts)
+
+        layers_3d: List[List[List[float]]] = []
+        layer_load_2d: List[List[float]] = []
+        for name in layer_names:
+            weights = self.layers[name].detach().cpu().float()
+            layers_3d.append(
+                [[round(float(v), 4) for v in row] for row in weights.tolist()]
+            )
+            if weights.shape[0] == 0:
+                layer_load_2d.append([0.0] * num_experts)
+            else:
+                mean_row = weights.mean(dim=0).tolist()
+                layer_load_2d.append([round(float(v), 4) for v in mean_row])
+
+        mean_weights_2d = [
+            [round(float(v), 4) for v in row]
+            for row in self.mean_weights(layer_names).detach().cpu().float().tolist()
+        ]
+
+        payload: Dict[str, Any] = {
+            "method": self.method,
+            "tokens": list(self.tokens),
+            "experts": list(self.experts),
+            "layer_names": layer_names,
+            "layers": layers_3d,
+            "mean_weights": mean_weights_2d,
+            "layer_load": layer_load_2d,
+            "summary": self.summary(),
+        }
+        if self.adapter is not None:
+            payload["adapter"] = self.adapter
+        if include_html:
+            payload["html"] = self.to_html(title=title)
+        return payload
+
+    @classmethod
+    def from_studio_json(cls, data: Union[str, Mapping[str, Any]]) -> "RoutingTrace":
+        """
+        Reconstructs a :class:`RoutingTrace` from either the MixtureKit Studio JSON
+        schema (``to_studio_json()`` / ``/api/trace``) or the legacy ``to_json()`` format.
+        """
+        if isinstance(data, str):
+            parsed = json.loads(data)
+        elif isinstance(data, Mapping):
+            parsed = data
+        else:
+            raise TypeError(
+                f"data must be a JSON string or mapping, got {type(data).__name__}"
+            )
+
+        if not isinstance(parsed, Mapping):
+            raise TypeError(
+                f"Parsed JSON must be an object/mapping, got {type(parsed).__name__}"
+            )
+
+        # Support unwrapping a GenerationRoutingTrace payload if passed directly
+        if (
+            "trace" in parsed
+            and "layers" not in parsed
+            and isinstance(parsed["trace"], Mapping)
+        ):
+            parsed = parsed["trace"]
+
+        method = str(parsed.get("method", "btx"))
+        experts = [str(e) for e in (parsed.get("experts") or [])]
+        n_experts = len(experts)
+        adapter_raw = parsed.get("adapter")
+        adapter = str(adapter_raw) if adapter_raw is not None else None
+        raw_tokens = parsed.get("tokens") or []
+        raw_layers = parsed.get("layers")
+
+        # Legacy `to_json()` format: `tokens` is a list of dicts with `"token"` and `"weights"`
+        is_legacy = bool(raw_tokens) and isinstance(raw_tokens[0], Mapping)
+        if not is_legacy and isinstance(raw_layers, Mapping) and raw_layers:
+            first_val = next(iter(raw_layers.values()))
+            if isinstance(first_val, Mapping):
+                is_legacy = True
+
+        if is_legacy:
+            tokens = [str(row.get("token", "")) for row in raw_tokens]
+            n_tokens = len(tokens)
+            token_rows = []
+            for row in raw_tokens:
+                w_map = row.get("weights") or {}
+                token_rows.append([float(w_map.get(name, 0.0)) for name in experts])
+            token_tensor = (
+                torch.tensor(token_rows, dtype=torch.float32).reshape(n_tokens, n_experts)
+                if n_tokens > 0
+                else torch.zeros((0, n_experts), dtype=torch.float32)
+            )
+            layers_dict: Dict[str, torch.Tensor] = {}
+            if isinstance(raw_layers, Mapping) and raw_layers:
+                for layer_name in raw_layers.keys():
+                    layers_dict[str(layer_name)] = token_tensor.clone()
+            elif n_tokens > 0:
+                layers_dict["layer 0"] = token_tensor
+            layers_dict = dict(sorted(layers_dict.items(), key=lambda item: _layer_order(item[0])))
+            return cls(
+                tokens=tokens,
+                experts=experts,
+                layers=layers_dict,
+                method=method,
+                adapter=adapter,
+            )
+
+        # Studio JSON schema: `tokens` is a list of str and `layers` is a 3D list (or dict of 2D lists)
+        tokens = [str(t) for t in raw_tokens]
+        n_tokens = len(tokens)
+        layers_dict = {}
+
+        if isinstance(raw_layers, list):
+            layer_names = [str(n) for n in (parsed.get("layer_names") or [])]
+            if not layer_names:
+                layer_names = [f"layer {i}" for i in range(len(raw_layers))]
+            if len(layer_names) != len(raw_layers):
+                raise ValueError(
+                    f"layer_names length ({len(layer_names)}) does not match layers length ({len(raw_layers)})"
+                )
+            for name, matrix in zip(layer_names, raw_layers):
+                if n_tokens == 0:
+                    layers_dict[name] = torch.zeros((0, n_experts), dtype=torch.float32)
+                else:
+                    layers_dict[name] = torch.tensor(matrix, dtype=torch.float32).reshape(
+                        n_tokens, n_experts
+                    )
+        elif isinstance(raw_layers, Mapping):
+            for name, matrix in raw_layers.items():
+                if n_tokens == 0:
+                    layers_dict[str(name)] = torch.zeros((0, n_experts), dtype=torch.float32)
+                else:
+                    layers_dict[str(name)] = torch.tensor(matrix, dtype=torch.float32).reshape(
+                        n_tokens, n_experts
+                    )
+        elif parsed.get("mean_weights") is not None and n_tokens > 0:
+            layers_dict["layer 0"] = torch.tensor(
+                parsed["mean_weights"], dtype=torch.float32
+            ).reshape(n_tokens, n_experts)
+
+        layers_dict = dict(sorted(layers_dict.items(), key=lambda item: _layer_order(item[0])))
+        return cls(
+            tokens=tokens,
+            experts=experts,
+            layers=layers_dict,
+            method=method,
+            adapter=adapter,
+        )
+
     def to_csv(self) -> str:
         """Serializes per-token expert weights and token entropy as CSV."""
         buf = io.StringIO()
@@ -562,13 +834,13 @@ class RoutingTrace:
         legend = "".join(
             f"<span style='display:inline-block;margin:2px 10px 2px 0'>"
             f"<span style='display:inline-block;width:12px;height:12px;border-radius:3px;"
-            f"background:{PALETTE[e % len(PALETTE)]};vertical-align:middle;margin-right:6px'></span>"
+            f"background:{_expert_color(e)};vertical-align:middle;margin-right:6px'></span>"
             f"{html.escape(name)} <span style='opacity:.7'>({share[e]:.0%} of tokens)</span></span>"
             for e, name in enumerate(self.experts)
         )
         spans = []
         for token, expert, row in zip(self.tokens, dominant, weights.tolist()):
-            colour = PALETTE[expert % len(PALETTE)]
+            colour = _expert_color(expert)
             alpha = 0.25 + 0.65 * row[expert]
             tip = " | ".join(f"{self.experts[e]}: {w:.0%}" for e, w in enumerate(row) if w > 0.005)
             text = html.escape(token).replace("\n", "↵<br>") or "&nbsp;"
@@ -622,22 +894,82 @@ def _layer_label(name):
     """model.layers.3.mlp.up_proj -> layer 3 · mlp.up_proj"""
     parts = name.split(".")
     for i, part in enumerate(parts):
-        if part.isdigit() and i > 0 and parts[i - 1] == "layers":
+        if part.isdigit() and i > 0 and parts[i - 1] in (
+            "layers",
+            "layer",
+            "blocks",
+            "block",
+            "h",
+            "decoder_layers",
+            "encoder_layers",
+        ):
             rest = ".".join(parts[i + 1 :])
             return f"layer {part}" + (f" · {rest}" if rest else "")
     return name
 
 
+def _model_device(model: Any) -> torch.device:
+    dev = getattr(model, "device", None)
+    if dev is not None:
+        return torch.device(dev)
+    if isinstance(model, torch.nn.Module):
+        for param in model.parameters():
+            return param.device
+        for buf in model.buffers():
+            return buf.device
+    return torch.device("cpu")
+
+
+def _max_position_embeddings(model: Any) -> Optional[int]:
+    config = getattr(model, "config", None)
+    if config is None:
+        return None
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+    max_pos = getattr(text_config, "max_position_embeddings", None) or getattr(
+        text_config, "n_positions", None
+    )
+    return int(max_pos) if isinstance(max_pos, int) and max_pos > 0 else None
+
+
+def _forward_input_ids(model: Any, input_ids: torch.Tensor) -> Any:
+    """Calls ``model(input_ids=input_ids)`` or falls back to positional ``model(input_ids)`` for custom modules."""
+    forward_fn = getattr(model, "forward", None)
+    use_kw = True
+    if forward_fn is not None:
+        try:
+            sig = inspect.signature(forward_fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if "input_ids" not in sig.parameters and not has_var_kw:
+                use_kw = False
+        except (TypeError, ValueError):
+            pass
+    if use_kw:
+        return model(input_ids=input_ids)
+    return model(input_ids)
+
+
 def trace_routing(
-    model, tokenizer, text, add_special_tokens=True, max_length=None
+    model,
+    tokenizer,
+    text,
+    add_special_tokens=True,
+    max_length=None,
+    adapter: Optional[RoutingAdapter] = None,
 ) -> RoutingTrace:
     """
-    This function runs the model on a text and records the routing of every token.
+    Runs any supported Mixture-of-Experts model on ``text`` and records the routing
+    weights of every token, layer by layer.
+
+    Supports MixtureKit merged models (``traditional``, ``btx``, ``bts``), native
+    Hugging Face MoEs (Mixtral, Qwen2/3-MoE, OLMoE, DeepSeek-V2/V3, Granite-MoE, etc.),
+    and custom PyTorch ``nn.Module`` MoE models via :class:`RoutingAdapter`.
 
     Parameters
     ----------
-    model: PreTrainedModel
-        A model merged with MixtureKit (loaded with trust_remote_code=True).
+    model: PreTrainedModel or nn.Module
+        Any MoE model handled by a registered :class:`RoutingAdapter`.
     tokenizer: PreTrainedTokenizer
         Its tokenizer.
     text: str
@@ -646,16 +978,16 @@ def trace_routing(
         Whether the tokenizer adds its special tokens (e.g. BOS). They are not shown.
     max_length: int, optional
         Maximum token sequence length (truncates the encoded input when set).
+    adapter: RoutingAdapter, optional
+        Explicit routing adapter to use instead of automatic detection.
     """
-    config = model.config
-    method = getattr(config, "moe_method", None)
-    if method not in ("btx", "traditional", "bts"):
-        raise ValueError("This model was not merged with MixtureKit (no moe_method in its config)")
+    if adapter is not None and not isinstance(adapter, RoutingAdapter):
+        raise TypeError(
+            f"adapter must be a RoutingAdapter instance, got {type(adapter).__name__}"
+        )
+    resolved_adapter = adapter if adapter is not None else detect_routing_adapter(model)
     if max_length is not None and max_length <= 0:
         raise ValueError("max_length must be a positive integer")
-    names = {id(module): name for name, module in model.named_modules()}
-    top_k = getattr(config, "num_experts_per_tok", 1)
-    recorded = {}
 
     encoded = _encode(tokenizer, text, add_special_tokens, max_length=max_length)
     input_ids = encoded["input_ids"]
@@ -665,50 +997,321 @@ def trace_routing(
     if not keep:
         raise ValueError("The text has no token to route")
 
-    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
-    max_pos = getattr(text_config, "max_position_embeddings", None) or getattr(
-        text_config, "n_positions", None
-    )
+    max_pos = _max_position_embeddings(model)
     if max_pos is not None and input_ids.shape[-1] > max_pos:
         raise ValueError(
             f"Input has {input_ids.shape[-1]} tokens, exceeding the model's maximum sequence "
             f"length ({max_pos}). Pass max_length={max_pos} to truncate."
         )
-    input_ids = input_ids.to(model.device)
+    input_ids = input_ids.to(_model_device(model))
 
+    recorded: Dict[str, Any] = {}
     # One trace at a time: the hooks of a shared model (e.g. a Space) would otherwise
     # also record the forward passes of other users
     with _TRACE_LOCK:
-        hooks = []
+        hooks: List[Any] = []
         was_training = model.training
         try:
             model.eval()
-            if method == "bts":
-                for name, module in model.named_modules():
-                    if name.endswith(".stitches") and getattr(module, "merge_into_hub", False):
-                        hooks.append(module.register_forward_hook(_stream_share_hook(recorded, name)))
-            else:
-                routed = model.__dict__.get("_routed_modules") or [
-                    m for m in model.modules() if hasattr(m, "gate") and hasattr(m, "experts")
-                ]
-                for module in routed:
-                    name = names.get(id(module), "router")
-                    hooks.append(module.gate.register_forward_hook(_router_hook(recorded, name, top_k)))
-            if not hooks:
+            hooks = resolved_adapter.install_trace_hooks(model, recorded, append_steps=False)
+            if hooks:
+                with torch.no_grad():
+                    _forward_input_ids(model, input_ids)
+            if not recorded:
+                fallback = resolved_adapter.trace_via_model_outputs(model, input_ids)
+                if fallback:
+                    recorded.update(fallback)
+            if not recorded:
                 raise ValueError("No router or stitch layer found in this model")
-            with torch.no_grad():
-                model(input_ids=input_ids)
         finally:
             for hook in hooks:
                 hook.remove()
             model.train(was_training)
 
     n_ids = input_ids.shape[-1]
-    layers = {}
+    layers: Dict[str, torch.Tensor] = {}
     for name, weights in recorded.items():
-        layers[_layer_label(name)] = weights.reshape(n_ids, -1).cpu()[keep]
+        layers[_layer_label(name)] = weights.reshape(n_ids, -1).detach().cpu()[keep]
     layers = dict(sorted(layers.items(), key=lambda item: _layer_order(item[0])))
-    return RoutingTrace(tokens=tokens, experts=expert_names(config), layers=layers, method=method)
+
+    method = resolved_adapter.method_label(model)
+    try:
+        names = resolved_adapter.expert_names(model)
+    except ValueError:
+        n_exp = next(iter(layers.values())).shape[-1] if layers else 0
+        names = [f"expert {i}" for i in range(n_exp)]
+
+    return RoutingTrace(
+        tokens=tokens,
+        experts=names,
+        layers=layers,
+        method=method,
+        adapter=resolved_adapter.name,
+    )
+
+
+@dataclass
+class GenerationRoutingTrace:
+    """
+    Unified routing trace spanning prompt prefill and autoregressive token generation.
+
+    Attributes
+    ----------
+    prompt: str
+        Original input prompt text.
+    generated_text: str
+        Decoded text of the newly generated tokens.
+    prompt_token_count: int
+        Number of prompt tokens included in ``trace.tokens``.
+    generated_token_count: int
+        Number of generated decode tokens whose routing was traced in ``trace.tokens``.
+    trace: RoutingTrace
+        Combined layer-by-layer routing trace covering ``prompt_tokens + generated_tokens``.
+    adapter_name: str, optional
+        Name of the :class:`RoutingAdapter` used to capture the trace.
+    """
+
+    prompt: str
+    generated_text: str
+    prompt_token_count: int
+    generated_token_count: int
+    trace: RoutingTrace
+    adapter_name: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes the generation routing trace to a plain JSON-compatible dict."""
+        return {
+            "prompt": self.prompt,
+            "generated_text": self.generated_text,
+            "prompt_token_count": self.prompt_token_count,
+            "generated_token_count": self.generated_token_count,
+            "adapter": self.adapter_name,
+            "trace": self.trace.to_studio_json(),
+        }
+
+    def to_studio_json(
+        self,
+        *,
+        title: Optional[str] = None,
+        include_html: bool = False,
+    ) -> Dict[str, Any]:
+        """Serializes the generation routing trace in the MixtureKit Studio JSON schema."""
+        return {
+            "prompt": self.prompt,
+            "generated_text": self.generated_text,
+            "prompt_token_count": self.prompt_token_count,
+            "generated_token_count": self.generated_token_count,
+            "adapter": self.adapter_name,
+            "trace": self.trace.to_studio_json(title=title, include_html=include_html),
+        }
+
+
+def _decode_step_tokens(tokenizer, token_ids: Sequence[int]) -> List[str]:
+    """Decodes generated token IDs into one display piece per token."""
+    tokens: List[str] = []
+    anchor_ids: List[int] = []
+    anchor_text = ""
+    pending: List[int] = []
+    last_piece = ""
+    for tok_id in token_ids:
+        pending.append(int(tok_id))
+        if anchor_ids:
+            combined = _safe_decode(tokenizer, anchor_ids + pending)
+            if combined.startswith(anchor_text):
+                piece = combined[len(anchor_text) :]
+            else:
+                piece = _safe_decode(tokenizer, pending)
+        else:
+            piece = _safe_decode(tokenizer, pending)
+        if piece.endswith("\ufffd") and len(pending) < 4:
+            tokens.append("")
+            last_piece = piece
+        else:
+            tokens.append(piece)
+            anchor_ids = list(pending)
+            anchor_text = _safe_decode(tokenizer, anchor_ids)
+            pending.clear()
+            last_piece = ""
+    if pending and tokens:
+        tokens[-1] = tokens[-1] + last_piece
+    return tokens
+
+
+def trace_generation(
+    model,
+    tokenizer,
+    prompt: str,
+    *,
+    max_new_tokens: int = 32,
+    do_sample: bool = False,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    add_special_tokens: bool = True,
+    max_length: Optional[int] = None,
+    adapter: Optional[RoutingAdapter] = None,
+    **gen_kwargs: Any,
+) -> GenerationRoutingTrace:
+    """
+    Runs autoregressive generation (``model.generate``) while recording layer-by-layer
+    routing for every prompt prefill token and every decoded generation step.
+
+    Handles both KV-cached generation (``use_cache=True``) and non-cached generation
+    (``use_cache=False``), aligning the traced tokens cleanly with the recorded router
+    forward passes (excluding the final stop/EOS token that is not fed back into the model).
+    """
+    if not isinstance(prompt, str):
+        raise TypeError("prompt must be a string")
+    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens <= 0:
+        raise ValueError(f"max_new_tokens must be a positive integer, got {max_new_tokens!r}")
+    if max_length is not None and max_length <= 0:
+        raise ValueError("max_length must be a positive integer")
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or temperature < 0.0
+    ):
+        raise ValueError(f"temperature must be a finite number >= 0.0, got {temperature!r}")
+    if (
+        isinstance(top_p, bool)
+        or not isinstance(top_p, (int, float))
+        or not math.isfinite(top_p)
+        or not (0.0 < top_p <= 1.0)
+    ):
+        raise ValueError(f"top_p must be a finite number in (0.0, 1.0], got {top_p!r}")
+    if adapter is not None and not isinstance(adapter, RoutingAdapter):
+        raise TypeError(
+            f"adapter must be a RoutingAdapter instance, got {type(adapter).__name__}"
+        )
+
+    resolved_adapter = adapter if adapter is not None else detect_routing_adapter(model)
+
+    encoded = _encode(tokenizer, prompt, add_special_tokens, max_length=max_length)
+    input_ids = encoded["input_ids"]
+    if input_ids.shape[-1] == 0:
+        raise ValueError("The prompt has no token to route")
+    prompt_tokens, keep = _token_texts(
+        tokenizer, prompt, encoded, add_special_tokens=add_special_tokens
+    )
+    if not keep:
+        raise ValueError("The prompt has no token to route")
+
+    max_pos = _max_position_embeddings(model)
+    if max_pos is not None and input_ids.shape[-1] > max_pos:
+        raise ValueError(
+            f"Prompt has {input_ids.shape[-1]} tokens, exceeding the model's maximum sequence "
+            f"length ({max_pos}). Pass max_length={max_pos} to truncate."
+        )
+
+    device = _model_device(model)
+    input_ids = input_ids.to(device)
+    gen_inputs: Dict[str, torch.Tensor] = {"input_ids": input_ids}
+    if "attention_mask" in encoded and encoded["attention_mask"] is not None:
+        gen_inputs["attention_mask"] = encoded["attention_mask"].to(device)
+
+    call_kwargs: Dict[str, Any] = dict(gen_kwargs)
+    effective_do_sample = bool(do_sample) and float(temperature) > 0.0
+    call_kwargs["max_new_tokens"] = max_new_tokens
+    call_kwargs["do_sample"] = effective_do_sample
+    if effective_do_sample:
+        call_kwargs["temperature"] = float(temperature)
+        call_kwargs["top_p"] = float(top_p)
+    if "pad_token_id" not in call_kwargs:
+        pad_id = (
+            tokenizer.pad_token_id
+            if getattr(tokenizer, "pad_token_id", None) is not None
+            else getattr(tokenizer, "eos_token_id", None)
+        )
+        if pad_id is not None:
+            call_kwargs["pad_token_id"] = pad_id
+
+    recorded: Dict[str, List[torch.Tensor]] = {}
+    with _TRACE_LOCK:
+        hooks: List[Any] = []
+        was_training = model.training
+        try:
+            model.eval()
+            hooks = resolved_adapter.install_trace_hooks(model, recorded, append_steps=True)
+            if not hooks:
+                raise ValueError("No router or stitch layer found in this model")
+            with torch.no_grad():
+                sequences = model.generate(**gen_inputs, **call_kwargs)
+        finally:
+            for hook in hooks:
+                hook.remove()
+            model.train(was_training)
+
+    if not recorded:
+        raise ValueError("No routing steps were recorded during generation")
+
+    seq_tensor = sequences.sequences if hasattr(sequences, "sequences") else sequences
+    n_prompt_ids = int(input_ids.shape[-1])
+    full_ids = seq_tensor[0].detach().cpu().tolist()
+    generated_ids = full_ids[n_prompt_ids:]
+
+    per_layer_prefill: Dict[str, torch.Tensor] = {}
+    per_layer_decode: Dict[str, List[torch.Tensor]] = {}
+    for name, steps in recorded.items():
+        if not steps:
+            continue
+        prefill = steps[0].detach().cpu().float()
+        if prefill.shape[0] == n_prompt_ids:
+            prefill_kept = prefill[keep]
+        else:
+            valid_keep = [idx for idx in keep if idx < prefill.shape[0]]
+            prefill_kept = prefill[valid_keep]
+        per_layer_prefill[name] = prefill_kept
+
+        decode_rows: List[torch.Tensor] = []
+        for step_weights in steps[1:]:
+            st = step_weights.detach().cpu().float()
+            if st.shape[0] == 0:
+                continue
+            decode_rows.append(st[-1:] if st.shape[0] > 1 else st)
+        per_layer_decode[name] = decode_rows
+
+    if not per_layer_prefill:
+        raise ValueError("No routing steps were recorded during generation")
+
+    min_decode_steps = min(len(rows) for rows in per_layer_decode.values())
+    traced_gen_count = min(len(generated_ids), min_decode_steps)
+
+    layers: Dict[str, torch.Tensor] = {}
+    for name, prefill_kept in per_layer_prefill.items():
+        parts = [prefill_kept] + per_layer_decode[name][:traced_gen_count]
+        layers[_layer_label(name)] = torch.cat(parts, dim=0)
+    layers = dict(sorted(layers.items(), key=lambda item: _layer_order(item[0])))
+
+    gen_tokens = _decode_step_tokens(tokenizer, generated_ids[:traced_gen_count])
+    all_tokens = list(prompt_tokens) + gen_tokens
+
+    try:
+        generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    except TypeError:
+        generated_text = tokenizer.decode(generated_ids)
+
+    method = resolved_adapter.method_label(model)
+    try:
+        names = resolved_adapter.expert_names(model)
+    except ValueError:
+        n_exp = next(iter(layers.values())).shape[-1] if layers else 0
+        names = [f"expert {i}" for i in range(n_exp)]
+
+    routing_trace = RoutingTrace(
+        tokens=all_tokens,
+        experts=names,
+        layers=layers,
+        method=method,
+        adapter=resolved_adapter.name,
+    )
+    return GenerationRoutingTrace(
+        prompt=prompt,
+        generated_text=generated_text,
+        prompt_token_count=len(prompt_tokens),
+        generated_token_count=len(gen_tokens),
+        trace=routing_trace,
+        adapter_name=resolved_adapter.name,
+    )
 
 
 _TRACE_LOCK = threading.Lock()
@@ -1121,7 +1724,7 @@ class RoutingCorpus:
         domains = list(spec.keys())
         domain_to_idx = {dom: i for i, dom in enumerate(domains)}
         color_map = {
-            name: PALETTE[i % len(PALETTE)] for i, name in enumerate(self.experts)
+            name: _expert_color(i) for i, name in enumerate(self.experts)
         }
 
         esc_title = html.escape(title, quote=True)
@@ -1345,7 +1948,7 @@ class RoutingCorpus:
                 if trace.experts and tok_idx < len(dominant):
                     exp_idx = dominant[tok_idx]
                     exp_name = trace.experts[exp_idx]
-                    colour = color_map.get(exp_name, PALETTE[exp_idx % len(PALETTE)])
+                    colour = color_map.get(exp_name, _expert_color(exp_idx))
                     row = weights[tok_idx]
                     alpha = 0.24 + 0.66 * row[exp_idx]
                     tip = " | ".join(

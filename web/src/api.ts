@@ -2,6 +2,7 @@ import type {
   CompareResponse,
   CorpusResponse,
   DiscoverResponse,
+  GenerationTraceResponse,
   HealthResponse,
   SteerGenerateResponse,
   TraceResponse,
@@ -53,6 +54,26 @@ export interface TraceRequestPayload {
 
 export function fetchTrace(payload: TraceRequestPayload): Promise<TraceResponse> {
   return postJson<TraceResponse>("/api/trace", payload as unknown as Record<string, unknown>);
+}
+
+export interface TraceGenerationPayload {
+  model_id: string;
+  prompt: string;
+  device?: string;
+  max_new_tokens?: number;
+  temperature?: number;
+  steering?: Record<number, number>;
+  layer_steering?: Record<number, Record<number, number>>;
+  disabled_experts?: number[];
+}
+
+export function fetchTraceGeneration(
+  payload: TraceGenerationPayload
+): Promise<GenerationTraceResponse> {
+  return postJson<GenerationTraceResponse>(
+    "/api/trace-generation",
+    payload as unknown as Record<string, unknown>
+  );
 }
 
 export interface CompareRequestPayload {

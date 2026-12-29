@@ -19,17 +19,23 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+import weakref
 
 import torch
 
-from MixtureKit.routing import _layer_order, trace_routing
+from MixtureKit.routing import _layer_order, _model_device, trace_routing
+from MixtureKit.routing_adapters import detect_routing_adapter
 
 __all__ = [
     "expert_steering",
     "discover_behavioral_experts",
     "steered_generate",
 ]
+
+_HOOK_STEERING_STATE: "weakref.WeakKeyDictionary[Any, Tuple[Any, List[Any], Tuple[Any, Any, Any]]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _snapshot_steering(model) -> Optional[List[Any]]:
@@ -80,8 +86,10 @@ def expert_steering(
 
     Parameters
     ----------
-    model: PreTrainedModel
-        A MixtureKit routed MoE model implementing ``set_expert_steering``.
+    model: PreTrainedModel or nn.Module
+        Any MoE model supporting ``set_expert_steering`` (MixtureKit native fast path)
+        or handled by a registered :class:`~MixtureKit.routing_adapters.RoutingAdapter`
+        (native HF MoEs such as Mixtral, Qwen2/3-MoE, OLMoE, or custom PyTorch MoEs).
     steering: Mapping[int, float], optional
         Global additive logit bias ``{expert_idx: bias}``.
     layer_steering: Mapping[int, Mapping[int, float]], optional
@@ -89,20 +97,63 @@ def expert_steering(
     disabled_experts: Sequence[int] or set[int], optional
         Expert indices masked to ``-inf`` before routing.
     """
-    if not hasattr(model, "set_expert_steering"):
-        raise TypeError(
-            "Model does not support expert steering (missing set_expert_steering)."
-        )
-    previous = _snapshot_steering(model)
+    if hasattr(model, "set_expert_steering"):
+        previous = _snapshot_steering(model)
+        try:
+            model.set_expert_steering(
+                steering,
+                layer_steering=layer_steering,
+                disabled_experts=disabled_experts,
+            )
+            yield model
+        finally:
+            _restore_steering(model, previous)
+        return
+
+    adapter = detect_routing_adapter(model)
+    previous_hook_state = _HOOK_STEERING_STATE.pop(model, None)
+    if previous_hook_state is not None:
+        for old_hook in previous_hook_state[1]:
+            old_hook.remove()
+
+    hooks: List[Any] = []
     try:
-        model.set_expert_steering(
-            steering,
+        hooks = adapter.install_steering_hooks(
+            model,
+            steering=steering,
             layer_steering=layer_steering,
             disabled_experts=disabled_experts,
         )
+        if hooks:
+            _HOOK_STEERING_STATE[model] = (
+                adapter,
+                hooks,
+                (steering, layer_steering, disabled_experts),
+            )
         yield model
     finally:
-        _restore_steering(model, previous)
+        active = _HOOK_STEERING_STATE.pop(model, None)
+        for h in hooks:
+            h.remove()
+        if active is not None and active[1] is not hooks:
+            for h in active[1]:
+                h.remove()
+        if previous_hook_state is not None:
+            prev_adapter, _old_hooks, (prev_steer, prev_layer_steer, prev_disabled) = (
+                previous_hook_state
+            )
+            restored = prev_adapter.install_steering_hooks(
+                model,
+                steering=prev_steer,
+                layer_steering=prev_layer_steer,
+                disabled_experts=prev_disabled,
+            )
+            if restored:
+                _HOOK_STEERING_STATE[model] = (
+                    prev_adapter,
+                    restored,
+                    (prev_steer, prev_layer_steer, prev_disabled),
+                )
 
 
 def _validate_prompt_list(prompts: Sequence[str], name: str) -> List[str]:
@@ -321,12 +372,13 @@ def steered_generate(
     if not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
 
+    device = _model_device(model)
     encoded = tokenizer(prompt, return_tensors="pt")
     gen_inputs: Dict[str, torch.Tensor] = {
-        "input_ids": encoded["input_ids"].to(model.device)
+        "input_ids": encoded["input_ids"].to(device)
     }
     if "attention_mask" in encoded:
-        gen_inputs["attention_mask"] = encoded["attention_mask"].to(model.device)
+        gen_inputs["attention_mask"] = encoded["attention_mask"].to(device)
 
     call_kwargs: Dict[str, Any] = dict(gen_kwargs)
     if "pad_token_id" not in call_kwargs:

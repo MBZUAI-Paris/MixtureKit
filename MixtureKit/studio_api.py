@@ -32,16 +32,18 @@ except ImportError as exc:
         "Install with: pip install 'MixtureKit[studio]' (or pip install fastapi uvicorn)"
     ) from exc
 
-from MixtureKit._streaming import dtype_kwargs
 from MixtureKit.inspect import inspect_checkpoint
 from MixtureKit.routing import (
     RoutingTrace,
     _layer_order,
     available_devices,
     default_device,
+    load_model,
     trace_corpus,
+    trace_generation,
     trace_routing,
 )
+from MixtureKit.routing_adapters import list_routing_adapters
 from MixtureKit.steer import (
     discover_behavioral_experts,
     expert_steering,
@@ -55,6 +57,8 @@ __all__ = [
     "TraceRequest",
     "TraceSummary",
     "TraceResponse",
+    "TraceGenerationRequest",
+    "TraceGenerationResponse",
     "CompareRequest",
     "CompareDiff",
     "CompareResponse",
@@ -122,21 +126,9 @@ def _clear_device_cache() -> None:
 
 
 def _load_model_and_tokenizer(model_id: str, device: str) -> Tuple[Any, Any]:
-    """Load a MixtureKit model and tokenizer onto ``device`` in eval mode."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
+    """Load a MixtureKit or native HF MoE model and tokenizer onto ``device`` in eval mode."""
     dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
-    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    model = (
-        AutoModelForCausalLM.from_pretrained(
-            model_id,
-            trust_remote_code=True,
-            **dtype_kwargs(dtype),
-        )
-        .to(device)
-        .eval()
-    )
-    return model, tokenizer
+    return load_model(model_id, device=device, dtype=dtype)
 
 
 def _normalize_demo_prompts(raw_prompts: Any) -> List[Dict[str, str]]:
@@ -186,7 +178,11 @@ def _round_matrix_2d(tensor: torch.Tensor, decimals: int = 4) -> List[List[float
     return [[round(float(v), decimals) for v in row] for row in raw]
 
 
-def _serialize_trace(trace: RoutingTrace, model_id: str) -> "TraceResponse":
+def _serialize_trace(
+    trace: RoutingTrace,
+    model_id: str,
+    adapter: Optional[str] = None,
+) -> "TraceResponse":
     layer_names = sorted(trace.layers.keys(), key=_layer_order)
     num_experts = len(trace.experts)
 
@@ -213,6 +209,7 @@ def _serialize_trace(trace: RoutingTrace, model_id: str) -> "TraceResponse":
         layer_load=layer_load_2d,
         summary=TraceSummary(**trace.summary()),
         html=trace.to_html(title=f"Token routing · {model_id}"),
+        adapter=adapter if adapter is not None else trace.adapter,
     )
 
 
@@ -304,6 +301,7 @@ class HealthResponse(BaseModel):
     lock_model: bool
     demo_prompts: List[DemoPrompt]
     loaded_models: List[str]
+    adapters: List[str] = Field(default_factory=list)
 
 
 class TraceRequest(BaseModel):
@@ -342,6 +340,27 @@ class TraceResponse(BaseModel):
     layer_load: List[List[float]]
     summary: TraceSummary
     html: str
+    adapter: Optional[str] = None
+
+
+class TraceGenerationRequest(BaseModel):
+    model_id: str = Field(..., min_length=1)
+    prompt: str = Field(..., min_length=1)
+    max_new_tokens: int = Field(default=32, ge=1, le=512)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    steering: Optional[Dict[int, float]] = None
+    layer_steering: Optional[Dict[int, Dict[int, float]]] = None
+    disabled_experts: Optional[List[int]] = None
+    device: Optional[str] = None
+
+
+class TraceGenerationResponse(BaseModel):
+    prompt: str
+    generated_text: str
+    prompt_token_count: int
+    generated_token_count: int
+    trace: TraceResponse
+    adapter: Optional[str] = None
 
 
 class CompareRequest(BaseModel):
@@ -704,6 +723,7 @@ def create_app(
             lock_model=resolved_lock_model,
             demo_prompts=[DemoPrompt(**item) for item in resolved_demo_prompts],
             loaded_models=cache.loaded_models(),
+            adapters=list_routing_adapters(),
         )
 
     @app.post("/api/trace", response_model=TraceResponse)
@@ -743,6 +763,59 @@ def create_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
         return _serialize_trace(trace, model_id)
+
+    @app.post("/api/trace-generation", response_model=TraceGenerationResponse)
+    def api_trace_generation(req: TraceGenerationRequest) -> TraceGenerationResponse:
+        model_id, effective_device = _validate_target(req.model_id, req.device)
+        model, tokenizer, infer_lock = _load_cached(model_id, effective_device)
+
+        has_steering = (
+            bool(req.steering) or bool(req.layer_steering) or bool(req.disabled_experts)
+        )
+        do_sample = req.temperature > 0.0
+        eff_temp = req.temperature if do_sample else 1.0
+        try:
+            with infer_lock:
+                if has_steering:
+                    with expert_steering(
+                        model,
+                        steering=req.steering or None,
+                        layer_steering=req.layer_steering or None,
+                        disabled_experts=req.disabled_experts or None,
+                    ):
+                        gen_trace = trace_generation(
+                            model,
+                            tokenizer,
+                            req.prompt,
+                            max_new_tokens=req.max_new_tokens,
+                            do_sample=do_sample,
+                            temperature=eff_temp,
+                        )
+                else:
+                    gen_trace = trace_generation(
+                        model,
+                        tokenizer,
+                        req.prompt,
+                        max_new_tokens=req.max_new_tokens,
+                        do_sample=do_sample,
+                        temperature=eff_temp,
+                    )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            _clear_device_cache()
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        return TraceGenerationResponse(
+            prompt=gen_trace.prompt,
+            generated_text=gen_trace.generated_text,
+            prompt_token_count=gen_trace.prompt_token_count,
+            generated_token_count=gen_trace.generated_token_count,
+            trace=_serialize_trace(
+                gen_trace.trace, model_id, adapter=gen_trace.adapter_name
+            ),
+            adapter=gen_trace.adapter_name,
+        )
 
     @app.post("/api/compare", response_model=CompareResponse)
     def api_compare(req: CompareRequest) -> CompareResponse:
