@@ -1,0 +1,65 @@
+# Flagship Zero-Disk Streaming LoRA-to-MoE Recipe (Qwen3)
+#
+# Composes a single base checkpoint + lightweight LoRA adapters directly into a
+# Traditional MoE by fusing W_base + (lora_alpha / r) * (B @ A) tensor by tensor
+# on the fly:
+#   - Zero intermediate merged dense checkpoints written to disk
+#   - No `peft` package required (reads adapter_config.json + safetensors directly)
+#   - O(single tensor) peak RAM — runs on a laptop
+#
+# Shared attention/embedding layers are merged in FP32 with DARE-TIES anchored on
+# `base_model`, while each expert keeps its own LoRA-fused MLP block.
+#
+# Replace the `adapter_id` paths below with your own local PEFT/Unsloth/TRL LoRA
+# adapter directories or Hugging Face Hub adapter repos trained from `base_model`.
+# (An expert entry without `adapter_id` can point to a full `model_id`, or inherit
+# `base_model` directly as an unmodified generalist expert.)
+#
+# Recommended workflow:
+#   mixturekit build examples/configs/lora_to_moe_qwen3.yaml --dry-run
+#   mixturekit build examples/configs/lora_to_moe_qwen3.yaml
+#   mixturekit calibrate models_merge/qwen3_lora_moe --method ridge --output models_merge/qwen3_lora_moe_cal
+#   mixturekit visualize models_merge/qwen3_lora_moe --compare models_merge/qwen3_lora_moe_cal \
+#     --text "Write a Python binary search, then prove its O(log n) complexity." --html diff.html
+#   mixturekit export models_merge/qwen3_lora_moe_cal qwen3_lora_moe_native --verify --gguf-script
+
+moe_method: traditional
+model_type: qwen3_lora_moe
+base_model: Qwen/Qwen3-4B          # shared base checkpoint for LoRA fusion & DARE-TIES anchor
+num_experts_per_tok: 2             # top-2 over 3 experts keeps load-balancing gradients active
+
+shared_weights: dare_ties          # FP32 DARE-TIES merge of shared attention & embedding weights
+dare_drop_rate: 0.5                # randomly drop 50% of delta parameters and rescale by 1 / (1 - p)
+ties_density: 0.5                  # keep top 50% magnitude task-vector parameters after DARE
+ties_scale: 1.0                    # scaling factor applied to merged task vectors
+merge_seed: 42                     # deterministic RNG seed for reproducible DARE masks
+
+router_init: cheap_embed           # zero-shot semantic router init from prompt embeddings
+alpha: 0.01                        # auxiliary load-balancing loss weight
+router_z_loss_coef: 0.001          # ST-MoE router z-loss for stable router logits
+dtype: bfloat16
+
+experts:
+  - expert_name: chat
+    adapter_id: ./adapters/qwen3-4b-chat-lora
+    positive_prompts:
+      - "Summarize the main takeaways from a team meeting in three concise bullet points."
+      - "Write a friendly email explaining a two-day delay on a project deliverable."
+      - "Explain how photosynthesis works in plain, everyday language."
+      - "Plan a three-day cultural itinerary for a first-time visitor to Kyoto."
+
+  - expert_name: coder
+    adapter_id: ./adapters/qwen3-4b-coder-lora
+    positive_prompts:
+      - "Write a Python async worker pool with bounded concurrency and graceful shutdown."
+      - "Debug a Rust borrow-checker lifetime error in a zero-copy JSON parser."
+      - "Implement an LRU cache in TypeScript with O(1) get and put operations."
+      - "Optimize a PostgreSQL query using composite indexes and EXPLAIN ANALYZE."
+
+  - expert_name: math
+    adapter_id: ./adapters/qwen3-4b-math-lora
+    positive_prompts:
+      - "Prove by induction that the sum of the first n odd integers equals n squared."
+      - "Compute the definite integral of x^2 * exp(-x) from 0 to infinity step by step."
+      - "Find all eigenvalues and eigenvectors of a 3x3 real symmetric matrix."
+      - "Solve a constrained optimization problem using Lagrange multipliers."

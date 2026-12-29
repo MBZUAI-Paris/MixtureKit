@@ -23,9 +23,12 @@ It runs on CUDA, Apple silicon (MPS) or CPU (`--device` to choose) and shows:
 | Main expert of every token | Each token coloured by its main expert, averaged over the layers; hover a token for its weights |
 | Expert weights per token | The weight of every expert for every token, in % |
 | Load of every expert per layer | The mean weight of each expert in each layer alongside routing health metrics: **mean normalized entropy** (0 = collapsed, 1 = balanced), **load imbalance CV**, and a **dead-expert warning** banner when any expert falls below 1% load |
+| Expert co-activation matrix | Symmetric heatmap and table showing the percentage of `(layer, token)` positions where each pair of experts is active simultaneously (diagonal = expert activation rate) |
+| Before vs. After comparison | Optional side-by-side comparison against a second checkpoint (via `--compare MODEL_B` or the sidebar input) showing **token flip rate**, **entropy** & **CV deltas**, **dead experts recovered**, side-by-side highlighted tokens, and a downloadable comparison HTML |
 
 Pick layers in the sidebar to see their routing alone. The `MIXTUREKIT_MODEL` environment
-variable, when set, chooses the model and locks it: visitors cannot load another one.
+variable, when set, chooses the model and locks it: visitors cannot load another one (set
+`MIXTUREKIT_COMPARE_MODEL` alongside it to lock a Before-vs-After comparison pair in a Space).
 
 ## As a Hugging Face Space
 
@@ -40,6 +43,24 @@ Share the visualizer of your model with a public demo:
 
 The model is fixed by the variable because a merged model runs its own modeling code
 (`trust_remote_code`): only show models you trust.
+
+## Before-vs-after routing diff (`--compare`)
+
+Compare two checkpoints on the same prompt (for example, before vs. after `mixturekit calibrate`
+or `mixturekit train`) directly from the command line:
+
+```bash
+mixturekit visualize models_merge/qwen3_lora_moe \
+    --compare models_merge/qwen3_lora_moe_cal \
+    --text "Write a Python binary search, then prove its O(log n) complexity." \
+    --html routing_diff.html
+```
+
+This prints the token flip rate (share of tokens whose dominant expert changed), normalized
+entropy and load-imbalance CV deltas, and any dead experts recovered, and writes a
+self-contained side-by-side comparison HTML card (`routing_diff.html`) with KPI cards,
+flipped-token outlines, and per-expert mean load comparison bars. You can also launch the
+interactive app with `--compare MODEL_B` to inspect diffs interactively.
 
 ## HTML, JSON and CSV exports
 
@@ -66,10 +87,27 @@ trace.layer_load()         # (layers, experts) mean weights
 trace.layer_entropy()      # per-layer normalized Shannon entropy in [0, 1]
 trace.mean_entropy()       # mean normalized entropy across layers
 trace.token_entropy()      # (tokens,) per-token normalized entropy
-trace.summary()            # structured dict: shares, loads, entropy, load_imbalance_cv, dead_experts
+trace.summary()            # structured dict: shares, loads, entropy, load_imbalance_cv, dead_experts, coactivation_matrix
+trace.coactivation_matrix()  # (experts, experts) fraction of (layer, token) positions co-selected
 trace.to_json()            # JSON with summary, per-token weights and per-layer loads
 trace.to_csv()             # RFC-4180 CSV of per-token weights and token entropy
 trace.layers               # layer -> (tokens, experts) weights
+
+# Before-vs-After comparison against a second checkpoint (e.g. calibrated or trained)
+model_b, tok_b = load_model("models_merge/gemmax-cal")
+trace_after = trace_routing(model_b, tok_b, "Bonjour ! صباح الخير")
+diff = trace.compare(trace_after)             # flip_rate, entropy_delta, load_imbalance_cv_delta, recovered_experts
+html_card = trace.compare_html(               # self-contained side-by-side HTML diff card
+    trace_after,
+    title_before="Before calibration",
+    title_after="After calibration",
+)
+```
+
+```{tip}
+To monitor routing entropy, load imbalance CV, per-expert load, and dead-expert warnings live
+during `Trainer` or TRL `SFTTrainer` runs, attach `MixtureKit.training.RouterHealthCallback`
+(see {doc}`api`).
 ```
 
 ## What is shown for each method

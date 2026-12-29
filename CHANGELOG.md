@@ -9,6 +9,29 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Zero-disk streaming LoRA-to-MoE composition (`base_model` + per-expert `adapter_id`)**:
+  Compose a single `base_model` checkpoint and multiple LoRA adapters directly into a
+  Traditional, BTX, or BTS MoE by fusing `W_base + (lora_alpha / r) * (B @ A)` tensor by
+  tensor on the fly in O(single tensor) RAM—with zero intermediate merged checkpoints written
+  to disk and no `peft` dependency required. Added flagship recipe
+  `examples/configs/lora_to_moe_qwen3.yaml`.
+- **DARE-TIES shared-weight merging (`shared_weights: dare_ties`)**:
+  Stochastically drops and rescales task-vector deltas (`dare_drop_rate`, deterministic
+  `merge_seed`) before TIES sign-election and disjoint averaging (`ties_density`,
+  `ties_scale` / `merge_scale`) in FP32 accumulation.
+- **Before-vs-after routing diff & expert co-activation analysis**:
+  - `mixturekit visualize MODEL --compare MODEL_B --text "..."` (and the Streamlit visualizer
+    app's side-by-side comparison mode / `MIXTUREKIT_COMPARE_MODEL` env var) compares routing
+    between two checkpoints, reporting token flip rate, entropy and load-imbalance CV deltas,
+    recovered dead experts, and a self-contained side-by-side HTML diff card.
+  - Added `RoutingTrace.compare()`, `RoutingTrace.compare_html()`, and
+    `RoutingTrace.coactivation_matrix()` (symmetric `(E, E)` expert co-selection matrix, also
+    included in `RoutingTrace.summary()` and the visualizer app).
+- **Live training router telemetry (`RouterHealthCallback`)**:
+  Added `MixtureKit.training.RouterHealthCallback`, a `TrainerCallback` that periodically
+  traces evaluation prompts during `Trainer` / TRL `SFTTrainer` runs and logs live routing
+  entropy, load imbalance CV, per-expert load shares, and dead-expert warnings to active
+  logging backends.
 - **Dense-to-MoE fine-grained sparse upcycling (`mixturekit upcycle` / `MixtureKit.upcycle`)**:
   `upcycle_dense_to_moe` splits a single dense causal LM's MLP intermediate neurons into
   fine-grained routed experts (DeepSeekMoE / Qwen3-MoE style) with `importance` (FP32 L2-norm
@@ -69,8 +92,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   natively exportable to `Qwen2MoeForCausalLM`.
 - **FP32 shared-weight merging strategies (`shared_weights`)**: Non-routed parameters now
   accumulate in float32 before casting to target dtype, supporting weighted `average`,
-  `base` (`base_expert`), `slerp` (`slerp_t`), `task_arithmetic`, and `ties`
-  (`ties_density`, `ties_scale` / `merge_scale`, optional `base_model`).
+  `base` (`base_expert`), `slerp` (`slerp_t`), `task_arithmetic`, `ties`, and `dare_ties`
+  (`dare_drop_rate`, `merge_seed`, `ties_density`, `ties_scale` / `merge_scale`, optional
+  `base_model`).
 - **Semantic and deterministic router initialization (`router_init`)**: Initialize and persist
   `*.gate.weight` tensors directly in merged checkpoints using `uniform`, seeded `random`
   (`router_seed`), or prompt-guided `cheap_embed` / `hidden` centroids (`positive_prompts`,
@@ -100,7 +124,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     native `Qwen3MoeForCausalLM` export → `llama.cpp` GGUF & Ollama).
   - Added `examples/ablation_matrix.yaml` (Traditional average vs. TIES + Ridge, BTX, and
     BTS sweep) and `examples/upcycle_qwen3.yaml` (Qwen3-0.6B dense-to-MoE upcycling reference).
-  - Added flagship configs `examples/configs/qwen3_3x_coder_math_chat.yaml` and
+  - Added flagship configs `examples/configs/lora_to_moe_qwen3.yaml`,
+    `examples/configs/qwen3_3x_coder_math_chat.yaml`, and
     `examples/configs/qwen2_shared_expert.yaml`.
   - Added `MixtureKit/py.typed` package marker and verified compatibility across
     `transformers` 4.52–5.27+.

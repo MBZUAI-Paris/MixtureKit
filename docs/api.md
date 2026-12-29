@@ -26,6 +26,12 @@
    :members: load_model, trace_routing, RoutingTrace, expert_names, available_devices, default_device
 ```
 
+Key `RoutingTrace` diagnostics and comparison methods include `RoutingTrace.compare()` (token
+flip rate, entropy and load-imbalance CV deltas, and recovered dead experts between two traces),
+`RoutingTrace.compare_html()` (self-contained side-by-side HTML diff card), and
+`RoutingTrace.coactivation_matrix()` (symmetric `(E, E)` expert pair co-activation rates, also
+included in `RoutingTrace.summary()`). See {doc}`visualizer` for usage examples.
+
 ## Model cards and the Hub
 
 ```{eval-rst}
@@ -75,6 +81,13 @@
 ```{eval-rst}
 .. automodule:: MixtureKit.training
    :members: moe_loss_function, load_balancing_weight, configure_router_balancing, mark_trained
+
+.. py:class:: MixtureKit.training.RouterHealthCallback
+
+   ``transformers.TrainerCallback`` for live routing telemetry during ``Trainer`` and TRL
+   ``SFTTrainer`` runs. Periodically traces evaluation prompts and logs normalized routing
+   entropy, load imbalance CV, per-expert load shares, and dead-expert warnings to active
+   logging backends (e.g. Weights & Biases, TensorBoard, console).
 ```
 
 ## Router calibration

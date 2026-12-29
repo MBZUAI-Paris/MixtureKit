@@ -11,8 +11,8 @@ mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--ridge-alp
 mixturekit train CONFIG.yaml
 mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE]
                        [--threshold 0.01] [--device cuda|mps|cpu] [--dry-run] [--json]
-mixturekit visualize MODEL [--text TEXT] [--html FILE] [--json FILE] [--csv FILE]
-                           [--device cuda|mps|cpu] [--port 8501]
+mixturekit visualize MODEL [--compare MODEL_B] [--text TEXT] [--html FILE] [--json FILE]
+                           [--csv FILE] [--device cuda|mps|cpu] [--port 8501]
 mixturekit card MODEL [--repo-id ORG/NAME]
 mixturekit push MODEL ORG/NAME [--private]
 mixturekit export MODEL OUTPUT [--verify] [--fused-experts] [--gguf-script]
@@ -25,11 +25,12 @@ mixturekit benchmark CONFIG.yaml
 ```
 
 `build`
-: Merges the experts described in the YAML file (see {doc}`configuration`) and saves the
-  configuration it was built from, with the datatype used, as `mixturekit_config.json`.
-  `--dry-run` validates the configuration and prints estimated parameter counts, disk size,
-  shard count, peak streaming RAM, and export eligibility without downloading or loading
-  weights. `--push-to-hub` uploads the result.
+: Merges the experts described in the YAML file (see {doc}`configuration`) — including
+  zero-disk streaming LoRA-to-MoE configs (`base_model` + per-expert `adapter_id`) and
+  `shared_weights: dare_ties` — and saves the configuration it was built from, with the
+  datatype used, as `mixturekit_config.json`. `--dry-run` validates the configuration and
+  prints estimated parameter counts, disk size, shard count, peak streaming RAM, and export
+  eligibility without downloading or loading weights. `--push-to-hub` uploads the result.
 
 `inspect`
 : Inspects a YAML build configuration (meta-device skeleton) or a merged model checkpoint
@@ -67,10 +68,13 @@ mixturekit benchmark CONFIG.yaml
   `--json` for machine-readable output.
 
 `visualize`
-: Opens the routing app, or with `--text`, `--html`, `--json`, or `--csv` prints the share
-  of every expert plus routing entropy, load imbalance CV, and dead-expert warnings, and
-  writes the requested view/export files (see {doc}`visualizer`). Needs `mixturekit[vis]`
-  for the app.
+: Opens the routing app (optionally pre-loaded with `--compare MODEL_B` for side-by-side
+  Before vs. After comparison), or with `--text`, `--html`, `--json`, or `--csv` prints the
+  share of every expert plus routing entropy, load imbalance CV, and dead-expert warnings,
+  and writes the requested view/export files (see {doc}`visualizer`). Passing
+  `--compare MODEL_B --text "..."` computes a Before-vs-After routing diff (token flip rate,
+  entropy and CV deltas, recovered dead experts) and writes a side-by-side comparison HTML.
+  Needs `mixturekit[vis]` for the app.
 
 `card`
 : Writes the model card (`README.md`) of a merged model.

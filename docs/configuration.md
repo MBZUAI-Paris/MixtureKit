@@ -7,7 +7,7 @@
 | --- | --- |
 | `moe_method` | `btx`, `traditional` or `bts` |
 | `model_type` | The name of the merged model, also its default folder `models_merge/<model_type>` |
-| `experts` | A list of `{expert_name, model_id}`, Hub ids or local directories; with BTS the first one is the hub |
+| `experts` | A list of `{expert_name, model_id}` (or `{expert_name, adapter_id}` with top-level `base_model` for zero-disk LoRA-to-MoE), Hub ids or local directories; with BTS the first one is the hub |
 | `router_layers` | BTX: the projections turned into routed experts, e.g. `mlp.gate_proj`, `self_attn.q_proj` |
 | `router_layers_index` | BTX: the decoder blocks to convert, `[]` for all of them (traditional converts every block) |
 | `num_experts_per_tok` | The number of experts used for every token (top-k), 2 by default (for `top_k = 1`, `norm_topk_prob` defaults to `false` so LM loss trains the routers) |
@@ -21,6 +21,40 @@
 | `stitch_freq` | BTS: a stitch layer every `stitch_freq` blocks (and on the last block), 5 by default |
 | `stitch_layers_index` | BTS: the blocks followed by a stitch layer, instead of `stitch_freq` |
 
+## Zero-disk streaming LoRA-to-MoE (`base_model` + `adapter_id`)
+
+Instead of pre-merging LoRA adapters into full dense checkpoints on disk, set a shared
+top-level `base_model` and specify `adapter_id` (a local PEFT/Unsloth/TRL adapter directory
+or Hugging Face Hub adapter repo) on each specialist expert:
+
+```yaml
+moe_method: traditional
+model_type: qwen3_lora_moe
+base_model: Qwen/Qwen3-4B
+shared_weights: dare_ties
+dare_drop_rate: 0.5
+merge_seed: 42
+router_init: cheap_embed
+experts:
+  - expert_name: coder
+    adapter_id: ./adapters/qwen3-4b-coder-lora
+    positive_prompts: ["Write a Python async worker pool..."]
+  - expert_name: math
+    adapter_id: ./adapters/qwen3-4b-math-lora
+    positive_prompts: ["Prove by induction that..."]
+```
+
+MixtureKit reads each adapter's `adapter_config.json` and safetensors weights directly and
+fuses `W_base + (lora_alpha / r) * (B @ A)` tensor by tensor during streaming composition:
+
+- **Zero intermediate disk footprint**: no merged dense checkpoints are written to disk.
+- **No `peft` dependency required**: pure PyTorch + safetensors streaming math.
+- **O(single tensor) RAM**: peak memory stays bounded by a single layer tensor at a time.
+
+You can also mix full `model_id` experts and `adapter_id` experts in the same config, or omit
+`adapter_id` on an expert to keep `base_model` unmodified as a generalist expert. See
+[`examples/configs/lora_to_moe_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/lora_to_moe_qwen3.yaml).
+
 ## Shared-weight merging (`shared_weights`)
 
 For BTX and traditional MoE, non-routed parameters (embeddings, norms, non-routed projections)
@@ -28,12 +62,14 @@ are merged in float32 accumulation before casting to the target dtype:
 
 | Key | Meaning |
 | --- | --- |
-| `shared_weights` | `average` (default), `base`, `slerp` (2 experts), `task_arithmetic`, or `ties` |
+| `shared_weights` | `average` (default), `base`, `slerp` (2 experts), `task_arithmetic`, `ties`, or `dare_ties` |
 | `base_expert` | Reference expert for `base` (int index, `expert_name`, or `model_id`; `0` by default) |
-| `base_model` | Base anchor model id or path for `task_arithmetic` / `ties` |
+| `base_model` | Base anchor model id or path for `task_arithmetic` / `ties` / `dare_ties`, and the shared base checkpoint for per-expert `adapter_id` LoRA-to-MoE composition |
 | `expert_weights` | Top-level list of non-negative weights (mutually exclusive with per-expert `weight`) |
 | `slerp_t` | Interpolation factor in `[0, 1]` for `slerp` |
-| `ties_density` | Fraction of largest task-vector parameters kept in `(0, 1]` for `ties` (`0.5` by default) |
+| `ties_density` | Fraction of largest task-vector parameters kept in `(0, 1]` for `ties` and `dare_ties` (`0.5` by default) |
+| `dare_drop_rate` | Drop probability `p` in `[0, 1)` for `dare_ties`: randomly zeros `p` of task-vector parameters and rescales survivors by `1 / (1 - p)` before TIES sign-election (`0.5` is a common default) |
+| `merge_seed` | Deterministic RNG seed for stochastic DARE masking in `dare_ties` (`42` by default) |
 | `merge_scale` / `ties_scale` | Scaling factor applied to task vectors (`1.0` by default) |
 
 ## Router initialization (`router_init`)
@@ -94,6 +130,10 @@ path = build_moe(config, torch_dtype=torch.bfloat16)
 
 ## Flagship recipes
 
+- [`examples/configs/lora_to_moe_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/lora_to_moe_qwen3.yaml):
+  zero-disk streaming LoRA-to-MoE recipe (`base_model` + per-expert `adapter_id`, no `peft`
+  required, O(single tensor) RAM) with FP32 `dare_ties` shared merging (`dare_drop_rate`,
+  `merge_seed`), `cheap_embed` routers, load balancing (`alpha: 0.01`), and ST-MoE z-loss.
 - [`examples/configs/qwen3_3x_coder_math_chat.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen3_3x_coder_math_chat.yaml):
   3-expert Qwen3 Traditional MoE (`chat`, `coder`, `math`) with FP32 `ties` shared merging,
   `cheap_embed` router initialization, load balancing (`alpha: 0.01`), and ST-MoE z-loss

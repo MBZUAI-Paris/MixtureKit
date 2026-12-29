@@ -26,16 +26,16 @@ learn, token by token, which expert to use, and shows you what they learned.
 ```bash
 pip install "mixturekit[train,vis]"
 
-mixturekit build examples/configs/traditional_qwen3.yaml --dry-run   # check sizes & RAM first
-mixturekit build examples/configs/traditional_qwen3.yaml             # merge -> models_merge/qwen3moe2x
+mixturekit build examples/configs/lora_to_moe_qwen3.yaml --dry-run   # preview sizes & RAM first
+mixturekit build examples/configs/lora_to_moe_qwen3.yaml             # zero-disk LoRA -> MoE (or full checkpoints)
 # or sparse-upcycle a single dense model into fine-grained experts:
 # mixturekit upcycle Qwen/Qwen3-0.6B qwen3_upcycled --num-splits 4 --top-k 2 --shared-expert
-mixturekit calibrate models_merge/qwen3moe2x --method ridge --output qwen3moe2x-cal  # fast router fit
+mixturekit calibrate models_merge/qwen3_lora_moe --method ridge --output qwen3_lora_moe-cal  # fast router fit
 # or full gradient router training: mixturekit train my_training.yaml
-mixturekit visualize qwen3moe2x-cal                                  # inspect routing & entropy
-mixturekit export qwen3moe2x-cal qwen3moe2x-native --verify --gguf-script  # native MoE + GGUF script
-mixturekit serve-config qwen3moe2x-native qwen3moe2x-serve           # vLLM, SGLang, FastAPI & Ollama bundle
-mixturekit push qwen3moe2x-cal my-org/my-moe                         # share it, with a model card
+mixturekit visualize models_merge/qwen3_lora_moe --compare qwen3_lora_moe-cal --text "Prove O(log n) binary search."
+mixturekit export qwen3_lora_moe-cal qwen3_lora_moe-native --verify --gguf-script  # native MoE + GGUF script
+mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve   # vLLM, SGLang, FastAPI & Ollama bundle
+mixturekit push qwen3_lora_moe-cal my-org/my-moe                     # share it, with a model card
 ```
 
 `my_training.yaml` starts from [`mixture_training/config_training.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/mixture_training/config_training.yaml)
@@ -59,6 +59,10 @@ verified native export → vLLM / Ollama / GGUF serving bundle).
 
 ## Why MixtureKit
 
+* **Zero-disk streaming LoRA-to-MoE**: point `base_model` at one base checkpoint and each
+  expert's `adapter_id` at a LoRA adapter to fuse `W_base + (alpha / r) * (B @ A)` tensor
+  by tensor on the fly—no intermediate merged checkpoints on disk, no `peft` required, and
+  O(single tensor) RAM.
 * **Three composition methods + dense-to-MoE upcycling**:
   [Branch-Train-MiX](https://arxiv.org/abs/2403.07816) (BTX), Mixtral-style MoE (with optional
   shared expert), [Branch-Train-Stitch](https://arxiv.org/abs/2502.00075) (BTS), and
@@ -66,7 +70,8 @@ verified native export → vLLM / Ollama / GGUF serving bundle).
   splitting with optional shared expert).
 * **Merges on a laptop**: the experts are read and the merged model written tensor by
   tensor in FP32 accumulation, so a merge needs memory for a few tensors at a time.
-  Shared weights support `average` (weighted), `base`, `slerp`, `task_arithmetic` and `ties`.
+  Shared weights support `average` (weighted), `base`, `slerp`, `task_arithmetic`, `ties`,
+  and `dare_ties` (`dare_drop_rate`, `merge_seed`).
 * **Zero-shot & deterministic router initialization + dynamic routing controls**: start routers
   from `uniform`, `random`, or prompt-guided `cheap_embed` / `hidden` semantic centroids, and
   configure nucleus routing (`router_top_p`) and Switch-style capacity caps
@@ -74,16 +79,18 @@ verified native export → vLLM / Ollama / GGUF serving bundle).
 * **Plain transformers models**: the result loads with
   `AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True)`, without MixtureKit,
   and is tested on transformers 4.52–5.27+.
-* **Fast router calibration & full training**: calibrate routers in seconds with
+* **Fast router calibration, full training & live telemetry**: calibrate routers in seconds with
   `mixturekit calibrate` (closed-form `ridge` or `prototype` fitting in a single forward
   pass) or train routers (plus `shared_expert_gate` or BTS stitch layers) with
   `mixturekit train`, supporting auxiliary load balancing (`alpha`), DeepSeek-V3
   auxiliary-loss-free balancing (`router_bias_update_speed`), ST-MoE router z-loss
-  (`router_z_loss_coef`), and optional LoRA on one GPU or many.
-* **Routing visualizer, diagnostics, pruning & automated ablations**: an app, shareable HTML,
-  JSON/CSV exports, routing health metrics (normalized entropy, load imbalance CV, dead-expert
-  warnings), `mixturekit prune` to drop dead or underused experts, and `mixturekit ablate` to
-  sweep Traditional, BTX, and BTS variants into Markdown/CSV/JSON comparison tables.
+  (`router_z_loss_coef`), live `RouterHealthCallback` telemetry, and optional LoRA on one GPU or many.
+* **Routing visualizer, before-vs-after diff, pruning & automated ablations**: an app,
+  shareable HTML, JSON/CSV exports, routing health metrics (normalized entropy, load imbalance
+  CV, dead-expert warnings, `coactivation_matrix()`), before-vs-after diffs
+  (`mixturekit visualize MODEL --compare MODEL_B`, `RoutingTrace.compare()`, `compare_html()`),
+  `mixturekit prune` to drop dead or underused experts, and `mixturekit ablate` to sweep
+  Traditional, BTX, and BTS variants into Markdown/CSV/JSON comparison tables.
 * **Pre-flight inspection & diagnostics**: `mixturekit build --dry-run`, `mixturekit inspect`,
   `mixturekit doctor`, and `mixturekit upgrade` check footprint, portability, and environment
   without downloading or loading weights.
@@ -106,10 +113,11 @@ Both tools help build MoE models from Hugging Face checkpoints, with different f
 | --- | --- | --- |
 | Primary focus | End-to-end MoE composition, router training, routing analysis & export | Dense model merging (SLERP, TIES, DARE, etc.) + MoE upcycling |
 | MoE architectures | Traditional MoE (+ shared expert), BTX (per-projection routing), BTS (parallel streams + stitches), dense-to-MoE upcycling (`upcycle`) | Mixtral / Qwen2-MoE / DeepSeek-style MoE |
+| LoRA-to-MoE composition | **Zero-disk streaming** (`base_model` + `adapter_id`, no `peft`, O(single tensor) RAM) | Requires pre-merging LoRAs to disk first |
 | Router initialization & controls | `none`, `uniform`, `random`, `cheap_embed`, `hidden`, plus `router_top_p` & `expert_capacity_factor` | `random`, `cheap_embed`, `hidden`, `pseudo_gate` |
-| Shared-weight merging | `average` (FP32 weighted), `base`, `slerp`, `task_arithmetic`, `ties` | Full dense merge library (two-step or inline) |
-| Built-in router calibration & training | Yes (`mixturekit calibrate` in seconds + `mixturekit train`: SFT, aux-loss-free balancing, z-loss, LoRA) | Bring your own trainer |
-| Routing visualizer, pruning & ablations | Yes (Streamlit app, HTML/JSON/CSV, entropy, CV, dead-expert detection, `prune`, `ablate`) | No |
+| Shared-weight merging | `average` (FP32 weighted), `base`, `slerp`, `task_arithmetic`, `ties`, `dare_ties` | Full dense merge library (two-step or inline) |
+| Built-in router calibration & training | Yes (`mixturekit calibrate` + `mixturekit train`: SFT, aux-loss-free balancing, z-loss, `RouterHealthCallback`, LoRA) | Bring your own trainer |
+| Routing visualizer, diff, pruning & ablations | Yes (Streamlit app, `--compare` before-vs-after diff, `coactivation_matrix()`, HTML/JSON/CSV, `prune`, `ablate`) | No |
 | Native export & serving bundles | `mixturekit export --verify --fused-experts --gguf-script` + `mixturekit serve-config` (vLLM, SGLang, FastAPI, Ollama) | Writes native Mixtral/MoE directly |
 
 Use **MergeKit** when you primarily want dense weight-space merges across many algorithms; use
@@ -158,6 +166,9 @@ path = build_moe(config, torch_dtype=torch.bfloat16)   # models_merge/qwen3moe2x
 
 More configurations in [`examples/configs/`](https://github.com/MBZUAI-Paris/MixtureKit/tree/main/examples/configs),
 including flagship recipes:
+[`lora_to_moe_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/lora_to_moe_qwen3.yaml)
+(zero-disk streaming LoRA-to-MoE from `base_model` + per-expert `adapter_id` with DARE-TIES +
+`cheap_embed`),
 [`qwen3_3x_coder_math_chat.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen3_3x_coder_math_chat.yaml)
 (3-expert Qwen3 with TIES shared merging + `cheap_embed` routers + z-loss) and
 [`qwen2_shared_expert.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen2_shared_expert.yaml)
