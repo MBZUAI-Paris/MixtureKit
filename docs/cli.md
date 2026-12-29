@@ -12,10 +12,17 @@ mixturekit train CONFIG.yaml
 mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE]
                        [--threshold 0.01] [--device cuda|mps|cpu] [--dry-run] [--json]
 mixturekit merge-experts MODEL [--output DIR] [--pairs A,B ...] [--prompts FILE]
-                               [--num-merges 1] [--method average|slerp]
+                               [--num-merges 1] [--method average|slerp|subspace_svd]
                                [--device cuda|mps|cpu] [--dry-run] [--json]
 mixturekit audit-quant MODEL (--text TEXT | --prompts FILE) [--bits 2|3|4|8]
-                             [--group-size 64] [--device cuda|mps|cpu] [--json]
+                             [--group-size 64] [--format int|mxfp4]
+                             [--device cuda|mps|cpu] [--json]
+mixturekit steer MODEL --pos FILE --neg FILE [--top-n 5]
+                       [--device cuda|mps|cpu] [--json]
+mixturekit compress MODEL OUTPUT [--rank 16] [--base-strategy mean|expert_0] [--json]
+mixturekit expand MODEL OUTPUT [--add-experts 1] [--source EXPERT ...] [--prompts FILE]
+                               [--noise-std 1e-4] [--seed 42]
+                               [--device cuda|mps|cpu] [--json]
 mixturekit visualize MODEL [--compare MODEL_B] [--text TEXT] [--prompts-file FILE]
                            [--html FILE] [--json FILE] [--csv FILE]
                            [--device cuda|mps|cpu] [--port 8501]
@@ -35,13 +42,15 @@ mixturekit benchmark CONFIG.yaml
 : Merges the experts described in the YAML file (see {doc}`configuration`) — including
   heterogeneous-width Traditional MoE configs (`expert_intermediate_sizes` auto-detected per
   expert), multimodal VLM MoE configs (`preserve_vision: true`), zero-disk streaming
-  LoRA-to-MoE configs (`base_model` + per-expert `adapter_id`), activation-aware RegMean
-  merging (`shared_weights: activation` + `calibration_prompts`), `shared_weights: dare_ties`,
-  and batched expert execution (`use_batched_experts: true`) — and saves the configuration it
-  was built from, with the datatype used, as `mixturekit_config.json`. `--dry-run` validates
-  the configuration and prints estimated parameter counts, disk size, shard count, peak
-  streaming RAM, and export eligibility without downloading or loading weights.
-  `--push-to-hub` uploads the result.
+  LoRA-to-MoE configs (`base_model` + per-expert `adapter_id`), FP32 shared-weight merging
+  (`average`, `base`, `slerp`, `multi_slerp`, `task_arithmetic`, `ties`, `dare_ties`,
+  `della`, and activation-aware RegMean `activation` + `calibration_prompts`), cross-tokenizer
+  vocabulary alignment (`align_vocabularies: true`), softmax-before-top-k routing
+  (`routing_strategy: softmax_topk`), and batched expert execution
+  (`use_batched_experts: true`) — and saves the configuration it was built from, with the
+  datatype used, as `mixturekit_config.json`. `--dry-run` validates the configuration and
+  prints estimated parameter counts, disk size, shard count, peak streaming RAM, and export
+  eligibility without downloading or loading weights. `--push-to-hub` uploads the result.
 
 `inspect`
 : Inspects a YAML build configuration (meta-device skeleton) or a merged model checkpoint
@@ -84,20 +93,50 @@ mixturekit benchmark CONFIG.yaml
   explicit disjoint comma-separated pairs with `--pairs A,B ...` (e.g. `--pairs 0,1`) or
   pass `--prompts FILE` to compute the average expert co-activation matrix via
   `trace_routing` and greedily merge the top `--num-merges` highest co-activating disjoint
-  pairs. Merges expert tensors in FP32 via `average` (`0.5 * (A + B)`) or `slerp` (`t=0.5`),
-  averages corresponding router gate rows, updates `expert_intermediate_sizes` (refusing
-  mismatched-width pairs), and atomically streams compacted safetensors shards to `--output`.
-  Supports `--dry-run` and `--json`.
+  pairs. Merges expert tensors in FP32 via `average` (`0.5 * (A + B)`), `slerp` (`t=0.5`),
+  or **Sub-MoE `subspace_svd`** (joint SVD shared left subspace projection with
+  spectral-energy-preserving averaging for 2D weights), averages corresponding router gate
+  rows, updates `expert_intermediate_sizes` (refusing mismatched-width pairs), and atomically
+  streams compacted safetensors shards to `--output`. Supports `--dry-run` and `--json`.
 
 `audit-quant`
 : Audits router quantization sensitivity on a MixtureKit or native MoE checkpoint (backed by
   `MixtureKit.quant_audit.audit_quantization`). Pass `--text TEXT` or `--prompts FILE` (text,
-  JSON, or YAML), plus `--bits` (`2`, `3`, `4`, or `8`, default `4`) and `--group-size`
-  (default `64`). Applies symmetric per-group fake quantization and compares **Baseline (FP)**,
-  **Router-Safe (`ffn_gate_inp=f32`)**, and **Naive (quantized routers)**, reporting
+  JSON, or YAML), plus `--format` (`int` for symmetric per-group integer quantization at
+  `--bits` ∈ `{2, 3, 4, 8}` with `--group-size` default `64`, or **`mxfp4`** for OCP
+  Microscaling FP4 E2M1 with block-32 shared E8M0 power-of-two scales). Compares **Baseline
+  (FP)**, **Router-Safe (`ffn_gate_inp=f32`)**, and **Naive (quantized routers)**, reporting
   `logit_mse`, `logit_kl`, `top1_token_agreement`, `routing_flip_rate`, `mean_entropy`,
   `entropy_delta`, and an actionable `llama-quantize --tensor-type ffn_gate_inp=f32`
   recommendation (see {doc}`export`). Supports `--device` and `--json`.
+
+`steer`
+: Discovers behavior-associated MoE experts and suggests inference-time router steering
+  vectors (**SteerMoE**, ICLR 2026; backed by `MixtureKit.steer.discover_behavioral_experts`).
+  Pass contrasting positive-behavior prompts (`--pos FILE`) and negative/baseline prompts
+  (`--neg FILE`) as text, JSON, or YAML files to score every `(layer, expert)` pair by
+  differential activation, display the top `--top-n` (default `5`) behavioral experts, and
+  print a suggested steering vector ready for `expert_steering` / `steered_generate` or the
+  live Streamlit steering sliders (see {doc}`visualizer`). Supports `--device` and `--json`.
+
+`compress`
+: Compresses a `traditional` MixtureKit MoE checkpoint via **D²-MoE / Delta-SVD**
+  decomposition (backed by `MixtureKit.compress.compress_experts_svd`). Streams
+  projection-by-projection to factor every routed layer's SwiGLU/GeGLU expert weights into a
+  shared base MLP (`--base-strategy mean` or `expert_0`) plus per-expert rank-`--rank`
+  (default `16`) truncated SVD delta matrices (`W_i ≈ W_base + U_i @ V_i`), writing the
+  compressed checkpoint atomically to `OUTPUT` and printing compression ratio and parameter
+  savings. Pass `--json` for machine-readable output.
+
+`expand`
+: Progressively expands expert capacity in a `traditional` or `btx` MixtureKit MoE
+  checkpoint (backed by `MixtureKit.expand.expand_experts`). Clones explicitly chosen
+  experts (`--source EXPERT ...`) or the highest-load bottleneck experts measured on
+  `--prompts FILE` into `--add-experts` (default `1`) new slots, adding tiny deterministic
+  seeded Gaussian symmetry-breaking noise (`--noise-std`, default `1e-4`; `--seed`, default
+  `42`) and duplicating corresponding router gate rows (and router bias entries when present)
+  so initial routing affinity is preserved for continued pre-training or fine-tuning. Writes
+  the expanded checkpoint atomically to `OUTPUT`. Supports `--device` and `--json`.
 
 `visualize`
 : Opens the routing app (optionally pre-loaded with `--compare MODEL_B` for side-by-side
@@ -136,8 +175,9 @@ mixturekit benchmark CONFIG.yaml
   MixtureKit checkpoint and the exported native model (`trust_remote_code=False`) to verify
   numerical logit parity. `--fused-experts` writes transformers 5.x fused 3D expert tensors
   (`*.experts.gate_up_proj` and `*.experts.down_proj`). `--gguf-script` writes a router-safe
-  `convert_to_gguf.sh` (pinning router gates to FP32) and an Ollama `Modelfile` inside the
-  exported directory.
+  2-stage `convert_to_gguf.sh` (supporting `CALIBRATION_FILE=...` for `llama-imatrix`
+  importance-matrix quantization while always pinning `--tensor-type ffn_gate_inp=f32`) and
+  an Ollama `Modelfile` inside the exported directory.
 
 `upcycle`
 : Sparse-upcycles a single dense causal LM checkpoint into a fine-grained `traditional`

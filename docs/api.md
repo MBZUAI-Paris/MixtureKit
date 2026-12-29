@@ -15,10 +15,13 @@
 `build_moe` supports heterogeneous expert widths (`expert_intermediate_sizes`, automatically
 detected from each expert's `intermediate_size` when composing Traditional MoEs with differing
 MLP widths), multimodal VLM composition (`preserve_vision: true` to preserve vision towers and
-multimodal projectors for `AutoModelForImageTextToText`), activation-aware RegMean shared
-merging (`shared_weights: "activation"` with `calibration_prompts`), and vectorized batched
-expert dispatch (`use_batched_experts: true`). See {doc}`configuration` for the full schema
-and flagship recipes.
+multimodal projectors for `AutoModelForImageTextToText`), FP32 shared merging including
+Multi-SLERP (`shared_weights: "multi_slerp"`), DELLA-MagPrune (`shared_weights: "della"`),
+and activation-aware RegMean (`shared_weights: "activation"` with `calibration_prompts`),
+cross-tokenizer vocabulary alignment (`align_vocabularies: true`), softmax-before-top-k
+routing (`routing_strategy: "softmax_topk"`), and vectorized batched expert dispatch
+(`use_batched_experts: true`). See {doc}`configuration` for the full schema and flagship
+recipes.
 
 ## Inspection and diagnostics
 
@@ -99,11 +102,65 @@ as `MixtureKit.register_vllm_plugin`. See {doc}`export`.
 
 ```{eval-rst}
 .. automodule:: MixtureKit.quant_audit
-   :members: audit_quantization, fake_quantize_tensor, format_quant_audit_markdown
+   :members: audit_quantization, fake_quantize_tensor, fake_quantize_mxfp4, format_quant_audit_markdown
 ```
 
-`audit_quantization` is also exported at top level as `MixtureKit.audit_quantization` and
-powers `mixturekit audit-quant`. See {doc}`export` and {doc}`cli`.
+`audit_quantization` and `fake_quantize_mxfp4` are also exported at top level from
+`MixtureKit` and power `mixturekit audit-quant` (supporting both symmetric integer
+`quant_format="int"` and OCP Microscaling FP4 `quant_format="mxfp4"`). See {doc}`export` and
+{doc}`cli`.
+
+## Test-time expert steering (SteerMoE)
+
+```{eval-rst}
+.. automodule:: MixtureKit.steer
+   :members: discover_behavioral_experts, expert_steering, steered_generate
+```
+
+`discover_behavioral_experts`, `expert_steering`, and `steered_generate` are also exported at
+top level from `MixtureKit` and power `mixturekit steer` and the live Streamlit steering
+sliders in `mixturekit visualize`. See {doc}`visualizer` and {doc}`cli`.
+
+## Delta-SVD expert compression (D²-MoE)
+
+```{eval-rst}
+.. py:module:: MixtureKit.compress
+
+.. py:function:: MixtureKit.compress.compress_experts_svd(model_dir: str, output_dir: str, *, rank: int = 16, base_strategy: str = 'mean', max_shard_size: Union[int, str] = 5368709120) -> Dict[str, Any]
+
+   Compress a MixtureKit Traditional MoE checkpoint using D²-MoE / MoE-SVD Delta-SVD
+   decomposition and write the compressed checkpoint atomically to ``output_dir``.
+
+   Streams projection-by-projection so peak RAM stays bounded by a single projection
+   matrix. For each routed layer and SwiGLU/GeGLU projection (``gate_proj``, ``up_proj``,
+   ``down_proj``), computes a shared base weight ``W_base`` (``base_strategy="mean"`` or
+   ``"expert_0"``) and rank-``r`` truncated SVD delta factors ``(u, v)`` such that
+   ``W_i ≈ W_base + u @ v``, writing ``base_mlp.<p>.weight`` and per-expert
+   ``experts.<i>.<p>.u`` / ``experts.<i>.<p>.v`` tensors.
+
+   :param model_dir: Local directory of the source Traditional MoE MixtureKit checkpoint.
+   :param output_dir: Destination directory for the compressed checkpoint.
+   :param rank: Target SVD truncation rank for per-expert deltas (integer ``>= 1``, default ``16``).
+   :param base_strategy: Shared base weight strategy: ``"mean"`` or ``"expert_0"`` (default ``"mean"``).
+   :param max_shard_size: Maximum size of each output safetensors shard (default ``5 GiB``).
+   :returns: Dictionary with ``output_dir``, ``rank``, ``base_strategy``, ``num_experts``,
+      ``num_layers``, ``original_expert_bytes``, ``compressed_expert_bytes``,
+      ``expert_compression_ratio``, and ``mean_relative_error``.
+```
+
+`compress_experts_svd` is also exported at top level as `MixtureKit.compress_experts_svd` and
+powers `mixturekit compress`. See {doc}`cli`.
+
+## Progressive expert expansion
+
+```{eval-rst}
+.. py:module:: MixtureKit.expand
+
+.. autofunction:: MixtureKit.expand.expand_experts
+```
+
+`expand_experts` is also exported at top level as `MixtureKit.expand_experts` and powers
+`mixturekit expand`. See {doc}`cli`.
 
 ## Ablations and benchmarks
 
@@ -143,5 +200,6 @@ powers `mixturekit audit-quant`. See {doc}`export` and {doc}`cli`.
    :members: analyze_experts, prune_experts, merge_redundant_experts
 ```
 
-`analyze_experts`, `prune_experts`, and `merge_redundant_experts` are also exported at top
-level from `MixtureKit` and power `mixturekit prune` and `mixturekit merge-experts`.
+`analyze_experts`, `prune_experts`, and `merge_redundant_experts` (supporting `average`,
+`slerp`, and Sub-MoE `subspace_svd` merging) are also exported at top level from `MixtureKit`
+and power `mixturekit prune` and `mixturekit merge-experts`.

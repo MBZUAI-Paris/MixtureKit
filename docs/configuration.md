@@ -11,6 +11,8 @@
 | `router_layers` | BTX: the projections turned into routed experts, e.g. `mlp.gate_proj`, `self_attn.q_proj` |
 | `router_layers_index` | BTX: the decoder blocks to convert, `[]` for all of them (traditional converts every block) |
 | `num_experts_per_tok` | The number of experts used for every token (top-k), 2 by default (for `top_k = 1`, `norm_topk_prob` defaults to `false` so LM loss trains the routers) |
+| `routing_strategy` | BTX, traditional: probability normalization order — `topk_softmax` (default: select top-k logits first, then apply softmax) or **`softmax_topk`** (apply softmax across all experts first, then select top-k; optional renormalization controlled by `norm_topk_prob`) |
+| `align_vocabularies` | BTX, traditional: `false` by default; set `true` to align `embed_tokens` and `lm_head` across experts with mismatched or extended tokenizers by matching token strings before FP32 merging |
 | `alpha` | BTX, traditional: the weight of the load balancing loss, `0` (the default) to disable it; `0.01` is a common choice (requires `num_experts_per_tok < num_experts` for non-zero gradient) |
 | `router_bias_update_speed` | BTX, traditional: DeepSeek-V3 auxiliary-loss-free load balancing update step size (`0.0` by default to disable; e.g. `0.001` dynamically nudges per-expert routing biases during training so you can set `alpha: 0.0` without load-balancing gradient interference) |
 | `router_z_loss_coef` | BTX, traditional: optional ST-MoE router z-loss weight (`0.0` by default; e.g. `0.001`) |
@@ -159,18 +161,54 @@ are merged in float32 accumulation before casting to the target dtype:
 
 | Key | Meaning |
 | --- | --- |
-| `shared_weights` | `average` (default), `base`, `slerp` (2 experts), `task_arithmetic`, `ties`, `dare_ties`, or **`activation`** (RegMean activation-aware merging) |
-| `base_expert` | Reference expert for `base` (int index, `expert_name`, or `model_id`; `0` by default) |
-| `base_model` | Base anchor model id or path for `task_arithmetic` / `ties` / `dare_ties`, and the shared base checkpoint for per-expert `adapter_id` LoRA-to-MoE composition |
+| `shared_weights` | `average` (default), `base`, `slerp` (2 experts), **`multi_slerp`** (N-expert barycentric spherical linear interpolation), `task_arithmetic`, `ties`, `dare_ties`, **`della`** (DELLA-MagPrune magnitude-aware probabilistic pruning & rescaling), or **`activation`** (RegMean activation-aware merging) |
+| `base_expert` | Reference expert for `base`, `task_arithmetic`, `ties`, `dare_ties`, and `della` (int index, `expert_name`, or `model_id`; `0` by default) |
+| `base_model` | Base anchor model id or path for `task_arithmetic` / `ties` / `dare_ties` / `della`, and the shared base checkpoint for per-expert `adapter_id` LoRA-to-MoE composition |
 | `calibration_prompts` | Top-level list of prompt strings used by `shared_weights: activation` to collect per-input-channel activation energies (`E[x^2]`) across experts (falls back to experts' `positive_prompts` if omitted) |
 | `activation_eps` | Diagonal stabilization constant `eps` for `shared_weights: activation` (`1e-6` by default) |
 | `activation_max_length` | Maximum token length per prompt during `shared_weights: activation` energy collection (`256` by default) |
-| `expert_weights` | Top-level list of non-negative weights (mutually exclusive with per-expert `weight`) |
-| `slerp_t` | Interpolation factor in `[0, 1]` for `slerp` |
+| `expert_weights` | Top-level list of non-negative weights (mutually exclusive with per-expert `weight`; also used as barycentric weights in `multi_slerp`) |
+| `slerp_t` | Interpolation factor in `[0, 1]` for 2-expert `slerp` |
 | `ties_density` | Fraction of largest task-vector parameters kept in `(0, 1]` for `ties` and `dare_ties` (`0.5` by default) |
 | `dare_drop_rate` | Drop probability `p` in `[0, 1)` for `dare_ties`: randomly zeros `p` of task-vector parameters and rescales survivors by `1 / (1 - p)` before TIES sign-election (`0.5` is a common default) |
-| `merge_seed` | Deterministic RNG seed for stochastic DARE masking in `dare_ties` (`42` by default) |
+| `della_density` | Target keep density in `(0.0, 1.0]` for `shared_weights: della` (DELLA-MagPrune, `0.5` by default) |
+| `della_epsilon` | Magnitude-aware drop-rate window half-width in `[0.0, 0.5)` for `shared_weights: della` (`0.15` by default): assigns lower drop probabilities to high-magnitude task-vector entries and higher drop probabilities to small-magnitude entries before `1 / (1 - p_j)` rescaling and FP32 merging |
+| `merge_seed` | Deterministic RNG seed for stochastic masking in `dare_ties` and `della` (`42` by default) |
 | `merge_scale` / `ties_scale` | Scaling factor applied to task vectors (`1.0` by default) |
+
+### Multi-SLERP & DELLA-MagPrune (`shared_weights: multi_slerp | della`)
+
+MixtureKit extends FP32 shared-weight merging with two 2026 frontier merging methods for
+3+ experts:
+
+- **`shared_weights: multi_slerp`** generalizes 2-expert spherical linear interpolation
+  (`slerp`) to **N experts** via weighted barycentric spherical averaging in FP32
+  (`expert_weights` controls the barycentric weights, uniform by default), preserving tensor
+  norms along the hypersphere without requiring an anchor `base_model`.
+- **`shared_weights: della`** implements **DELLA-MagPrune** (Drop and rEscaLe via sampLing
+  with mAgnitude): instead of uniform random dropout (`dare_ties`), it ranks each task
+  vector's delta magnitudes and assigns lower drop probabilities to large-magnitude weights
+  and higher drop probabilities to small-magnitude weights, rescales surviving parameters by
+  `1 / (1 - p_j)`, and resolves sign conflicts in FP32 (`merge_seed`, `merge_scale`).
+
+### Cross-tokenizer vocabulary alignment (`align_vocabularies: true`)
+
+When specialist fine-tunes add custom chat, code, or domain tokens (or reorder vocabulary
+entries), naive row-by-row merging of `embed_tokens.weight` and `lm_head.weight` can misalign
+tokens or fail on mismatched shapes. Set `align_vocabularies: true` to align every expert's
+vocabulary against the merged tokenizer by matching token strings before FP32 merging—copying
+exact token rows into their aligned slots and merging overlapping tokens cleanly. See the
+complete 3-expert recipe in
+[`examples/configs/della_multi_slerp_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/della_multi_slerp_qwen3.yaml).
+
+### Routing strategy (`routing_strategy: softmax_topk`)
+
+By default (`routing_strategy: topk_softmax`), routers select the top-k expert logits per
+token and apply softmax over those top-k values. Set `routing_strategy: softmax_topk` to
+compute softmax probabilities across **all** experts first and then take the top-k experts
+(matching Mixtral / Qwen3-MoE probability calibration; combine with `norm_topk_prob: true` to
+renormalize selected probabilities to sum to 1). `routing_strategy` is saved in `config.json`
+and honored by both sequential and batched expert dispatch.
 
 ### Activation-aware RegMean merging (`shared_weights: activation`)
 
@@ -259,6 +297,10 @@ path = build_moe(config, torch_dtype=torch.bfloat16)
 
 ## Flagship recipes
 
+- [`examples/configs/della_multi_slerp_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/della_multi_slerp_qwen3.yaml):
+  3-expert Qwen3 Traditional MoE (`chat`, `coder`, `math`) showcasing `shared_weights: della`
+  (DELLA-MagPrune, with `multi_slerp` alternative), `routing_strategy: softmax_topk`,
+  cross-tokenizer vocabulary alignment (`align_vocabularies: true`), and `router_init: cheap_embed`.
 - [`examples/configs/heterogeneous_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/heterogeneous_qwen3.yaml):
   heterogeneous-width Qwen3 Traditional MoE combining a full-width generalist (`Qwen/Qwen3-4B`)
   with width-pruned/compact coder and math specialists (`expert_intermediate_sizes`), FP32

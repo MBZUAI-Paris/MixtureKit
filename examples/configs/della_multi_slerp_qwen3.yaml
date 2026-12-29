@@ -1,0 +1,72 @@
+# Flagship 3-Expert Qwen3 Traditional MoE Recipe (DELLA-MagPrune / Multi-SLERP + Cross-Tokenizer Alignment)
+#
+# Showcases MixtureKit's 2026 frontier composition capabilities:
+#   - `shared_weights: della` (DELLA-MagPrune): magnitude-aware probabilistic task-vector
+#     pruning and rescaling in FP32 accumulation (lower drop probability for high-magnitude
+#     deltas, higher drop probability for noisy small-magnitude deltas) anchored on expert 0.
+#     Switch to `shared_weights: multi_slerp` for N-expert barycentric spherical linear
+#     interpolation (generalizing 2-expert SLERP to 3+ experts in FP32) without needing a
+#     base anchor.
+#   - `routing_strategy: softmax_topk`: applies softmax across all experts before top-k
+#     selection (Mixtral / Qwen3-MoE style probability calibration).
+#   - `align_vocabularies: true`: aligns `embed_tokens` and `lm_head` across experts whose
+#     fine-tuned tokenizers have extended or mismatched vocabularies by matching token
+#     strings before FP32 merging.
+#   - `router_init: cheap_embed`: zero-shot semantic router initialization from per-expert
+#     `positive_prompts` input-embedding centroids.
+#
+# Replace the local coder/math paths below with your own Qwen3 specialist fine-tunes (even
+# when fine-tunes added custom chat/code/math special tokens to their tokenizers).
+#
+# Recommended workflow:
+#   mixturekit build examples/configs/della_multi_slerp_qwen3.yaml --dry-run
+#   mixturekit build examples/configs/della_multi_slerp_qwen3.yaml
+#   mixturekit calibrate models_merge/qwen3_della_moe --method ridge --output models_merge/qwen3_della_cal
+#   mixturekit expand models_merge/qwen3_della_cal models_merge/qwen3_della_4x --add-experts 1 --prompts examples/corpus_prompts.yaml
+#   mixturekit steer models_merge/qwen3_della_cal --pos pos_prompts.txt --neg neg_prompts.txt --top-n 5
+#   mixturekit compress models_merge/qwen3_della_cal models_merge/qwen3_della_d2 --rank 16 --base-strategy mean
+#   mixturekit audit-quant models_merge/qwen3_della_cal --format mxfp4 --prompts examples/corpus_prompts.yaml
+#   mixturekit export models_merge/qwen3_della_cal qwen3_della_native --verify --verify-logits --gguf-script
+
+moe_method: traditional
+model_type: qwen3_della_moe
+num_experts_per_tok: 2             # top-2 over 3 experts keeps load-balancing gradients active
+routing_strategy: softmax_topk     # softmax across all experts before top-k selection
+align_vocabularies: true           # align mismatched/extended expert vocabularies by token string
+
+shared_weights: della              # DELLA-MagPrune (or set `multi_slerp` for N-expert barycentric SLERP)
+base_expert: 0                     # anchor expert for DELLA task vectors (ignored by multi_slerp)
+della_density: 0.5                 # target keep density in (0.0, 1.0] for DELLA-MagPrune
+della_epsilon: 0.15                # magnitude-aware drop-rate window half-width in [0.0, 0.5)
+merge_seed: 42                     # deterministic RNG seed for magnitude-aware DELLA masking
+merge_scale: 1.0                   # scaling factor applied to merged task-vector deltas
+
+router_init: cheap_embed           # zero-shot semantic router init from prompt embeddings
+alpha: 0.01                        # auxiliary load-balancing loss weight
+router_z_loss_coef: 0.001          # ST-MoE router z-loss for stable router logits
+dtype: bfloat16
+
+experts:
+  - expert_name: chat
+    model_id: Qwen/Qwen3-4B
+    positive_prompts:
+      - "Summarize the main takeaways from a team meeting in three concise bullet points."
+      - "Write a friendly email explaining a two-day delay on a project deliverable."
+      - "Explain how photosynthesis works in plain, everyday language."
+      - "Plan a three-day cultural itinerary for a first-time visitor to Kyoto."
+
+  - expert_name: coder
+    model_id: ./experts/qwen3-4b-coder
+    positive_prompts:
+      - "Write a Python async worker pool with bounded concurrency and graceful shutdown."
+      - "Debug a Rust borrow-checker lifetime error in a zero-copy JSON parser."
+      - "Implement an LRU cache in TypeScript with O(1) get and put operations."
+      - "Optimize a PostgreSQL query using composite indexes and EXPLAIN ANALYZE."
+
+  - expert_name: math
+    model_id: ./experts/qwen3-4b-math
+    positive_prompts:
+      - "Prove by induction that the sum of the first n odd integers equals n squared."
+      - "Compute the definite integral of x^2 * exp(-x) from 0 to infinity step by step."
+      - "Find all eigenvalues and eigenvectors of a 3x3 real symmetric matrix."
+      - "Solve a constrained optimization problem using Lagrange multipliers."

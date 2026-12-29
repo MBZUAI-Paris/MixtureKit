@@ -65,30 +65,38 @@ empty, or a previous export, which is replaced.
 
 ## Auditing router quantization sensitivity (`mixturekit audit-quant`)
 
-Before quantizing an MoE checkpoint to INT4/INT8 or GGUF, run `mixturekit audit-quant` (or
-`MixtureKit.quant_audit.audit_quantization`) to measure how much protecting router gates in
-FP32 (`--tensor-type ffn_gate_inp=f32`) preserves routing stability and next-token logits:
+Before quantizing an MoE checkpoint to INT4/INT8, OCP MXFP4, or GGUF, run
+`mixturekit audit-quant` (or `MixtureKit.quant_audit.audit_quantization`) to measure how much
+protecting router gates in FP32 (`--tensor-type ffn_gate_inp=f32`) preserves routing stability
+and next-token logits:
 
 ```bash
+# Symmetric INT4 per-group audit
 mixturekit audit-quant models_merge/qwen3_lora_moe_cal --bits 4 --group-size 64 \
+    --prompts examples/corpus_prompts.yaml
+
+# OCP Microscaling MXFP4 (FP4 E2M1 + block-32 E8M0 shared scales) audit
+mixturekit audit-quant models_merge/qwen3_lora_moe_cal --format mxfp4 \
     --prompts examples/corpus_prompts.yaml
 ```
 
 ```python
-from MixtureKit import audit_quantization
+from MixtureKit import audit_quantization, fake_quantize_mxfp4
 
 report = audit_quantization(
     "models_merge/qwen3_lora_moe_cal",
     ["Write a Python binary search.", "Solve 2x + 5 = 17."],
-    bits=4,
-    group_size=64,
+    quant_format="mxfp4",  # or "int" with bits=4, group_size=64
 )
 print(report["markdown"])
 ```
 
-The auditor loads the model once in `eval()` mode, applies symmetric per-group (or per-row when
-`group_size <= 0`) fake quantization at `bits` ∈ `{2, 3, 4, 8}`, and compares three
-configurations while restoring the original weights in a `try/finally` block:
+The auditor loads the model once in `eval()` mode, applies either symmetric per-group integer
+fake quantization (`quant_format="int"`, `bits` ∈ `{2, 3, 4, 8}`, per-row when
+`group_size <= 0`) or **OCP Microscaling MXFP4** (`quant_format="mxfp4"`, exact FP4 E2M1
+grid `{0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}` with per-32-element shared 8-bit E8M0
+power-of-two scales via `fake_quantize_mxfp4`), and compares three configurations while
+restoring the original weights in a `try/finally` block:
 
 1. **Baseline**: full-precision checkpoint.
 2. **Router-Safe (`experts_only` / `ffn_gate_inp=f32`)**: quantizes non-router `nn.Linear`
@@ -134,23 +142,46 @@ cmd = vllm_serve_command("models_merge/qwen3_hetero_cal", port=8000, tensor_para
 `serve_vllm.sh` whenever the target checkpoint requires custom MixtureKit modeling code
 (unexported/heterogeneous Traditional, BTX, BTS, or VLM).
 
-## GGUF, llama.cpp, Ollama, and serving bundles
+## GGUF, 2-stage `llama-imatrix`, Ollama, and serving bundles
 
 Pass `--gguf-script` (`write_gguf_script=True`) to `mixturekit export` (or call
-`gguf_quantization_plan(model_dir, quant="Q4_K_M")`) to generate a router-safe
-`convert_to_gguf.sh` script and an Ollama `Modelfile` inside the exported directory.
-Router gates are pinned to FP32 (`--tensor-type ffn_gate_inp=f32`) so 4-bit/5-bit
-quantization does not distort or collapse expert routing:
+`gguf_quantization_plan(model_dir, quant="Q4_K_M", calibration_file="calibration.txt")`) to
+generate a router-safe 2-stage `convert_to_gguf.sh` script and an Ollama `Modelfile` inside
+the exported directory. Router gates are **always** pinned to FP32
+(`--tensor-type ffn_gate_inp=f32`) so 4-bit or sub-4-bit quantization never distorts or
+collapses expert routing.
+
+For highest accuracy at 4-bit and sub-4-bit (`Q4_K_M`, `IQ4_NL`, `IQ4_XS`), run the **2-stage
+`llama-imatrix` + `ffn_gate_inp=f32`** workflow (or set `CALIBRATION_FILE=calibration.txt`
+when invoking `convert_to_gguf.sh`):
 
 ```bash
-python llama.cpp/convert_hf_to_gguf.py llama3moe-mixtral --outfile llama3moe.gguf --outtype bf16
-llama.cpp/build/bin/llama-quantize --tensor-type ffn_gate_inp=f32 llama3moe.gguf llama3moe-Q4_K_M.gguf Q4_K_M
-llama.cpp/build/bin/llama-cli -m llama3moe-Q4_K_M.gguf -p "Hello"
+# 1. Convert native Hugging Face MoE to FP16 GGUF
+python3 llama.cpp/convert_hf_to_gguf.py llama3moe-mixtral --outfile llama3moe-f16.gguf --outtype f16
+
+# 2. Stage 1 — Compute activation importance matrix on domain calibration text
+llama-imatrix -m llama3moe-f16.gguf -f calibration.txt -o llama3moe-imatrix.dat
+
+# 3. Stage 2 — Quantize with importance matrix while pinning router gates to FP32
+llama-quantize --imatrix llama3moe-imatrix.dat --tensor-type ffn_gate_inp=f32 \
+    llama3moe-f16.gguf llama3moe-q4_k_m.gguf Q4_K_M
+
+llama-cli -m llama3moe-q4_k_m.gguf -p "Hello"
 ```
+
+Alternatively, run the generated helper directly with `CALIBRATION_FILE`:
+
+```bash
+CALIBRATION_FILE=calibration.txt ./llama3moe-mixtral/convert_to_gguf.sh
+```
+
+On transformers 5.x, you can also load the quantized GGUF checkpoint directly via
+`AutoModelForCausalLM.from_pretrained(model_id, gguf_file="llama3moe-q4_k_m.gguf")`
+(included as `transformers_gguf_snippet` in `gguf_quantization_plan`).
 
 To generate a complete deployment directory for **vLLM**, **SGLang**, **OpenAI-compatible
 FastAPI** (with a live `/v1/routing` endpoint that works even for BTX and BTS), and
-**Ollama / llama.cpp**, run `mixturekit serve-config`:
+**2-stage `imatrix` Ollama / llama.cpp**, run `mixturekit serve-config`:
 
 ```bash
 mixturekit serve-config llama3moe-mixtral deploy/llama3moe --quant Q4_K_M --port 8000 --tp 1
@@ -175,9 +206,11 @@ The weights are written tensor by tensor, like a merge.
 - BTX models (one router per projection) and BTS models (every expert runs) have no native
   equivalent and cannot be exported; neither can heterogeneous-width Traditional MoEs
   (`expert_intermediate_sizes` with differing widths—native Mixtral, Qwen2-MoE, Qwen3-MoE,
-  Granite-MoE, and OLMoE require a single uniform `intermediate_size`), experts of unsupported
-  families (e.g. Gemma 3), or multimodal `preserve_vision: true` VLM wrappers (which carry a
-  vision tower and multimodal projector). Serve those checkpoints via
+  Granite-MoE, and OLMoE require a single uniform `intermediate_size`), D²-MoE Delta-SVD
+  compressed checkpoints (`mixturekit compress`, which store `base_mlp` + low-rank
+  `(u, v)` factors), experts of unsupported families (e.g. Gemma 3), or multimodal
+  `preserve_vision: true` VLM wrappers (which carry a vision tower and multimodal projector).
+  Serve those checkpoints via
   `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)`, `serve_fastapi.py` from
   `mixturekit serve-config`, or MixtureKit's out-of-tree vLLM plugin
   (`VLLM_PLUGINS=mixturekit`).

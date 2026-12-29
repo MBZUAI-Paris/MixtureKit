@@ -25,6 +25,7 @@ It runs on CUDA, Apple silicon (MPS) or CPU (`--device` to choose) and shows:
 | Load of every expert per layer | The mean weight of each expert in each layer alongside routing health metrics: **mean normalized entropy** (0 = collapsed, 1 = balanced), **load imbalance CV**, and a **dead-expert warning** banner when any expert falls below 1% load |
 | Expert co-activation matrix | Symmetric heatmap and table showing the percentage of `(layer, token)` positions where each pair of experts is active simultaneously (diagonal = expert activation rate) |
 | Before vs. After comparison | Optional side-by-side comparison against a second checkpoint (via `--compare MODEL_B` or the sidebar input) showing **token flip rate**, **entropy** & **CV deltas**, **dead experts recovered**, side-by-side highlighted tokens, and a downloadable comparison HTML |
+| Live SteerMoE steering sliders | Expandable **Test-time expert steering (SteerMoE)** panel with per-expert router logit bias sliders (`-5.0` to `+5.0`, step `0.25`) and a **Disable experts** multiselect (`-inf` masking, keeping at least 1 expert active): token routing colors and layer charts update live without modifying checkpoint weights |
 
 Pick layers in the sidebar to see their routing alone. The `MIXTUREKIT_MODEL` environment
 variable, when set, chooses the model and locks it: visitors cannot load another one (set
@@ -101,6 +102,68 @@ Report** (`report.html`, via `RoutingCorpus.to_report_html()`) featuring:
   outlined.
 - **Interactive prompt gallery**: filter by domain pill and click any prompt tab to inspect
   its color-coded per-token expert trace with hover tooltips—no running server required.
+
+## Inference-time expert steering (**SteerMoE**, ICLR 2026)
+
+MixtureKit supports **SteerMoE** behavioral expert discovery and zero-weight-change
+inference-time steering across the CLI, Python API, and Streamlit visualizer app:
+
+- **Discover behaviorally selective experts from the CLI**: pass contrasting positive
+  (`--pos`) and negative/baseline (`--neg`) prompt files to `mixturekit steer`:
+
+  ```bash
+  mixturekit steer models_merge/qwen3_della_cal \
+      --pos pos_prompts.txt --neg neg_prompts.txt --top-n 5
+  ```
+
+  This ranks every `(layer, expert)` pair by differential routing activation between the
+  positive and negative prompt sets and prints a suggested steering vector.
+
+- **Steer live in the Streamlit visualizer**: open `mixturekit visualize MODEL` and expand
+  **Test-time expert steering (SteerMoE)** to adjust per-expert router logit bias sliders
+  (`-5.0` to `+5.0`) or mask experts out via **Disable experts** (retaining at least 1
+  active expert). Because MixtureKit attaches a steering hook on each router gate, the
+  live token-routing highlights, entropy metrics, and layer charts reflect your active
+  steering state immediately.
+
+- **Steer in Python (`MixtureKit.steer`)**:
+
+  ```python
+  from MixtureKit.routing import load_model, trace_routing
+  from MixtureKit.steer import (
+      discover_behavioral_experts,
+      expert_steering,
+      steered_generate,
+  )
+
+  model, tokenizer = load_model("models_merge/qwen3_della_cal")
+
+  # 1. Discover experts differentially activated by a target behavior
+  report = discover_behavioral_experts(
+      model,
+      tokenizer,
+      positive_prompts=["Write clean, well-typed Python code for a binary search."],
+      negative_prompts=["Summarize the plot of a classic French novel."],
+      top_n=5,
+  )
+  suggested = report["suggested_steering"]
+
+  # 2. Apply temporary inference-time logit biases (global or per-layer) or disable experts
+  with expert_steering(model, steering=suggested, disabled_experts=[0]):
+      steered_trace = trace_routing(model, tokenizer, "Implement quicksort in Python.")
+
+  # 3. Run baseline vs. steered generation and inspect the routing diff in one call
+  result = steered_generate(
+      model,
+      tokenizer,
+      "Implement quicksort in Python.",
+      steering={1: 2.5},
+      max_new_tokens=64,
+  )
+  print(result["baseline_text"])
+  print(result["steered_text"])
+  print(result["routing_diff"])
+  ```
 
 ## HTML, JSON and CSV exports
 

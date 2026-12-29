@@ -9,6 +9,42 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **SteerMoE behavioral expert discovery & inference-time steering (`mixturekit steer` / `MixtureKit.steer`, ICLR 2026)**:
+  Added `discover_behavioral_experts`, `expert_steering`, and `steered_generate` to identify
+  behaviorally selective `(layer, expert)` pairs from contrasting positive/negative prompt
+  sets and steer generation at inference time by biasing, scaling, or suppressing expert
+  routing without modifying weights on disk. Integrated live **SteerMoE steering sliders**
+  into the Streamlit visualizer app (`MixtureKit.visualizer_app`) for interactive per-expert
+  boost/suppress exploration.
+- **Delta-SVD expert compression (`mixturekit compress` / `MixtureKit.compress`, D²-MoE)**:
+  Added `compress_experts_svd` to decompose routed expert weights per layer into a shared
+  mean base weight plus per-expert truncated SVD low-rank deltas (`W_base + U_i @ V_i`),
+  reducing checkpoint size and memory footprint while preserving expert specialization.
+- **Progressive expert expansion & softmax-before-top-k routing (`mixturekit expand` / `MixtureKit.expand`, `routing_strategy: softmax_topk`)**:
+  - Added `expand_experts` and `mixturekit expand` to grow existing MoE checkpoints by
+    appending new specialist experts (or cloning/expanding existing slots) and extending
+    router gate rows while preserving prior expert routing behavior.
+  - Added `routing_strategy: softmax_topk` (softmax across all experts before top-k
+    selection) alongside default top-k routing in build configs and generated modeling files.
+- **Multi-SLERP, DELLA-MagPrune & cross-tokenizer vocabulary alignment (`shared_weights: multi_slerp | della`, `align_vocabularies: true`)**:
+  - Added `shared_weights: multi_slerp` for N-expert barycentric spherical linear
+    interpolation in FP32 (generalizing 2-expert `slerp` to 3+ experts).
+  - Added `shared_weights: della` (DELLA-MagPrune) for magnitude-aware probabilistic
+    task-vector pruning and rescaling in FP32 accumulation (`merge_seed`, `merge_scale`).
+  - Added `align_vocabularies: true` to align `embed_tokens` and `lm_head` across experts
+    with extended or mismatched tokenizer vocabularies by matching token strings before
+    merging. Added flagship recipe `examples/configs/della_multi_slerp_qwen3.yaml`.
+- **Sub-MoE subspace merging, OCP MXFP4 quantization auditing & 2-stage `imatrix` GGUF**:
+  - Added `--method subspace_svd` to `mixturekit merge-experts` (`merge_redundant_experts`)
+    to merge redundant co-activating expert pairs within a shared joint SVD subspace in FP32,
+    reducing destructive interference relative to element-wise averaging.
+  - Added `--format mxfp4` to `mixturekit audit-quant` (`audit_quantization`) to audit OCP
+    Microscaling FP4 (`MXFP4`, E2M1 with shared 8-bit E8M0 block scales) router sensitivity
+    alongside INT2/INT3/INT4/INT8 auditing.
+  - Upgraded `mixturekit export --gguf-script`, `gguf_quantization_plan`, and
+    `mixturekit serve-config` to generate a **2-stage `llama-imatrix` + `ffn_gate_inp=f32`**
+    GGUF workflow (Stage 1 importance matrix calibration with `llama-imatrix`, Stage 2
+    quantization with `--imatrix` and FP32-pinned router gates).
 - **Heterogeneous expert widths (`expert_intermediate_sizes`)**:
   Traditional MoE composition now supports combining experts of the same model family and
   `hidden_size` with **different MLP widths (`intermediate_size`)**—for example, pairing a
