@@ -1,4 +1,4 @@
-"""MixtureKit: compose, train, calibrate, prune, export, and visualize Mixture-of-Experts models."""
+"""MixtureKit: compose, upcycle, train, calibrate, prune, ablate, export, serve, and visualize Mixture-of-Experts models."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ __all__ = [
     "calibrate_routers",
     "analyze_experts",
     "prune_experts",
+    "upcycle_dense_to_moe",
+    "run_ablation",
+    "generate_serving_bundle",
+    "gguf_quantization_plan",
 ]
 
 _LAZY_EXPORTS = {
@@ -21,6 +25,10 @@ _LAZY_EXPORTS = {
     "calibrate_routers": (".calibrate", "calibrate_routers"),
     "analyze_experts": (".prune", "analyze_experts"),
     "prune_experts": (".prune", "prune_experts"),
+    "upcycle_dense_to_moe": (".upcycle", "upcycle_dense_to_moe"),
+    "run_ablation": (".ablation", "run_ablation"),
+    "generate_serving_bundle": (".serve", "generate_serving_bundle"),
+    "gguf_quantization_plan": (".export", "gguf_quantization_plan"),
 }
 
 

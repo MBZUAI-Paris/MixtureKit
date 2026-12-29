@@ -15,6 +15,7 @@ import gc
 import json
 import math
 import os
+import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 # The metric reported for a task: the first one found
@@ -39,6 +40,9 @@ DEFAULTS: Dict[str, Any] = {
     "output": "benchmark.md",
     "include_path": None,
     "device": None,  # cuda, mps or cpu; the first one available by default
+    "profile_throughput": False,
+    "throughput_prompt": "Hello world",
+    "throughput_tokens": 16,
 }
 
 # Metrics that are NOT on a 0..1 fraction scale (must not be multiplied by 100)
@@ -173,6 +177,180 @@ def _clear_memory() -> None:
         pass
 
 
+def _sync_device(device: str) -> None:
+    try:
+        import torch
+
+        if device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elif (
+            device == "mps"
+            and getattr(torch, "mps", None) is not None
+            and getattr(torch.backends, "mps", None) is not None
+            and torch.backends.mps.is_available()
+        ):
+            torch.mps.synchronize()
+    except Exception:
+        pass
+
+
+def _resolve_profile_dtype(dtype: Optional[Any], device: str) -> Any:
+    import torch
+
+    if dtype is None or dtype == "auto":
+        return torch.bfloat16 if device.startswith("cuda") else torch.float32
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    if isinstance(dtype, str):
+        cleaned = dtype.replace("torch.", "")
+        candidate = getattr(torch, cleaned, None)
+        if isinstance(candidate, torch.dtype):
+            if candidate == torch.float16 and device == "cpu":
+                return torch.float32
+            return candidate
+    raise ValueError(f"Unsupported dtype for throughput profiling: {dtype!r}")
+
+
+def profile_throughput(
+    model_path: str,
+    prompt: str = "Hello world",
+    num_tokens: int = 16,
+    device: Optional[str] = None,
+    dtype: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Measure token generation throughput and latency for a local or Hub causal LM.
+
+    Parameters
+    ----------
+    model_path: str
+        Local checkpoint directory or Hugging Face model id.
+    prompt: str, default="Hello world"
+        Input prompt used to seed generation.
+    num_tokens: int, default=16
+        Number of new tokens to generate during timing.
+    device: str, optional
+        Target device (``"cuda"``, ``"mps"``, or ``"cpu"``); auto-detected when omitted.
+    dtype: str or torch.dtype, optional
+        Model dtype; defaults to ``bfloat16`` on CUDA and ``float32`` on CPU/MPS.
+
+    Returns
+    -------
+    dict
+        ``{"tokens_per_sec", "latency_ms", "ms_per_token", "num_tokens", "device"}``.
+    """
+    if not isinstance(model_path, str) or not model_path.strip():
+        raise ValueError("model_path must be a non-empty string")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+    if isinstance(num_tokens, bool) or not isinstance(num_tokens, int) or num_tokens <= 0:
+        raise ValueError(f"num_tokens must be a positive integer, got {num_tokens!r}")
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ._streaming import dtype_kwargs
+    from .routing import default_device
+
+    resolved_device = device or default_device()
+    resolved_dtype = _resolve_profile_dtype(dtype, resolved_device)
+
+    model = None
+    tokenizer = None
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_path,
+            trust_remote_code=True,
+            **dtype_kwargs(resolved_dtype),
+        )
+        model = model.to(resolved_device).eval()
+
+        text_cfg = (
+            model.config.get_text_config()
+            if hasattr(model.config, "get_text_config")
+            else model.config
+        )
+        max_pos = getattr(text_cfg, "max_position_embeddings", None) or getattr(
+            text_cfg, "n_positions", None
+        )
+
+        encoded = tokenizer(prompt, return_tensors="pt")
+        input_ids = encoded["input_ids"]
+        attn_mask = encoded.get("attention_mask")
+        if input_ids.shape[-1] == 0:
+            fallback_id = (
+                tokenizer.bos_token_id
+                if tokenizer.bos_token_id is not None
+                else (tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0)
+            )
+            input_ids = torch.tensor([[int(fallback_id)]], dtype=torch.long)
+            attn_mask = torch.ones_like(input_ids)
+
+        effective_new_tokens = num_tokens
+        if max_pos is not None:
+            max_pos_int = int(max_pos)
+            max_prompt_len = max(1, max_pos_int - 1)
+            if input_ids.shape[-1] > max_prompt_len:
+                input_ids = input_ids[:, :max_prompt_len]
+                if attn_mask is not None:
+                    attn_mask = attn_mask[:, :max_prompt_len]
+            effective_new_tokens = max(1, min(num_tokens, max_pos_int - int(input_ids.shape[-1])))
+
+        model_device = next(model.parameters()).device
+        input_ids = input_ids.to(model_device)
+        if attn_mask is not None:
+            attn_mask = attn_mask.to(model_device)
+
+        pad_id = tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+
+        with torch.no_grad():
+            # Single warmup forward pass
+            model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+            _sync_device(resolved_device)
+
+            t0 = time.perf_counter()
+            try:
+                gen_kwargs: Dict[str, Any] = {
+                    "input_ids": input_ids,
+                    "max_new_tokens": effective_new_tokens,
+                    "min_new_tokens": effective_new_tokens,
+                    "do_sample": False,
+                    "pad_token_id": pad_id,
+                }
+                if attn_mask is not None:
+                    gen_kwargs["attention_mask"] = attn_mask
+                output_ids = model.generate(**gen_kwargs)
+                generated_tokens = max(1, int(output_ids.shape[-1] - input_ids.shape[-1]))
+            except Exception:
+                # Fallback greedy decode loop if model.generate fails on a custom config
+                cur_ids = input_ids
+                for _ in range(effective_new_tokens):
+                    logits = model(input_ids=cur_ids, use_cache=False).logits[:, -1, :]
+                    next_tok = logits.argmax(dim=-1, keepdim=True)
+                    cur_ids = torch.cat([cur_ids, next_tok], dim=-1)
+                generated_tokens = effective_new_tokens
+            _sync_device(resolved_device)
+            elapsed_s = max(time.perf_counter() - t0, 1e-9)
+
+        latency_ms = elapsed_s * 1000.0
+        tokens_per_sec = generated_tokens / elapsed_s
+        ms_per_token = latency_ms / generated_tokens
+        return {
+            "tokens_per_sec": round(float(tokens_per_sec), 3),
+            "latency_ms": round(float(latency_ms), 3),
+            "ms_per_token": round(float(ms_per_token), 3),
+            "num_tokens": int(generated_tokens),
+            "device": str(resolved_device),
+        }
+    finally:
+        del model
+        del tokenizer
+        _clear_memory()
+
+
 def _evaluate(model_id: str, settings: Dict[str, Any]) -> Dict[str, Any]:
     import lm_eval
 
@@ -212,6 +390,11 @@ def _billions(n: int) -> str:
 def table(settings: Dict[str, Any], results: Dict[str, Any]) -> str:
     """The Markdown table of the scores, one row per model and one column per task."""
     tasks = list(settings["tasks"])
+    show_throughput = bool(settings.get("profile_throughput", False)) or any(
+        isinstance(results.get(m["name"], {}).get("throughput"), dict)
+        and _is_valid_score(results.get(m["name"], {}).get("throughput", {}).get("tokens_per_sec"))
+        for m in settings["models"]
+    )
     header = ["Model", "Parameters", "Active"]
     task_metrics: Dict[str, Optional[str]] = {}
     for task in tasks:
@@ -221,6 +404,8 @@ def table(settings: Dict[str, Any], results: Dict[str, Any]) -> str:
         )
         task_metrics[task] = metric
         header.append(_md_cell(f"{task} ({metric})" if metric else task))
+    if show_throughput:
+        header.append("tok/s")
     lines = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
 
     any_pct = False
@@ -244,6 +429,10 @@ def table(settings: Dict[str, Any], results: Dict[str, Any]) -> str:
             else:
                 any_raw = True
                 row.append(f"{value:.2f}" if abs(value) < 100 else f"{value:.1f}")
+        if show_throughput:
+            tp = result.get("throughput")
+            tps = tp.get("tokens_per_sec") if isinstance(tp, dict) else None
+            row.append(f"{float(tps):.1f}" if _is_valid_score(tps) else "–")
         lines.append("| " + " | ".join(row) + " |")
 
     notes = [
@@ -288,6 +477,7 @@ def run(
     config: Dict[str, Any],
     evaluate: Callable[[str, Dict[str, Any]], Dict[str, Any]] = _evaluate,
     parameters: Callable[[str], Tuple[int, int]] = count_parameters,
+    throughput: Callable[..., Dict[str, Any]] = profile_throughput,
 ) -> str:
     """
     This function evaluates every model of the configuration that is not in the results
@@ -298,8 +488,9 @@ def run(
     config: dict
         `models` (a list of {name, model_id}), `tasks` (lm-evaluation-harness task names)
         and optionally num_fewshot, batch_size, limit, dtype, device, apply_chat_template,
-        include_path (a directory of your own lm-evaluation-harness tasks) and output (the
-        Markdown file; the results go next to it as .json).
+        include_path (a directory of your own lm-evaluation-harness tasks),
+        profile_throughput (bool, adds a `tok/s` column), throughput_prompt,
+        throughput_tokens, and output (the Markdown file; the results go next to it as .json).
     """
     if not isinstance(config, dict):
         raise ValueError("benchmark config must be a mapping")
@@ -318,6 +509,7 @@ def run(
         with open(results_file, encoding="utf-8") as f:
             results = json.load(f)
 
+    want_throughput = bool(settings.get("profile_throughput", False))
     score_settings = {key: settings[key] for key in SCORE_SETTINGS}
     for model in settings["models"]:
         done = results.get(model["name"], {})
@@ -327,35 +519,56 @@ def run(
         )
         done_tasks = done.get("tasks", {}) if same_context else {}
         missing_tasks = [t for t in settings["tasks"] if t not in done_tasks]
-        if same_context and not missing_tasks:
+        existing_tp = done.get("throughput") if same_context else None
+        need_throughput = want_throughput and not (
+            isinstance(existing_tp, dict) and _is_valid_score(existing_tp.get("tokens_per_sec"))
+        )
+        if same_context and not missing_tasks and not need_throughput:
             print(f"{model['name']}: already evaluated")
             continue
 
-        if same_context and done_tasks:
-            print(f"{model['name']}: evaluating {len(missing_tasks)} new task(s) on {model['model_id']}")
-            total = done.get("parameters")
-            active = done.get("active_parameters")
-            if total is None or active is None:
-                total, active = parameters(model["model_id"])
-            eval_settings = {**settings, "tasks": missing_tasks}
-        else:
-            print(f"{model['name']}: evaluating {model['model_id']}")
+        total = done.get("parameters") if same_context else None
+        active = done.get("active_parameters") if same_context else None
+        if total is None or active is None:
             total, active = parameters(model["model_id"])
-            eval_settings = settings
 
-        try:
-            new_tasks = evaluate(model["model_id"], eval_settings)
-        finally:
-            _clear_memory()
+        merged_tasks = dict(done_tasks) if same_context else {}
+        if missing_tasks:
+            if same_context and done_tasks:
+                print(f"{model['name']}: evaluating {len(missing_tasks)} new task(s) on {model['model_id']}")
+                eval_settings = {**settings, "tasks": missing_tasks}
+            else:
+                print(f"{model['name']}: evaluating {model['model_id']}")
+                eval_settings = settings
+            try:
+                new_tasks = evaluate(model["model_id"], eval_settings)
+            finally:
+                _clear_memory()
+            merged_tasks = {**done_tasks, **(new_tasks or {})} if same_context else (new_tasks or {})
 
-        merged_tasks = {**done_tasks, **(new_tasks or {})} if same_context else (new_tasks or {})
-        results[model["name"]] = {
+        tp_result = existing_tp
+        if need_throughput:
+            print(f"{model['name']}: profiling throughput on {model['model_id']}")
+            try:
+                tp_result = throughput(
+                    model["model_id"],
+                    prompt=settings["throughput_prompt"],
+                    num_tokens=settings["throughput_tokens"],
+                    device=settings["device"],
+                )
+            finally:
+                _clear_memory()
+
+        entry: Dict[str, Any] = {
             "model_id": model["model_id"],
             "parameters": total,
             "active_parameters": active,
             "settings": score_settings,
             "tasks": merged_tasks,
         }
+        if tp_result is not None:
+            entry["throughput"] = tp_result
+        results[model["name"]] = entry
         # Saved after every model: a long run can be resumed
         with open(results_file, "w", encoding="utf-8") as f:
             json.dump(results, f, indent=2, default=str)

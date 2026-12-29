@@ -11,7 +11,10 @@ The `mixturekit` command.
     mixturekit visualize MODEL [--text "..." --html routing.html --json out.json --csv out.csv]
     mixturekit card MODEL [--repo-id ORG/NAME]
     mixturekit push MODEL ORG/NAME [--private]
-    mixturekit export MODEL OUTPUT [--verify]
+    mixturekit export MODEL OUTPUT [--verify] [--fused-experts] [--gguf-script]
+    mixturekit upcycle MODEL MODEL_TYPE [--num-splits 4] [--top-k 2] [--strategy importance|contiguous]
+    mixturekit ablate config.yaml [--output DIR] [--device DEV] [--json]
+    mixturekit serve-config MODEL OUTPUT [--quant Q4_K_M] [--port 8000] [--tp 1] [--json]
     mixturekit benchmark benchmark.yaml
 """
 
@@ -24,6 +27,7 @@ import inspect as py_inspect
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Sequence
@@ -378,22 +382,233 @@ def _push(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pick_param(
+    params: Any,
+    candidates: Sequence[str],
+    default: str,
+) -> Optional[str]:
+    for name in candidates:
+        if name in params:
+            return name
+    has_var_kw = any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return default if has_var_kw else None
+
+
 def _export(args: argparse.Namespace) -> int:
     from .export import export_native
 
     try:
         params = py_inspect.signature(export_native).parameters
-        if args.verify:
-            if "verify" not in params:
-                raise ValueError("This version of export_native does not support --verify")
-            path = export_native(args.model, args.output, verify=True)
-        elif "verify" in params:
-            path = export_native(args.model, args.output, verify=False)
-        else:
-            path = export_native(args.model, args.output)
+        has_var_kw = any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: Dict[str, Any] = {}
+        for flag_name, arg_val, param_name in (
+            ("--verify", args.verify, "verify"),
+            ("--fused-experts", args.fused_experts, "fused_experts"),
+            ("--gguf-script", args.gguf_script, "write_gguf_script"),
+        ):
+            if arg_val:
+                if param_name not in params and not has_var_kw:
+                    raise ValueError(f"This version of export_native does not support {flag_name}")
+                kwargs[param_name] = True
+            elif param_name in params or has_var_kw:
+                kwargs[param_name] = False
+        path = export_native(args.model, args.output, **kwargs)
     except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
     print(f"native model: {path}")
+    return 0
+
+
+def _print_upcycle_summary(result: Any) -> None:
+    if not isinstance(result, dict):
+        print(f"upcycled model: {result}")
+        return
+    output_dir = result.get("output_dir") or result.get("model_dir") or result.get("path")
+    header = "upcycled model"
+    if output_dir:
+        header += f": {output_dir}"
+    print(header)
+    n_experts = result.get("num_experts", result.get("num_splits"))
+    top_k = result.get("num_experts_per_tok", result.get("top_k"))
+    strategy = result.get("strategy")
+    if n_experts is not None:
+        details = [f"{n_experts} experts"]
+        if top_k is not None:
+            details.append(f"top-{top_k}")
+        if strategy:
+            details.append(str(strategy))
+        if result.get("shared_expert") or result.get("has_shared_expert"):
+            details.append("shared expert")
+        print(f"  configuration: {' · '.join(details)}")
+    inter = result.get("expert_intermediate_size", result.get("intermediate_size"))
+    if inter is not None:
+        print(f"  expert intermediate size: {inter}")
+
+
+def _upcycle(args: argparse.Namespace) -> int:
+    import contextlib
+    import torch
+
+    from .upcycle import upcycle_dense_to_moe
+
+    params = py_inspect.signature(upcycle_dense_to_moe).parameters
+    kwargs: Dict[str, Any] = {}
+    mappings = (
+        (("num_splits", "num_experts"), "num_splits", args.num_splits),
+        (("num_experts_per_tok", "top_k"), "num_experts_per_tok", args.top_k),
+        (("strategy", "split_strategy"), "strategy", args.strategy),
+        (("router_init",), "router_init", args.router_init),
+        (("output_dir", "output"), "output_dir", args.output),
+    )
+    for candidates, default_name, value in mappings:
+        key = _pick_param(params, candidates, default_name)
+        if key is not None:
+            kwargs[key] = value
+
+    shared_key = _pick_param(
+        params,
+        ("shared_expert_splits", "shared_expert", "include_shared_expert", "has_shared_expert"),
+        "shared_expert_splits",
+    )
+    if shared_key == "shared_expert_splits":
+        kwargs[shared_key] = 1 if args.shared_expert else 0
+    elif shared_key is not None:
+        kwargs[shared_key] = bool(args.shared_expert)
+
+    dtype_param = _pick_param(params, ("torch_dtype", "dtype"), "torch_dtype")
+    if dtype_param == "torch_dtype":
+        kwargs[dtype_param] = getattr(torch, args.dtype)
+    elif dtype_param == "dtype":
+        param_obj = params.get("dtype")
+        wants_str = param_obj is not None and (
+            isinstance(param_obj.default, str)
+            or (
+                isinstance(param_obj.annotation, str)
+                and "str" in param_obj.annotation
+                and "torch.dtype" not in param_obj.annotation
+            )
+        )
+        kwargs[dtype_param] = args.dtype if wants_str else getattr(torch, args.dtype)
+
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    try:
+        with ctx:
+            result = upcycle_dense_to_moe(args.model, args.model_type, **kwargs)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = (
+            result
+            if isinstance(result, dict)
+            else {"output_dir": str(result), "model_type": args.model_type}
+        )
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        _print_upcycle_summary(result)
+    return 0
+
+
+def _ablate(args: argparse.Namespace) -> int:
+    import contextlib
+
+    from .ablation import run_ablation
+
+    params = py_inspect.signature(run_ablation).parameters
+    param_list = list(params.values())
+    config_arg: Any = args.config
+    if param_list:
+        ann = param_list[0].annotation
+        ann_str = ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann))
+        outer_ann = re.sub(r"\b(?:Dict|dict|Mapping)\[[^\]]*\]", "Mapping", ann_str)
+        expects_mapping_only = (
+            ann is not py_inspect.Parameter.empty
+            and any(tok in outer_ann for tok in ("Dict", "dict", "Mapping"))
+            and not any(tok in outer_ann for tok in ("str", "Path", "PathLike", "Any"))
+        )
+        if expects_mapping_only:
+            config_arg = _load_yaml_file(args.config)
+
+    kwargs: Dict[str, Any] = {}
+    out_key = _pick_param(params, ("output_dir", "output"), "output_dir")
+    if out_key is not None:
+        out_param = params.get(out_key)
+        if args.output is not None or out_param is None or out_param.default is None:
+            kwargs[out_key] = args.output
+    dev_key = _pick_param(params, ("device",), "device")
+    if dev_key is not None:
+        dev_param = params.get(dev_key)
+        if args.device is not None or dev_param is None or dev_param.default is None:
+            kwargs[dev_key] = args.device
+
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    try:
+        with ctx:
+            result = run_ablation(config_arg, **kwargs)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = result if isinstance(result, dict) else {"result": result}
+        print(json.dumps(payload, indent=2, default=str))
+    elif isinstance(result, str):
+        print(result)
+    elif isinstance(result, dict):
+        table = result.get("markdown") or result.get("markdown_table") or result.get("table")
+        if isinstance(table, str):
+            print(table)
+        else:
+            print(json.dumps(result, indent=2, default=str))
+    elif hasattr(result, "to_markdown"):
+        print(result.to_markdown())
+    else:
+        print(result)
+    return 0
+
+
+def _print_serve_summary(result: Any, output_dir: str) -> None:
+    if not isinstance(result, dict):
+        print(f"serving bundle: {result}")
+        return
+    dest = result.get("output_dir") or result.get("path") or output_dir
+    print(f"serving bundle: {dest}")
+    files = result.get("files") or result.get("artifacts")
+    if isinstance(files, dict):
+        for label, path in files.items():
+            print(f"  {label}: {path}")
+    elif isinstance(files, list):
+        for path in files:
+            print(f"  {path}")
+
+
+def _serve_config(args: argparse.Namespace) -> int:
+    import contextlib
+
+    from .serve import generate_serving_bundle
+
+    params = py_inspect.signature(generate_serving_bundle).parameters
+    kwargs: Dict[str, Any] = {}
+    for candidates, default_name, value in (
+        (("quant", "quantization", "gguf_quant"), "quant", args.quant),
+        (("port",), "port", args.port),
+        (("tensor_parallel_size", "tp"), "tensor_parallel_size", args.tp),
+    ):
+        key = _pick_param(params, candidates, default_name)
+        if key is not None:
+            kwargs[key] = value
+
+    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    try:
+        with ctx:
+            result = generate_serving_bundle(args.model, args.output, **kwargs)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = result if isinstance(result, dict) else {"output_dir": str(result)}
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        _print_serve_summary(result, args.output)
     return 0
 
 
@@ -763,7 +978,98 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="validate exported config and safetensors keys against the native target architecture",
     )
+    export.add_argument(
+        "--fused-experts",
+        action="store_true",
+        help="write fused 3D expert tensors for transformers 5 / vLLM / SGLang",
+    )
+    export.add_argument(
+        "--gguf-script",
+        action="store_true",
+        help="write a llama.cpp GGUF conversion and quantization helper script",
+    )
     export.set_defaults(handler=_export)
+
+    upcycle = commands.add_parser(
+        "upcycle",
+        help="sparse-upcycle a dense model into a fine-grained Mixture-of-Experts checkpoint",
+    )
+    upcycle.add_argument("model", help="local directory or Hub id of the dense base model")
+    upcycle.add_argument("model_type", help="unique model_type identifier for the upcycled MoE")
+    upcycle.add_argument(
+        "--num-splits",
+        type=int,
+        default=4,
+        help="number of fine-grained experts to split each MLP into (default: 4)",
+    )
+    upcycle.add_argument(
+        "--top-k",
+        type=int,
+        default=2,
+        help="number of active experts per token (default: 2)",
+    )
+    upcycle.add_argument(
+        "--strategy",
+        choices=("importance", "contiguous"),
+        default="importance",
+        help="neuron partitioning strategy across experts (default: importance)",
+    )
+    upcycle.add_argument(
+        "--shared-expert",
+        action="store_true",
+        help="retain an always-active shared expert alongside routed experts",
+    )
+    upcycle.add_argument(
+        "--router-init",
+        choices=("random", "uniform", "none"),
+        default="random",
+        help="router gate initialization strategy (default: random)",
+    )
+    upcycle.add_argument(
+        "--dtype",
+        choices=DTYPES,
+        default="bfloat16",
+        help="weights datatype (default: bfloat16)",
+    )
+    upcycle.add_argument("--output", help="output directory (default: models_merge/<model_type>)")
+    upcycle.add_argument("--json", action="store_true", help="print upcycling summary as JSON")
+    upcycle.set_defaults(handler=_upcycle)
+
+    ablate = commands.add_parser(
+        "ablate",
+        help="run a reproducible multi-variant MoE ablation sweep and emit Markdown/JSON results",
+    )
+    ablate.add_argument("config", help="a YAML or JSON ablation sweep configuration file")
+    ablate.add_argument("--output", help="directory to store ablation artifacts and reports")
+    ablate.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    ablate.add_argument("--json", action="store_true", help="print ablation results as JSON")
+    ablate.set_defaults(handler=_ablate)
+
+    serve_cfg = commands.add_parser(
+        "serve-config",
+        help="generate vLLM, SGLang, and llama.cpp serving configs and scripts for a model",
+    )
+    serve_cfg.add_argument("model", help="the directory of the merged or exported model")
+    serve_cfg.add_argument("output", help="output directory for the generated serving bundle")
+    serve_cfg.add_argument(
+        "--quant",
+        default="Q4_K_M",
+        help="GGUF quantization type for llama.cpp (default: Q4_K_M)",
+    )
+    serve_cfg.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="HTTP serving port (default: 8000)",
+    )
+    serve_cfg.add_argument(
+        "--tp",
+        type=int,
+        default=1,
+        help="tensor parallel size (default: 1)",
+    )
+    serve_cfg.add_argument("--json", action="store_true", help="print serving bundle summary as JSON")
+    serve_cfg.set_defaults(handler=_serve_config)
 
     benchmark = commands.add_parser(
         "benchmark", help="score merged models and their experts with lm-evaluation-harness"

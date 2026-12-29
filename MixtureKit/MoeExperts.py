@@ -429,6 +429,21 @@ class MoeExperts:
                     f"got {router_bias_speed!r}"
                 )
 
+        router_top_p = self.config.get("router_top_p")
+        if router_top_p is not None:
+            if not _is_number(router_top_p) or not (0.0 < router_top_p <= 1.0):
+                raise ValueError(
+                    f"router_top_p must be a finite number in (0.0, 1.0], got {router_top_p!r}"
+                )
+
+        expert_capacity_factor = self.config.get("expert_capacity_factor")
+        if expert_capacity_factor is not None:
+            if not _is_number(expert_capacity_factor) or expert_capacity_factor <= 0.0:
+                raise ValueError(
+                    "expert_capacity_factor must be a positive finite number (> 0.0), "
+                    f"got {expert_capacity_factor!r}"
+                )
+
         if moe_method == "bts":
             stitch_freq = self.config.get("stitch_freq", 5)
             if isinstance(stitch_freq, bool) or not isinstance(stitch_freq, int) or stitch_freq <= 0:
@@ -2117,6 +2132,12 @@ class MoeExperts:
                 config["use_router_bias"] = True
         elif self.config.get("use_router_bias", False) and moe_method != "bts":
             config["use_router_bias"] = True
+        router_top_p = self.config.get("router_top_p")
+        if router_top_p is not None:
+            config["router_top_p"] = float(router_top_p)
+        expert_capacity_factor = self.config.get("expert_capacity_factor")
+        if expert_capacity_factor is not None:
+            config["expert_capacity_factor"] = float(expert_capacity_factor)
         if moe_method == "traditional" and self._shared_expert_spec is not None:
             config["has_shared_expert"] = True
 
@@ -2411,6 +2432,16 @@ def build_moe(
         build_config["router_bias_update_speed"] = float(bias_speed)
     else:
         build_config.pop("router_bias_update_speed", None)
+    top_p = working_config.get("router_top_p")
+    if _is_number(top_p) and 0.0 < top_p <= 1.0:
+        build_config["router_top_p"] = float(top_p)
+    else:
+        build_config.pop("router_top_p", None)
+    cap_factor = working_config.get("expert_capacity_factor")
+    if _is_number(cap_factor) and cap_factor > 0.0:
+        build_config["expert_capacity_factor"] = float(cap_factor)
+    else:
+        build_config.pop("expert_capacity_factor", None)
     expertmerger = MoeExperts(
         working_config,
         torch_dtype=resolved_dtype,

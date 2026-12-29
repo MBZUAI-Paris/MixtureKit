@@ -107,6 +107,12 @@ class RoutedModule(nn.Module):
     collect_aux_loss: bool = False
     # DeepSeek-V3 auxiliary-loss-free load balancing bias update speed (gamma)
     router_bias_update_speed: float = 0.0
+    # Adaptive top-p dynamic routing threshold in (0.0, 1.0], or None to disable
+    router_top_p: Optional[float] = None
+    # Per-expert capacity factor (> 0), or None for unlimited capacity
+    expert_capacity_factor: Optional[float] = None
+    # Fraction of routed token-slot assignments dropped by capacity clipping on the last forward
+    last_overflow_rate: float = 0.0
     # Set by MixtureKitForCausalLM during its forward pass so bias updates exclude padding
     _active_token_mask = None
     _cache_bias_for_recompute: bool = False
@@ -181,7 +187,7 @@ class RoutedModule(nn.Module):
             )
             else None
         )
-        output, top_ids = _dispatch(
+        output, top_ids, overflow_rate = _dispatch(
             flat,
             logits,
             self.num_experts_per_tok,
@@ -189,7 +195,12 @@ class RoutedModule(nn.Module):
             out_features=out_features,
             norm_topk_prob=self.norm_topk_prob,
             e_score_correction_bias=bias_snapshot if bias_snapshot is not None else bias,
+            router_top_p=self.router_top_p,
+            expert_capacity_factor=self.expert_capacity_factor,
+            return_overflow_rate=True,
         )
+        if not is_recomputing:
+            self.last_overflow_rate = overflow_rate
         if not is_recomputing and self.training and self.router_bias_update_speed > 0.0 and bias is not None:
             if bias_snapshot is not None:
                 cache = self.__dict__.setdefault("_recompute_biases", [])
@@ -205,6 +216,99 @@ class RoutedModule(nn.Module):
         return output
 
 
+_GROUPED_MM_FN = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+
+
+def has_grouped_gemm() -> bool:
+    """Returns True when PyTorch exposes a native grouped-GEMM kernel (`grouped_mm`)."""
+    return _GROUPED_MM_FN is not None
+
+
+def _validate_router_top_p(top_p: Optional[float]) -> Optional[float]:
+    if top_p is None:
+        return None
+    if (
+        isinstance(top_p, bool)
+        or not isinstance(top_p, (int, float))
+        or not math.isfinite(top_p)
+        or top_p <= 0.0
+        or top_p > 1.0
+    ):
+        raise ValueError(
+            f"router_top_p must be None or a finite number in (0.0, 1.0], got {top_p!r}"
+        )
+    return float(top_p)
+
+
+def _validate_expert_capacity_factor(factor: Optional[float]) -> Optional[float]:
+    if factor is None:
+        return None
+    if (
+        isinstance(factor, bool)
+        or not isinstance(factor, (int, float))
+        or not math.isfinite(factor)
+        or factor <= 0.0
+    ):
+        raise ValueError(
+            f"expert_capacity_factor must be None or a positive finite number, got {factor!r}"
+        )
+    return float(factor)
+
+
+def _try_grouped_linear_dispatch(
+    inputs, expert_list, token_indices, sorted_weights, counts, output
+):
+    """
+    Optional CUDA grouped-GEMM fast path for pure bias-free `nn.Linear` experts during
+    inference (e.g. BTX). Zero-copy on empty experts; returns `None` to fall back cleanly
+    whenever hardware, dtype, alignment, hooks, or custom modules are incompatible.
+    """
+    if (
+        _GROUPED_MM_FN is None
+        or not inputs.is_cuda
+        or inputs.dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return None
+    active_experts = []
+    active_counts = []
+    for expert, count in zip(expert_list, counts):
+        if count == 0:
+            continue
+        if (
+            type(expert) is not nn.Linear
+            or expert.bias is not None
+            or expert._forward_hooks
+            or expert._forward_pre_hooks
+            or expert.weight.device != inputs.device
+            or expert.weight.dtype != inputs.dtype
+        ):
+            return None
+        active_experts.append(expert)
+        active_counts.append(count)
+    if len(active_experts) < 2:
+        return None
+    in_features = inputs.shape[-1]
+    out_features = active_experts[0].out_features
+    if in_features % 16 != 0 or out_features % 16 != 0:
+        return None
+    if any(e.out_features != out_features for e in active_experts):
+        return None
+    try:
+        gathered = inputs.index_select(0, token_indices).contiguous()
+        weights_3d = torch.stack([e.weight for e in active_experts], dim=0).transpose(-2, -1)
+        offs = torch.tensor(active_counts, device=inputs.device, dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        projected = _GROUPED_MM_FN(gathered, weights_3d, offs=offs)
+    except (RuntimeError, NotImplementedError, TypeError):
+        return None
+    contribution = projected * sorted_weights[:, None]
+    if output is None:
+        output = inputs.new_zeros(inputs.shape[0], out_features)
+    output.index_add_(0, token_indices, contribution.to(device=output.device, dtype=output.dtype))
+    return output
+
+
 def _dispatch(
     inputs,
     logits,
@@ -214,19 +318,39 @@ def _dispatch(
     norm_topk_prob: Optional[bool] = None,
     skip_empty: bool = True,
     e_score_correction_bias: Optional[torch.Tensor] = None,
+    router_top_p: Optional[float] = None,
+    expert_capacity_factor: Optional[float] = None,
+    return_overflow_rate: bool = False,
 ):
     """Sends every token to its top-k experts and sums their weighted outputs."""
     if norm_topk_prob is None:
         # Top-1 uses Switch Transformer probabilities over all experts so LM loss yields
         # non-zero gradients to routers; top-k > 1 renormalizes over the selected top-k.
         norm_topk_prob = top_k > 1
+    if router_top_p is not None:
+        router_top_p = _validate_router_top_p(router_top_p)
+    if expert_capacity_factor is not None:
+        expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
+
     if e_score_correction_bias is None:
         top_logits, top_ids = logits.topk(top_k, dim=-1)
-        if norm_topk_prob:
-            top_weights = top_logits.softmax(dim=-1, dtype=torch.float).to(inputs.dtype)
+        if router_top_p is None:
+            if norm_topk_prob:
+                top_weights = top_logits.softmax(dim=-1, dtype=torch.float).to(inputs.dtype)
+            else:
+                probs = logits.softmax(dim=-1, dtype=torch.float)
+                top_weights = probs.gather(-1, top_ids).to(inputs.dtype)
         else:
             probs = logits.softmax(dim=-1, dtype=torch.float)
-            top_weights = probs.gather(-1, top_ids).to(inputs.dtype)
+            top_weights = probs.gather(-1, top_ids)
+            if top_k > 1:
+                cumsum = top_weights.cumsum(dim=-1)
+                keep_mask = torch.ones_like(top_weights, dtype=torch.bool)
+                keep_mask[:, 1:] = cumsum[:, :-1] < router_top_p
+                top_weights = top_weights.masked_fill(~keep_mask, 0.0)
+            if norm_topk_prob:
+                top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+            top_weights = top_weights.to(inputs.dtype)
     else:
         probs = F.softmax(logits.float(), dim=-1)
         selection_scores = probs + e_score_correction_bias.to(
@@ -234,6 +358,11 @@ def _dispatch(
         )
         top_ids = torch.topk(selection_scores, top_k, dim=-1).indices
         top_weights = probs.gather(-1, top_ids)
+        if router_top_p is not None and top_k > 1:
+            cumsum = top_weights.cumsum(dim=-1)
+            keep_mask = torch.ones_like(top_weights, dtype=torch.bool)
+            keep_mask[:, 1:] = cumsum[:, :-1] < router_top_p
+            top_weights = top_weights.masked_fill(~keep_mask, 0.0)
         if norm_topk_prob:
             top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
         top_weights = top_weights.to(inputs.dtype)
@@ -245,14 +374,48 @@ def _dispatch(
 
     # Single vectorized token-grouping pass: 1 host sync (bincount.tolist) instead of E
     flat_ids = top_ids.reshape(-1)
-    order = flat_ids.argsort(stable=False)
-    token_indices = order.div(top_k, rounding_mode="trunc")
-    sorted_weights = top_weights.reshape(-1)[order]
+    flat_weights = top_weights.reshape(-1)
+    use_stable_sort = expert_capacity_factor is not None
+    if router_top_p is not None:
+        mask = flat_weights > 0
+        active_pos = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+        flat_ids = flat_ids[active_pos]
+        flat_weights = flat_weights[active_pos]
+        order = flat_ids.argsort(stable=use_stable_sort)
+        token_indices = active_pos[order].div(top_k, rounding_mode="trunc")
+        sorted_weights = flat_weights[order]
+    else:
+        order = flat_ids.argsort(stable=use_stable_sort)
+        token_indices = order.div(top_k, rounding_mode="trunc")
+        sorted_weights = flat_weights[order]
+
+    total_assignments = flat_ids.numel()
     counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
+    cap = (
+        max(1, math.ceil(expert_capacity_factor * n_tokens * top_k / num_experts))
+        if expert_capacity_factor is not None
+        else None
+    )
+    grad_enabled = torch.is_grad_enabled()
+    any_overflow = cap is not None and any(c > cap for c in counts)
+
+    if (
+        not any_overflow
+        and not grad_enabled
+        and _GROUPED_MM_FN is not None
+        and total_assignments > 0
+    ):
+        grouped_out = _try_grouped_linear_dispatch(
+            inputs, expert_list, token_indices, sorted_weights, counts, output
+        )
+        if grouped_out is not None:
+            if return_overflow_rate:
+                return grouped_out, top_ids, 0.0
+            return grouped_out, top_ids
 
     index_chunks = token_indices.split(counts)
     weight_chunks = sorted_weights.split(counts)
-    grad_enabled = torch.is_grad_enabled()
+    dropped = 0
 
     for expert, rows, weights, count in zip(expert_list, index_chunks, weight_chunks, counts):
         if count == 0 and skip_empty:
@@ -261,6 +424,11 @@ def _dispatch(
             # so DDP/ZeRO-3 backward never hangs.
             if not grad_enabled or not any(p.requires_grad for p in expert.parameters()):
                 continue
+        if cap is not None and count > cap:
+            keep = torch.argsort(weights, descending=True, stable=True)[:cap]
+            rows = rows[keep]
+            weights = weights[keep]
+            dropped += count - cap
         contribution = expert(inputs[rows]) * weights[:, None]
         if output is None:
             output = inputs.new_zeros(n_tokens, contribution.shape[-1])
@@ -269,6 +437,13 @@ def _dispatch(
     if output is None:
         sample = expert_list[0](inputs[:0])
         output = inputs.new_zeros(n_tokens, sample.shape[-1])
+    overflow_rate = (
+        float(dropped) / float(total_assignments)
+        if (cap is not None and total_assignments > 0)
+        else 0.0
+    )
+    if return_overflow_rate:
+        return output, top_ids, overflow_rate
     return output, top_ids
 
 
@@ -288,6 +463,8 @@ class RoutedExperts(RoutedModule):
         norm_topk_prob: Optional[bool] = None,
         router_bias_update_speed: float = 0.0,
         use_router_bias: bool = False,
+        router_top_p: Optional[float] = None,
+        expert_capacity_factor: Optional[float] = None,
     ):
         super().__init__()
         weight = projection.weight
@@ -298,6 +475,9 @@ class RoutedExperts(RoutedModule):
         self.num_experts = num_experts
         self.num_experts_per_tok = top_k
         self.norm_topk_prob = (top_k > 1) if norm_topk_prob is None else bool(norm_topk_prob)
+        self.router_top_p = _validate_router_top_p(router_top_p)
+        self.expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
+        self.last_overflow_rate = 0.0
         # The parameter names (gate, experts.expert_i) define the checkpoint layout
         self.gate = nn.Linear(
             self.in_features, num_experts, bias=False, device=weight.device, dtype=weight.dtype
@@ -340,6 +520,8 @@ class TraditionalMoE(RoutedModule):
         has_shared_expert: bool = False,
         router_bias_update_speed: float = 0.0,
         use_router_bias: bool = False,
+        router_top_p: Optional[float] = None,
+        expert_capacity_factor: Optional[float] = None,
     ):
         super().__init__()
         weight = next(mlp.parameters())
@@ -347,6 +529,9 @@ class TraditionalMoE(RoutedModule):
         self.num_experts = num_experts
         self.num_experts_per_tok = top_k
         self.norm_topk_prob = (top_k > 1) if norm_topk_prob is None else bool(norm_topk_prob)
+        self.router_top_p = _validate_router_top_p(router_top_p)
+        self.expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
+        self.last_overflow_rate = 0.0
         self.gate = nn.Linear(
             hidden_size, num_experts, bias=False, device=weight.device, dtype=weight.dtype
         )
@@ -884,6 +1069,10 @@ def convert_to_moe(model, config):
     norm_topk_prob = getattr(config, "norm_topk_prob", None)
     router_bias_update_speed = float(getattr(config, "router_bias_update_speed", 0.0) or 0.0)
     use_router_bias = bool(getattr(config, "use_router_bias", False))
+    router_top_p = _validate_router_top_p(getattr(config, "router_top_p", None))
+    expert_capacity_factor = _validate_expert_capacity_factor(
+        getattr(config, "expert_capacity_factor", None)
+    )
 
     if config.moe_method == "btx":
         for block_id in config.router_layers_index:
@@ -902,6 +1091,8 @@ def convert_to_moe(model, config):
                     norm_topk_prob=norm_topk_prob,
                     router_bias_update_speed=router_bias_update_speed,
                     use_router_bias=use_router_bias,
+                    router_top_p=router_top_p,
+                    expert_capacity_factor=expert_capacity_factor,
                 )
                 setattr(parent, attribute, experts)
                 routed.append(experts)
@@ -917,6 +1108,8 @@ def convert_to_moe(model, config):
                 has_shared_expert=has_shared_expert,
                 router_bias_update_speed=router_bias_update_speed,
                 use_router_bias=use_router_bias,
+                router_top_p=router_top_p,
+                expert_capacity_factor=expert_capacity_factor,
             )
             routed.append(layer.mlp)
     elif config.moe_method == "bts":
@@ -1079,6 +1272,28 @@ class MixtureKitForCausalLM(_Base):
                     torch.zeros(module.num_experts, device=device, dtype=torch.float32),
                 )
 
+    def set_router_top_p(self, top_p: Optional[float]):
+        """
+        Changes the adaptive top-p dynamic routing threshold after loading.
+        Pass `None` to disable dynamic top-p routing and restore fixed top-k.
+        """
+        top_p = _validate_router_top_p(top_p)
+        self.config.router_top_p = top_p
+        for module in self._routed_modules:
+            module.router_top_p = top_p
+
+    def set_expert_capacity_factor(self, factor: Optional[float]):
+        """
+        Changes the per-expert capacity factor after loading.
+        Pass `None` to disable capacity clipping and overflow tracking.
+        """
+        factor = _validate_expert_capacity_factor(factor)
+        self.config.expert_capacity_factor = factor
+        for module in self._routed_modules:
+            module.expert_capacity_factor = factor
+            if factor is None:
+                module.last_overflow_rate = 0.0
+
     def _slice_bts_hidden_states(self, outputs):
         """Slices intermediate packed BTS hidden states back to the hub's hidden_size."""
         hidden_size = self.config.hidden_size
@@ -1116,6 +1331,7 @@ class MixtureKitForCausalLM(_Base):
             module.collect_aux_loss = True
             module._active_token_mask = attention_mask
             module._cache_bias_for_recompute = is_checkpointing
+            module.last_overflow_rate = 0.0
         pending_recompute = []
         try:
             outputs = super().forward(*args, **kwargs)
@@ -1156,6 +1372,18 @@ class MixtureKitForCausalLM(_Base):
 
         if self.config.moe_method == "bts":
             outputs = self._slice_bts_hidden_states(outputs)
+
+        if (
+            routed
+            and not isinstance(outputs, tuple)
+            and (
+                getattr(self.config, "expert_capacity_factor", None) is not None
+                or any(m.expert_capacity_factor is not None for m in routed)
+            )
+        ):
+            outputs["router_overflow_rate"] = sum(m.last_overflow_rate for m in routed) / len(
+                routed
+            )
 
         if not choices:
             return outputs

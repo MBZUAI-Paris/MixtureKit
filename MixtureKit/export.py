@@ -13,10 +13,11 @@ these architectures (llama.cpp and GGUF, vLLM, SGLang, MLX, ...).
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import warnings
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import transformers
@@ -64,25 +65,20 @@ _COPIED_FILES = (
 _GRANITE_EXPERT_KEY = re.compile(
     r"^(.*\.layers\.(\d+))\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
 )
-_GRANITE_ROUTER_KEY = re.compile(r"^(.*\.layers\.\d+)\.mlp\.gate\.weight$")
+_GRANITE_ROUTER_KEY = re.compile(r"^(.*\.layers\.(\d+))\.mlp\.gate\.weight$")
+_EXPERT_KEY = _GRANITE_EXPERT_KEY
+_ROUTER_KEY = _GRANITE_ROUTER_KEY
+
+_MIXTRAL_PORTABLE_GATE_UP = re.compile(r"^(.*)\.block_sparse_moe\.experts\.\d+\.(w1|w3)\.weight$")
+_MIXTRAL_PORTABLE_DOWN = re.compile(r"^(.*)\.block_sparse_moe\.experts\.\d+\.w2\.weight$")
+_QWEN_PORTABLE_GATE_UP = re.compile(r"^(.*)\.mlp\.experts\.\d+\.(gate_proj|up_proj)\.weight$")
+_QWEN_PORTABLE_DOWN = re.compile(r"^(.*)\.mlp\.experts\.\d+\.down_proj\.weight$")
+
+_NATIVE_MOE_ARCHS = frozenset(target[1] for target in TARGETS.values())
 
 
-def _native_key(name: str, layout: str) -> str:
-    """The name of a weight of the merged model in the native checkpoint."""
-    if layout != "mixtral" or ".mlp." not in name:
-        return name  # Qwen2-MoE and Qwen3-MoE use the layout of MixtureKit: mlp.gate, mlp.experts.N.*
-    before, after = name.split(".mlp.", 1)
-    parts = after.split(".")
-    if len(parts) > 2 and parts[0] == "experts" and parts[2] in _MIXTRAL_PROJECTIONS:
-        parts[2] = _MIXTRAL_PROJECTIONS[parts[2]]
-    return f"{before}.block_sparse_moe.{'.'.join(parts)}"
-
-
-def native_config(config: Dict[str, Any]):
-    """
-    This function returns the configuration of the native MoE model for the configuration
-    (dict) of a traditional MoE merged with MixtureKit.
-    """
+def _check_export_eligibility(config: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Validate that a MixtureKit config can be exported to a native transformers MoE."""
     base = config.get("base_model_class")
     if config.get("moe_method") != "traditional":
         raise ValueError(
@@ -109,6 +105,26 @@ def native_config(config: Dict[str, Any]):
         raise ValueError(
             f"{target_arch} does not support a shared expert (only Qwen2MoeForCausalLM does)"
         )
+    return config_class_name, target_arch, layout
+
+
+def _native_key(name: str, layout: str) -> str:
+    """The name of a weight of the merged model in the native checkpoint."""
+    if layout != "mixtral" or ".mlp." not in name:
+        return name  # Qwen2-MoE and Qwen3-MoE use the layout of MixtureKit: mlp.gate, mlp.experts.N.*
+    before, after = name.split(".mlp.", 1)
+    parts = after.split(".")
+    if len(parts) > 2 and parts[0] == "experts" and parts[2] in _MIXTRAL_PROJECTIONS:
+        parts[2] = _MIXTRAL_PROJECTIONS[parts[2]]
+    return f"{before}.block_sparse_moe.{'.'.join(parts)}"
+
+
+def native_config(config: Dict[str, Any]):
+    """
+    This function returns the configuration of the native MoE model for the configuration
+    (dict) of a traditional MoE merged with MixtureKit.
+    """
+    config_class_name, target_arch, layout = _check_export_eligibility(config)
 
     config_class = getattr(transformers, config_class_name, None)
     if config_class is None:
@@ -180,8 +196,16 @@ def native_config(config: Dict[str, Any]):
     return config_class.from_dict(values)
 
 
-def _build_entries(model_dir: str, files, config: Dict[str, Any], layout: str):
+def _build_entries(
+    model_dir: str,
+    files,
+    config: Dict[str, Any],
+    layout: str,
+    fused_experts: bool = False,
+):
     """Builds streaming (name, shape, dtype, compute) entries for the target layout."""
+    if fused_experts:
+        return _build_fused_entries(model_dir, files, config, layout)
     if layout == "granite_moe":
         return _build_granite_entries(model_dir, files, config)
 
@@ -325,6 +349,205 @@ def _build_granite_entries(model_dir: str, files, config: Dict[str, Any]):
     return entries
 
 
+def _build_fused_entries(model_dir: str, files, config: Dict[str, Any], layout: str):
+    """
+    Streams traditional MoE weights directly into transformers 5.x native fused 3D format:
+    - experts.{e}.{gate_proj,up_proj}.weight -> *.experts.gate_up_proj [E, 2*I, H]
+    - experts.{e}.down_proj.weight           -> *.experts.down_proj    [E, H, I]
+    - mlp.gate.weight -> mlp.gate.weight (Mixtral, Qwen2-MoE, Qwen3-MoE)
+                      or block_sparse_moe.router.weight (Granite-MoE)
+    """
+    entries = []
+    seen_keys = set()
+    layer_dtypes: Dict[str, torch.dtype] = {}
+    fallback_dtype = torch.float32
+    # (layer_idx, prefix) -> {expert_idx: {proj: (path, key, shape, dtype)}}
+    expert_sources: Dict[Tuple[int, str], Dict[int, Dict[str, tuple]]] = {}
+    num_experts = config["num_experts"]
+
+    for file in files:
+        path = os.path.join(model_dir, file)
+        with safe_open(path, framework="pt") as handle:
+            for name in handle.keys():
+                info = handle.get_slice(name)
+                shape = tuple(info.get_shape())
+                dtype = _FROM_SAFETENSORS[info.get_dtype()]
+                if dtype.is_floating_point:
+                    fallback_dtype = dtype
+
+                router_match = _ROUTER_KEY.match(name)
+                if router_match:
+                    prefix = router_match.group(1)
+                    layer_dtypes[prefix] = dtype
+                    if layout == "granite_moe":
+                        target_name = f"{prefix}.block_sparse_moe.router.weight"
+                    else:
+                        target_name = f"{prefix}.mlp.gate.weight"
+                    seen_keys.add(target_name)
+                    entries.append((
+                        target_name,
+                        shape,
+                        dtype,
+                        lambda path=path, name=name: _read(path, name),
+                    ))
+                    continue
+
+                expert_match = _EXPERT_KEY.match(name)
+                if expert_match:
+                    prefix, layer_idx_str, expert_idx_str, proj = expert_match.groups()
+                    expert_sources.setdefault((int(layer_idx_str), prefix), {}).setdefault(
+                        int(expert_idx_str), {}
+                    )[proj] = (path, name, shape, dtype)
+                    continue
+
+                seen_keys.add(name)
+                entries.append((
+                    name,
+                    shape,
+                    dtype,
+                    lambda path=path, name=name: _read(path, name),
+                ))
+
+    block_attr = "block_sparse_moe" if layout == "granite_moe" else "mlp"
+    for (_, prefix), by_expert in sorted(expert_sources.items()):
+        if len(by_expert) != num_experts:
+            raise ValueError(
+                f"Expected {num_experts} experts under {prefix}.mlp.experts, found {len(by_expert)}"
+            )
+        for e in range(num_experts):
+            if e not in by_expert or not {"gate_proj", "up_proj", "down_proj"} <= set(by_expert[e]):
+                raise ValueError(
+                    f"Incomplete expert {e} under {prefix}.mlp.experts: "
+                    f"found {sorted(by_expert.get(e, {}))}"
+                )
+        sample_gate = by_expert[0]["gate_proj"]
+        sample_down = by_expert[0]["down_proj"]
+        intermediate_size, hidden_size = sample_gate[2]
+        in_dtype = sample_gate[3]
+        out_dtype = sample_down[3]
+
+        def make_gate_up(by_expert=by_expert, num_experts=num_experts, in_dtype=in_dtype):
+            stacked = []
+            for e in range(num_experts):
+                g_path, g_key, _, _ = by_expert[e]["gate_proj"]
+                u_path, u_key, _, _ = by_expert[e]["up_proj"]
+                stacked.append(
+                    torch.cat([_read(g_path, g_key), _read(u_path, u_key)], dim=0).to(in_dtype)
+                )
+            return torch.stack(stacked, dim=0)
+
+        def make_down(by_expert=by_expert, num_experts=num_experts, out_dtype=out_dtype):
+            stacked = []
+            for e in range(num_experts):
+                d_path, d_key, _, _ = by_expert[e]["down_proj"]
+                stacked.append(_read(d_path, d_key).to(out_dtype))
+            return torch.stack(stacked, dim=0)
+
+        gate_up_name = f"{prefix}.{block_attr}.experts.gate_up_proj"
+        down_name = f"{prefix}.{block_attr}.experts.down_proj"
+        seen_keys.add(gate_up_name)
+        seen_keys.add(down_name)
+        entries.append((
+            gate_up_name,
+            (num_experts, 2 * intermediate_size, hidden_size),
+            in_dtype,
+            make_gate_up,
+        ))
+        entries.append((
+            down_name,
+            (num_experts, hidden_size, intermediate_size),
+            out_dtype,
+            make_down,
+        ))
+
+    if layout == "qwen2_moe" and not config.get("has_shared_expert", False):
+        hidden_size = config["hidden_size"]
+        for i in range(config["num_hidden_layers"]):
+            prefix = f"model.layers.{i}"
+            dtype = layer_dtypes.get(prefix, fallback_dtype)
+            synthetic = [
+                (f"{prefix}.mlp.shared_expert.gate_proj.weight", (1, hidden_size)),
+                (f"{prefix}.mlp.shared_expert.up_proj.weight", (1, hidden_size)),
+                (f"{prefix}.mlp.shared_expert.down_proj.weight", (hidden_size, 1)),
+                (f"{prefix}.mlp.shared_expert_gate.weight", (1, hidden_size)),
+            ]
+            for name, shape in synthetic:
+                if name not in seen_keys:
+                    entries.append((
+                        name,
+                        shape,
+                        dtype,
+                        lambda shape=shape, dtype=dtype: torch.zeros(shape, dtype=dtype),
+                    ))
+
+    return entries
+
+
+def _expected_fused_keys(
+    meta_model: transformers.PreTrainedModel,
+    auto_config: transformers.PretrainedConfig,
+    target_arch: str,
+) -> set[str]:
+    """
+    Returns the transformers 5.x fused 3D checkpoint keys expected by `target_arch`.
+
+    On transformers 5.x, `meta_model.state_dict()` already uses fused 3D keys; on
+    transformers 4.x, fold portable per-expert / Granite linear keys into their 5.x fused
+    equivalents so `verify=True` works cleanly across both transformers 4.52 and 5.27+.
+    """
+    raw_expected = set(meta_model.state_dict())
+    expected: set[str] = set()
+    for key in raw_expected:
+        if target_arch == "MixtralForCausalLM":
+            if key.endswith(".block_sparse_moe.gate.weight"):
+                expected.add(key.replace(".block_sparse_moe.gate.weight", ".mlp.gate.weight"))
+                continue
+            m_gu = _MIXTRAL_PORTABLE_GATE_UP.match(key)
+            if m_gu:
+                expected.add(f"{m_gu.group(1)}.mlp.experts.gate_up_proj")
+                continue
+            m_dn = _MIXTRAL_PORTABLE_DOWN.match(key)
+            if m_dn:
+                expected.add(f"{m_dn.group(1)}.mlp.experts.down_proj")
+                continue
+        elif target_arch in ("Qwen2MoeForCausalLM", "Qwen3MoeForCausalLM"):
+            m_gu = _QWEN_PORTABLE_GATE_UP.match(key)
+            if m_gu:
+                expected.add(f"{m_gu.group(1)}.mlp.experts.gate_up_proj")
+                continue
+            m_dn = _QWEN_PORTABLE_DOWN.match(key)
+            if m_dn:
+                expected.add(f"{m_dn.group(1)}.mlp.experts.down_proj")
+                continue
+        elif target_arch == "GraniteMoeForCausalLM":
+            if key.endswith(".block_sparse_moe.router.layer.weight"):
+                expected.add(
+                    key.replace(
+                        ".block_sparse_moe.router.layer.weight",
+                        ".block_sparse_moe.router.weight",
+                    )
+                )
+                continue
+            if key.endswith(".block_sparse_moe.input_linear.weight"):
+                expected.add(
+                    key.replace(
+                        ".block_sparse_moe.input_linear.weight",
+                        ".block_sparse_moe.experts.gate_up_proj",
+                    )
+                )
+                continue
+            if key.endswith(".block_sparse_moe.output_linear.weight"):
+                expected.add(
+                    key.replace(
+                        ".block_sparse_moe.output_linear.weight",
+                        ".block_sparse_moe.experts.down_proj",
+                    )
+                )
+                continue
+        expected.add(key)
+    return expected
+
+
 def _expected_portable_keys(
     meta_model: transformers.PreTrainedModel,
     auto_config: transformers.PretrainedConfig,
@@ -398,7 +621,7 @@ def _expected_portable_keys(
     return expected
 
 
-def _verify_export(directory: str, target_arch: str) -> None:
+def _verify_export(directory: str, target_arch: str, fused_experts: bool = False) -> None:
     """Validates that the exported checkpoint loads natively with 0 missing/unexpected keys."""
     auto_config = transformers.AutoConfig.from_pretrained(directory)
     with torch.device("meta"):
@@ -408,7 +631,10 @@ def _verify_export(directory: str, target_arch: str) -> None:
             f"Export verification failed: AutoModelForCausalLM resolved to "
             f"{type(meta_model).__name__}, expected {target_arch}"
         )
-    expected = _expected_portable_keys(meta_model, auto_config, target_arch)
+    if fused_experts:
+        expected = _expected_fused_keys(meta_model, auto_config, target_arch)
+    else:
+        expected = _expected_portable_keys(meta_model, auto_config, target_arch)
     ties_embeddings = getattr(auto_config.get_text_config(), "tie_word_embeddings", False)
     if ties_embeddings:
         raw_tied = (
@@ -421,25 +647,291 @@ def _verify_export(directory: str, target_arch: str) -> None:
         tied = set()
 
     stored = set()
+    stored_shapes: Dict[str, Tuple[int, ...]] = {}
     for file in _weight_files(directory):
         with safe_open(os.path.join(directory, file), framework="pt") as handle:
-            stored.update(handle.keys())
+            for key in handle.keys():
+                stored.add(key)
+                stored_shapes[key] = tuple(handle.get_slice(key).get_shape())
 
     missing = sorted(expected - stored - tied)
     unexpected = sorted(stored - expected)
     if missing or unexpected:
         raise RuntimeError(
-            f"Export verification failed for {target_arch}: "
+            f"Export verification failed for {target_arch} "
+            f"(fused_experts={fused_experts}): "
             f"missing={missing[:5]}, unexpected={unexpected[:5]}"
         )
-    print(
-        f"Verified native {target_arch} export ({len(stored)} tensors, "
-        "0 missing, 0 unexpected). Compatible with transformers (without trust_remote_code), "
-        "vLLM, SGLang, and llama.cpp / GGUF conversion."
+
+    if fused_experts:
+        num_experts = int(
+            getattr(auto_config, "num_local_experts", None)
+            or getattr(auto_config, "num_experts", None)
+            or 0
+        )
+        hidden_size = int(getattr(auto_config, "hidden_size", 0) or 0)
+        expert_inter = int(
+            getattr(auto_config, "moe_intermediate_size", None)
+            or getattr(auto_config, "intermediate_size", None)
+            or 0
+        )
+        bad_shapes = []
+        for key, shape in stored_shapes.items():
+            if key.endswith(".experts.gate_up_proj"):
+                want = (num_experts, 2 * expert_inter, hidden_size)
+                if shape != want:
+                    bad_shapes.append(f"{key}: got {shape}, expected {want}")
+            elif key.endswith(".experts.down_proj"):
+                want = (num_experts, hidden_size, expert_inter)
+                if shape != want:
+                    bad_shapes.append(f"{key}: got {shape}, expected {want}")
+        if bad_shapes:
+            raise RuntimeError(
+                f"Fused expert shape verification failed for {target_arch}: {bad_shapes[:5]}"
+            )
+        print(
+            f"Verified fused 3D {target_arch} export ({len(stored)} tensors, "
+            "0 missing, 0 unexpected). Ready for zero-conversion loading in transformers 5.x."
+        )
+    else:
+        print(
+            f"Verified native {target_arch} export ({len(stored)} tensors, "
+            "0 missing, 0 unexpected). Compatible with transformers (without trust_remote_code), "
+            "vLLM, SGLang, and llama.cpp / GGUF conversion."
+        )
+
+
+def _has_fused_expert_tensors(model_dir: str) -> bool:
+    """Returns True if any safetensors shard in `model_dir` contains fused 3D expert keys."""
+    try:
+        files = _weight_files(model_dir)
+    except ValueError:
+        return False
+    for file in files:
+        path = os.path.join(model_dir, file)
+        if not os.path.isfile(path):
+            continue
+        with safe_open(path, framework="pt") as handle:
+            for key in handle.keys():
+                if key.endswith(".experts.gate_up_proj") or key.endswith(".experts.down_proj"):
+                    return True
+    return False
+
+
+def _build_gguf_plan(
+    model_dir: str,
+    config: Dict[str, Any],
+    quant: str = "Q4_K_M",
+    output_prefix: Optional[str] = None,
+    *,
+    has_fused_tensors: bool = False,
+) -> Dict[str, Any]:
+    """Internal builder for router-safe GGUF, Ollama, and MLX quantization plans."""
+    if not isinstance(quant, str) or not quant.strip():
+        raise ValueError("quant must be a non-empty quantization type (e.g. 'Q4_K_M')")
+
+    moe_method = config.get("moe_method")
+    architectures = config.get("architectures") or []
+    needs_export = False
+    export_command: Optional[str] = None
+    architecture: Optional[str] = None
+
+    if moe_method == "traditional":
+        _, target_arch, _ = _check_export_eligibility(config)
+        needs_export = True
+        architecture = target_arch
+        export_dir = f"{os.path.normpath(model_dir)}-native"
+        source_dir = export_dir
+        export_command = (
+            f"mixturekit export {shlex.quote(model_dir)} {shlex.quote(export_dir)} --verify"
+        )
+    elif moe_method in ("btx", "bts"):
+        raise ValueError(
+            f"GGUF / llama.cpp conversion is not supported for {moe_method.upper()} models: "
+            "only native MoE checkpoints or export-eligible traditional MoE models can be "
+            "converted to GGUF."
+        )
+    elif set(architectures) & _NATIVE_MOE_ARCHS:
+        architecture = next(arch for arch in architectures if arch in _NATIVE_MOE_ARCHS)
+        source_dir = model_dir
+    elif "auto_map" in config:
+        raise ValueError(
+            f"{model_dir} uses custom modeling code (auto_map) and cannot be converted directly "
+            "to GGUF."
+        )
+    else:
+        architecture = architectures[0] if architectures else None
+        source_dir = model_dir
+
+    base_name = os.path.basename(os.path.normpath(model_dir)) or "model"
+    prefix = output_prefix.strip() if isinstance(output_prefix, str) and output_prefix.strip() else base_name
+    quant_upper = quant.strip().upper()
+    quant_slug = quant_upper.lower()
+
+    f16_gguf = f"{prefix}-f16.gguf"
+    quantized_gguf = f"{prefix}-{quant_slug}.gguf"
+    mlx_dir = f"{prefix}-mlx-4bit"
+    router_tensor_flag = "--tensor-type ffn_gate_inp=f32"
+
+    convert_command = (
+        f"python3 convert_hf_to_gguf.py {shlex.quote(source_dir)} "
+        f"--outfile {shlex.quote(f16_gguf)} --outtype f16"
+    )
+    quantize_command = (
+        f"llama-quantize {router_tensor_flag} "
+        f"{shlex.quote(f16_gguf)} {shlex.quote(quantized_gguf)} {shlex.quote(quant_upper)}"
+    )
+    mlx_command = (
+        f"python3 -m mlx_lm convert --hf-path {shlex.quote(source_dir)} "
+        f"--mlx-path {shlex.quote(mlx_dir)} -q --q-bits 4"
+    )
+
+    commands: List[str] = []
+    if export_command:
+        commands.append(export_command)
+    commands.extend([convert_command, quantize_command])
+
+    max_pos = config.get("max_position_embeddings")
+    num_ctx = min(int(max_pos), 8192) if isinstance(max_pos, int) and max_pos > 0 else 4096
+    ollama_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", os.path.basename(prefix)).strip("-").lower()
+    if not ollama_name:
+        ollama_name = "mixturekit-moe"
+
+    modelfile_lines = [
+        "# Ollama Modelfile generated by MixtureKit",
+        f"# Architecture: {architecture or 'unknown'} | Quantization: {quant_upper} (FP32 routers)",
+        "# Usage:",
+        f"#   ollama create {ollama_name} -f Modelfile",
+        f"#   ollama run {ollama_name}",
+        f"FROM ./{os.path.basename(quantized_gguf)}",
+        "",
+        "PARAMETER temperature 0.7",
+        "PARAMETER top_p 0.9",
+        f"PARAMETER num_ctx {num_ctx}",
+        "",
+    ]
+    modelfile = "\n".join(modelfile_lines)
+
+    notes: List[str] = [
+        "Router gates are kept in FP32 via `--tensor-type ffn_gate_inp=f32` to prevent "
+        "quantization noise from collapsing MoE expert routing."
+    ]
+    if needs_export:
+        notes.append(
+            f"Run `mixturekit export` first to convert the traditional MixtureKit checkpoint "
+            f"into a native {architecture} checkpoint before calling llama.cpp."
+        )
+    if has_fused_tensors:
+        notes.append(
+            "This checkpoint uses fused 3D expert tensors (transformers 5.x layout). If your "
+            "llama.cpp version requires per-expert tensors, re-export with fused_experts=False."
+        )
+
+    script_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "",
+        "# Router-safe GGUF conversion generated by MixtureKit.",
+        "# Preserves MoE router gates in FP32 (--tensor-type ffn_gate_inp=f32) so quantization",
+        "# never collapses expert routing.",
+        'CONVERT_HF_TO_GGUF="${CONVERT_HF_TO_GGUF:-convert_hf_to_gguf.py}"',
+        'LLAMA_QUANTIZE="${LLAMA_QUANTIZE:-llama-quantize}"',
+        "",
+    ]
+    if has_fused_tensors:
+        script_lines.append(
+            "# Note: Checkpoint uses fused 3D expert tensors; if your llama.cpp expects "
+            "per-expert keys, re-export with fused_experts=False."
+        )
+        script_lines.append("")
+    if export_command:
+        script_lines.append("# 1. Export MixtureKit traditional MoE to native HuggingFace format")
+        script_lines.append(export_command)
+        script_lines.append("")
+    script_lines.extend([
+        "# Convert HuggingFace safetensors to F16 GGUF",
+        f'python3 "$CONVERT_HF_TO_GGUF" {shlex.quote(source_dir)} '
+        f"--outfile {shlex.quote(f16_gguf)} --outtype f16",
+        "",
+        f"# Quantize to {quant_upper} while keeping MoE router gates in FP32",
+        f'"$LLAMA_QUANTIZE" {router_tensor_flag} '
+        f"{shlex.quote(f16_gguf)} {shlex.quote(quantized_gguf)} {shlex.quote(quant_upper)}",
+        "",
+        f'echo "Wrote router-safe GGUF: {quantized_gguf}"',
+        f"# Next (Ollama): ollama create {ollama_name} -f Modelfile && ollama run {ollama_name}",
+        f"# Next (Apple Silicon MLX): {mlx_command}",
+        "",
+    ])
+
+    return {
+        "model_dir": model_dir,
+        "source_dir": source_dir,
+        "architecture": architecture,
+        "needs_export": needs_export,
+        "export_command": export_command,
+        "quant": quant_upper,
+        "output_prefix": prefix,
+        "f16_gguf": f16_gguf,
+        "quantized_gguf": quantized_gguf,
+        "router_tensor_flag": router_tensor_flag,
+        "convert_command": convert_command,
+        "quantize_command": quantize_command,
+        "commands": commands,
+        "script": "\n".join(script_lines),
+        "modelfile": modelfile,
+        "ollama_commands": [
+            f"ollama create {ollama_name} -f Modelfile",
+            f"ollama run {ollama_name}",
+        ],
+        "mlx_command": mlx_command,
+        "notes": notes,
+    }
+
+
+def gguf_quantization_plan(
+    model_dir: str,
+    quant: str = "Q4_K_M",
+    output_prefix: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Build a router-safe llama.cpp GGUF quantization plan, Ollama Modelfile, and MLX
+    conversion command for a native MoE or export-eligible traditional MixtureKit model.
+
+    Router gates are pinned to FP32 (`--tensor-type ffn_gate_inp=f32`) so quantization
+    never degrades or collapses MoE expert routing.
+
+    Parameters
+    ----------
+    model_dir: str
+        Path to a native exported MoE checkpoint or an export-eligible traditional MoE.
+    quant: str, default="Q4_K_M"
+        Target llama.cpp quantization type (e.g. "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0").
+    output_prefix: str, optional
+        Output filename prefix for generated GGUF / MLX artifacts (defaults to the
+        directory basename of `model_dir`).
+    """
+    config_file = os.path.join(model_dir, "config.json")
+    if not os.path.isfile(config_file):
+        raise ValueError(f"{model_dir} is not a model directory (no config.json)")
+    with open(config_file, encoding="utf-8") as f:
+        config = json.load(f)
+    has_fused = _has_fused_expert_tensors(model_dir)
+    return _build_gguf_plan(
+        model_dir,
+        config,
+        quant=quant,
+        output_prefix=output_prefix,
+        has_fused_tensors=has_fused,
     )
 
 
-def export_native(model_dir: str, output_dir: str, verify: bool = False) -> str:
+def export_native(
+    model_dir: str,
+    output_dir: str,
+    verify: bool = False,
+    fused_experts: bool = False,
+    write_gguf_script: bool = False,
+) -> str:
     """
     This function writes a traditional MoE merged with MixtureKit as the native MoE model
     of transformers (Mixtral for Llama/Mistral, Qwen2-MoE for Qwen2, Qwen3-MoE for Qwen3,
@@ -454,6 +946,13 @@ def export_native(model_dir: str, output_dir: str, verify: bool = False) -> str:
     verify: bool, default=False
         If True, validates the exported checkpoint against the native transformers model on
         meta device (0 missing/unexpected keys) and prints deployment compatibility notes.
+    fused_experts: bool, default=False
+        If False (default), writes the portable per-expert safetensors layout compatible
+        with transformers 4.x, 5.x, llama.cpp, vLLM, and MLX. If True, stream-stacks expert
+        tensors per layer into transformers 5.x native fused 3D format
+        (`*.experts.gate_up_proj` [E, 2*I, H] and `*.experts.down_proj` [E, H, I]).
+    write_gguf_script: bool, default=False
+        If True, writes router-safe `convert_to_gguf.sh` and `Modelfile` into `output_dir`.
     """
     config_file = os.path.join(model_dir, "config.json")
     if not os.path.isfile(config_file):
@@ -476,7 +975,9 @@ def export_native(model_dir: str, output_dir: str, verify: bool = False) -> str:
     os.makedirs(parent_dir, exist_ok=True)
     staging_dir = tempfile.mkdtemp(prefix=".mixturekit-export-", dir=parent_dir)
     try:
-        entries = _build_entries(model_dir, files, config, layout)
+        entries = _build_entries(
+            model_dir, files, config, layout, fused_experts=fused_experts
+        )
         write_safetensors(staging_dir, entries)
         target.save_pretrained(staging_dir)
 
@@ -502,7 +1003,22 @@ def export_native(model_dir: str, output_dir: str, verify: bool = False) -> str:
         _make_tokenizer_config_portable(staging_dir)
 
         if verify:
-            _verify_export(staging_dir, target_arch)
+            _verify_export(staging_dir, target_arch, fused_experts=fused_experts)
+
+        if write_gguf_script:
+            plan = _build_gguf_plan(
+                output_dir,
+                saved,
+                output_prefix=os.path.basename(output_abs) or "model",
+                has_fused_tensors=fused_experts,
+            )
+            script_path = os.path.join(staging_dir, "convert_to_gguf.sh")
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(plan["script"])
+            os.chmod(script_path, 0o755)
+            modelfile_path = os.path.join(staging_dir, "Modelfile")
+            with open(modelfile_path, "w", encoding="utf-8") as f:
+                f.write(plan["modelfile"])
 
         _commit_staged_dir(staging_dir, output_abs)
     except BaseException:
