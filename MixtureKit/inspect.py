@@ -90,6 +90,10 @@ def _pkg_version(name: str) -> Optional[str]:
         return "installed"
 
 
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _export_eligibility(
     moe_method: Optional[str],
     base_model_class: Optional[str],
@@ -205,14 +209,43 @@ def inspect_config(
             f"model_type '{model_type}' is already a transformers model type, choose another name"
         )
 
+    base_model = config.get("base_model")
+    if base_model is not None:
+        if not isinstance(base_model, str) or not base_model.strip():
+            raise ValueError(f"base_model must be a non-empty string, got {base_model!r}")
+
     experts_cfg = config["experts"]
     if not isinstance(experts_cfg, list) or not experts_cfg:
         raise ValueError("experts must be a non-empty list")
-    for idx, entry in enumerate(experts_cfg):
-        if not isinstance(entry, dict) or not entry.get("model_id") or not isinstance(entry["model_id"], str):
-            raise ValueError(f"experts[{idx}] must be a mapping with a string 'model_id'")
 
-    num_experts = len(experts_cfg)
+    resolved_experts: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(experts_cfg):
+        if not isinstance(entry, dict):
+            raise ValueError(f"experts[{idx}] must be a mapping with a string 'model_id'")
+        resolved_entry = dict(entry)
+        if not resolved_entry.get("model_id"):
+            if base_model:
+                resolved_entry["model_id"] = base_model
+            else:
+                raise ValueError(
+                    f"experts[{idx}] must be a mapping with a string 'model_id' "
+                    "(or set top-level 'base_model')"
+                )
+        elif not isinstance(resolved_entry["model_id"], str) or not resolved_entry["model_id"].strip():
+            raise ValueError(f"experts[{idx}] must be a mapping with a string 'model_id'")
+        adapter_id = resolved_entry.get("adapter_id")
+        if adapter_id is not None:
+            if not isinstance(adapter_id, str) or not adapter_id.strip():
+                raise ValueError(f"experts[{idx}]['adapter_id'] must be a non-empty string")
+        resolved_experts.append(resolved_entry)
+
+    has_lora_adapters = any(bool(e.get("adapter_id")) for e in resolved_experts)
+    streaming_enabled = config.get("streaming", True)
+    if streaming_enabled is None:
+        streaming_enabled = True
+    streaming_lora_fusion = bool(has_lora_adapters and streaming_enabled)
+
+    num_experts = len(resolved_experts)
     raw_top_k = config.get("num_experts_per_tok")
     top_k = 2 if raw_top_k is None else raw_top_k
     if moe_method in ("btx", "traditional"):
@@ -220,6 +253,38 @@ def inspect_config(
             raise ValueError(
                 f"num_experts_per_tok must be an integer between 1 and {num_experts}, got {top_k!r}"
             )
+
+    router_top_p = config.get("router_top_p")
+    if router_top_p is not None:
+        if not _is_finite_number(router_top_p) or not (0.0 < float(router_top_p) <= 1.0):
+            raise ValueError(f"router_top_p must be a finite number in (0.0, 1.0], got {router_top_p!r}")
+        router_top_p = float(router_top_p)
+
+    expert_capacity_factor = config.get("expert_capacity_factor")
+    if expert_capacity_factor is not None:
+        if not _is_finite_number(expert_capacity_factor) or float(expert_capacity_factor) <= 0.0:
+            raise ValueError(
+                f"expert_capacity_factor must be a positive finite number (> 0.0), got {expert_capacity_factor!r}"
+            )
+        expert_capacity_factor = float(expert_capacity_factor)
+
+    router_bias_update_speed = config.get("router_bias_update_speed")
+    if router_bias_update_speed is not None:
+        if not _is_finite_number(router_bias_update_speed) or float(router_bias_update_speed) < 0.0:
+            raise ValueError(
+                "router_bias_update_speed must be a non-negative finite number, "
+                f"got {router_bias_update_speed!r}"
+            )
+        router_bias_update_speed = float(router_bias_update_speed)
+
+    raw_z_loss = config.get("router_z_loss_coef", 0.0)
+    if raw_z_loss is None:
+        raw_z_loss = 0.0
+    if not _is_finite_number(raw_z_loss) or float(raw_z_loss) < 0.0:
+        raise ValueError(
+            f"router_z_loss_coef must be a non-negative finite number, got {raw_z_loss!r}"
+        )
+    router_z_loss_coef = float(raw_z_loss)
 
     resolved_dtype = dtype or config.get("dtype") or "bfloat16"
     if resolved_dtype not in VALID_DTYPES:
@@ -232,10 +297,14 @@ def inspect_config(
     if moe_method == "btx" and not effective_router_layers:
         raise ValueError("BTX requires a non-empty router_layers list")
 
-    raw_configs = [
-        AutoConfig.from_pretrained(entry["model_id"], trust_remote_code=True)
-        for entry in experts_cfg
-    ]
+    # Cache AutoConfig loads by model_id so LoRA experts sharing base_model only load once
+    config_cache: Dict[str, Any] = {}
+    raw_configs = []
+    for entry in resolved_experts:
+        mid = entry["model_id"]
+        if mid not in config_cache:
+            config_cache[mid] = AutoConfig.from_pretrained(mid, trust_remote_code=True)
+        raw_configs.append(config_cache[mid])
     multimodal = any(cfg.get_text_config() is not cfg for cfg in raw_configs)
     if multimodal:
         text_types = {type(cfg.get_text_config()) for cfg in raw_configs}
@@ -253,7 +322,7 @@ def inspect_config(
 
     # Instantiate meta skeletons only (zero weights allocated or downloaded)
     expert_meta: List[Dict[str, Any]] = []
-    for entry, cfg in zip(experts_cfg, effective_configs):
+    for entry, cfg in zip(resolved_experts, effective_configs):
         model = _instantiate_on_meta(model_cls, cfg, torch_dtype)
         state = model.state_dict(keep_vars=True)
         # Identify tied parameters (same storage/tensor id in state_dict)
@@ -267,11 +336,14 @@ def inspect_config(
                 tied_copies.add(name)
             else:
                 seen_ids[tid] = name
+        adapter_id = entry.get("adapter_id")
         expert_meta.append(
             {
-                "name": entry.get("expert_name") or entry["model_id"],
+                "name": entry.get("expert_name") or adapter_id or entry["model_id"],
                 "model_id": entry["model_id"],
                 "is_local": os.path.isdir(entry["model_id"]),
+                "adapter_id": adapter_id,
+                "adapter_is_local": os.path.isdir(adapter_id) if adapter_id else False,
                 "model_class": type(model).__name__,
                 "config_dict": model.config.to_dict(),
                 "vocab_size": getattr(model.config, "vocab_size", None),
@@ -431,7 +503,10 @@ def inspect_config(
             router_params = len(resolved_layers_index) * num_experts * hidden_size
 
         # Optional always-active shared expert (if configured)
-        if config.get("has_shared_expert") and num_experts > 0:
+        has_shared_expert = config.get("shared_expert") is not None or bool(
+            config.get("has_shared_expert", False)
+        )
+        if has_shared_expert and num_experts > 0:
             one_expert_mlp = routed_params // num_experts
             shared_params += one_expert_mlp
             planned_sizes.append(one_expert_mlp * torch_dtype.itemsize)
@@ -467,23 +542,36 @@ def inspect_config(
         "source": source,
         "moe_method": moe_method,
         "model_type": model_type,
+        "base_model": base_model,
         "base_model_class": base_model_class,
         "dtype": resolved_dtype,
         "num_experts": num_experts,
         "num_experts_per_tok": top_k if moe_method != "bts" else num_experts,
         "alpha": config.get("alpha", 0.0),
+        "router_top_p": router_top_p,
+        "expert_capacity_factor": expert_capacity_factor,
+        "router_bias_update_speed": router_bias_update_speed,
+        "router_z_loss_coef": router_z_loss_coef,
         "multimodal": multimodal,
         "router_layers": resolved_router_layers,
         "router_layers_index": resolved_layers_index,
         "shared_weights": config.get("shared_weights"),
         "router_init": config.get("router_init"),
         "has_shared_expert": config.get("shared_expert") is not None or bool(config.get("has_shared_expert", False)),
+        "has_lora_adapters": has_lora_adapters,
+        "streaming_lora_fusion": streaming_lora_fusion,
         "experts": [
             {
                 "name": m["name"],
                 "model_id": m["model_id"],
                 "is_local": m["is_local"],
                 "vocab_size": m["vocab_size"],
+                "adapter_id": m["adapter_id"],
+                **(
+                    {"adapter_is_local": m["adapter_is_local"]}
+                    if m["adapter_id"] is not None
+                    else {}
+                ),
             }
             for m in expert_meta
         ],
@@ -590,7 +678,20 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
         or (max(dtypes_seen, key=dtypes_seen.__getitem__) if dtypes_seen else "unknown")
     )
 
-    model_ids = config.get("expert_model_ids") or [e["model_id"] for e in (build or {}).get("experts", [])]
+    base_model = config.get("base_model") or (build or {}).get("base_model")
+    model_ids = config.get("expert_model_ids") or [
+        e.get("model_id") or base_model for e in (build or {}).get("experts", [])
+    ]
+    adapter_ids = config.get("expert_adapter_ids")
+    if adapter_ids is None and build:
+        build_adapters = [
+            e.get("adapter_id") if isinstance(e, dict) else None
+            for e in build.get("experts", [])
+        ]
+        if any(build_adapters):
+            adapter_ids = build_adapters
+    adapter_ids = list(adapter_ids or [])
+    has_lora_adapters = any(bool(a) for a in adapter_ids)
     num_experts = (
         config.get("num_experts")
         or config.get("num_local_experts")
@@ -664,16 +765,27 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
         "moe_method": moe_method,
         "model_type": model_type,
         "architectures": architectures,
+        "base_model": base_model,
         "base_model_class": base_model_class,
         "num_experts": num_experts,
         "num_experts_per_tok": top_k,
         "alpha": config.get("alpha"),
+        "router_top_p": config.get("router_top_p"),
+        "expert_capacity_factor": config.get("expert_capacity_factor"),
+        "router_bias_update_speed": config.get("router_bias_update_speed"),
+        "router_z_loss_coef": config.get("router_z_loss_coef"),
         "router_layers": config.get("router_layers") or [],
         "router_layers_index": config.get("router_layers_index") or [],
+        "has_lora_adapters": has_lora_adapters,
         "experts": [
             {
                 "name": expert_names[i] if i < len(expert_names) else f"expert {i}",
                 "model_id": model_ids[i] if i < len(model_ids) else None,
+                **(
+                    {"adapter_id": adapter_ids[i]}
+                    if i < len(adapter_ids) and adapter_ids[i] is not None
+                    else {}
+                ),
             }
             for i in range(int(num_experts or 0))
         ],
@@ -824,6 +936,8 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
         lines.append(f"Build config: {report['source']} (dry-run)")
         lines.append(f"  Method:            {report['moe_method']}")
         lines.append(f"  Model type:        {report['model_type']}")
+        if report.get("base_model"):
+            lines.append(f"  Base model:        {report['base_model']}")
         lines.append(f"  Base architecture: {report['base_model_class']}")
         lines.append(f"  Dtype:             {report['dtype']}")
         lines.append(
@@ -834,9 +948,27 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
         for i, ex in enumerate(report["experts"]):
             loc = "local" if ex.get("is_local") else "hub"
             vocab = f", vocab={ex['vocab_size']}" if ex.get("vocab_size") else ""
-            lines.append(f"    [{i}] {ex['name']} ({loc}{vocab})")
+            adapter = f", adapter={ex['adapter_id']}" if ex.get("adapter_id") else ""
+            lines.append(f"    [{i}] {ex['name']} ({loc}{vocab}{adapter})")
+        if report.get("has_lora_adapters"):
+            fusion_mode = (
+                "streaming (no peft required)"
+                if report.get("streaming_lora_fusion")
+                else "non-streaming"
+            )
+            lines.append(f"  LoRA fusion:       {fusion_mode}")
         if report.get("router_layers"):
             lines.append(f"  Router layers:     {', '.join(report['router_layers'])}")
+        if report.get("router_top_p") is not None:
+            lines.append(f"  Router top-p:      {report['router_top_p']}")
+        if report.get("expert_capacity_factor") is not None:
+            lines.append(f"  Capacity factor:   {report['expert_capacity_factor']}")
+        if report.get("router_bias_update_speed"):
+            lines.append(
+                f"  Router bias speed: {report['router_bias_update_speed']} (aux-loss-free)"
+            )
+        if report.get("router_z_loss_coef"):
+            lines.append(f"  Router z-loss:     {report['router_z_loss_coef']}")
         if report.get("shared_weights"):
             lines.append(f"  Shared weights:    {report['shared_weights']}")
         if report.get("router_init"):
@@ -874,7 +1006,8 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
             suffix = f" (top-{top_k} per token)" if top_k and report["moe_method"] != "bts" else ""
             lines.append(f"  Experts:           {report['num_experts']}{suffix}")
             for i, ex in enumerate(report.get("experts") or []):
-                lines.append(f"    [{i}] {ex['name']}")
+                adapter_note = f" (adapter={ex['adapter_id']})" if ex.get("adapter_id") else ""
+                lines.append(f"    [{i}] {ex['name']}{adapter_note}")
         lines.append(
             f"  Parameters:        {_human_params(report['total_parameters'])} total | "
             f"{_human_params(report['active_parameters'])} active ({report['active_percent']:.1f}%)"
@@ -892,6 +1025,16 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
                 router_status = f"stored ({report['router_count']} gates)" if report["has_stored_routers"] else "not stored (random on load)"
                 lines.append(f"  Routers:           {router_status}")
             lines.append(f"  Trained:           {'yes' if report['mixturekit_trained'] else 'no'}")
+            if report.get("router_top_p") is not None:
+                lines.append(f"  Router top-p:      {report['router_top_p']}")
+            if report.get("expert_capacity_factor") is not None:
+                lines.append(f"  Capacity factor:   {report['expert_capacity_factor']}")
+            if report.get("router_bias_update_speed"):
+                lines.append(
+                    f"  Router bias speed: {report['router_bias_update_speed']} (aux-loss-free)"
+                )
+            if report.get("router_z_loss_coef"):
+                lines.append(f"  Router z-loss:     {report['router_z_loss_coef']}")
             if report.get("router_init"):
                 lines.append(f"  Router init:       {report['router_init']}")
             if report.get("shared_weights"):

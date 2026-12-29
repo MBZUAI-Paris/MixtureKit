@@ -59,6 +59,14 @@ from ._streaming import (
 
 _VALID_SPLIT_STRATEGIES = ("contiguous", "importance")
 _VALID_UPCYCLE_ROUTER_INITS = ("none", "uniform", "random")
+_DTYPE_STRING_ALIASES = {
+    "bfloat16": "bfloat16",
+    "bf16": "bfloat16",
+    "float16": "float16",
+    "fp16": "float16",
+    "float32": "float32",
+    "fp32": "float32",
+}
 
 
 def _suggest_num_splits(intermediate_size: int, shared_expert_splits: int, target: int) -> List[int]:
@@ -85,7 +93,8 @@ def _extract_config_dtype(config: Any) -> Optional[torch.dtype]:
         if isinstance(val, torch.dtype) and val.is_floating_point:
             return val
         if isinstance(val, str):
-            candidate = getattr(torch, val, None)
+            cleaned = val.strip().removeprefix("torch.")
+            candidate = getattr(torch, cleaned, None)
             if isinstance(candidate, torch.dtype) and candidate.is_floating_point:
                 return candidate
     return None
@@ -102,7 +111,11 @@ def _resolve_upcycle_dtype(
     ``(torch.bfloat16, True)`` so the caller can adopt the checkpoint's stored fp dtype.
     """
     if torch_dtype is not None:
-        resolved = _resolve_build_dtype(torch_dtype)
+        normalized: Union[torch.dtype, str] = torch_dtype
+        if isinstance(torch_dtype, str):
+            cleaned = torch_dtype.strip().removeprefix("torch.").lower()
+            normalized = _DTYPE_STRING_ALIASES.get(cleaned, cleaned)
+        resolved = _resolve_build_dtype(normalized)
         if not resolved.is_floating_point:
             raise ValueError(f"torch_dtype must be a floating-point dtype, got {resolved!r}")
         return resolved, False
@@ -407,7 +420,8 @@ def upcycle_dense_to_moe(
     alpha: float = 0.01,
     router_z_loss_coef: float = 0.0,
     router_bias_update_speed: float = 0.0,
-    torch_dtype: Optional[torch.dtype] = None,
+    torch_dtype: Optional[Union[torch.dtype, str]] = None,
+    dtype: Optional[Union[torch.dtype, str]] = None,
     output_dir: Optional[str] = None,
     max_shard_size: Union[int, str] = 5 * 1024**3,
 ) -> str:
@@ -527,10 +541,29 @@ def upcycle_dense_to_moe(
     else:
         resolved_output_dir = os.path.join("models_merge", model_type)
 
-    if os.path.isdir(model_id) and os.path.abspath(model_id) == os.path.abspath(resolved_output_dir):
-        raise ValueError(
-            f"output_dir ({resolved_output_dir!r}) must be different from source model_id ({model_id!r})"
-        )
+    if os.path.exists(resolved_output_dir) and not os.path.isdir(resolved_output_dir):
+        raise ValueError(f"output_dir ({resolved_output_dir!r}) exists and is not a directory")
+
+    if os.path.isdir(model_id):
+        real_src = os.path.realpath(model_id)
+        real_out = os.path.realpath(resolved_output_dir)
+        try:
+            is_ancestor = os.path.commonpath([real_out, real_src]) == real_out
+        except ValueError:
+            is_ancestor = False
+        if real_out == real_src or is_ancestor:
+            raise ValueError(
+                f"output_dir ({resolved_output_dir!r}) must be different from source model_id ({model_id!r})"
+            )
+
+    if torch_dtype is not None and dtype is not None:
+        dt_a, _ = _resolve_upcycle_dtype(torch_dtype, None, None)
+        dt_b, _ = _resolve_upcycle_dtype(dtype, None, None)
+        if dt_a != dt_b:
+            raise ValueError(
+                f"Conflicting torch_dtype ({torch_dtype!r}) and dtype ({dtype!r}) arguments"
+            )
+    requested_dtype = torch_dtype if torch_dtype is not None else dtype
 
     # Load and validate model config
     pre_config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
@@ -575,7 +608,7 @@ def upcycle_dense_to_moe(
     sub_i = intermediate_size // total_partitions
 
     resolved_dtype, infer_from_weights = _resolve_upcycle_dtype(
-        torch_dtype, pre_config, text_config
+        requested_dtype, pre_config, text_config
     )
     model_cls = _resolve_text_model_cls(pre_config, text_config)
 
@@ -847,10 +880,16 @@ def upcycle_dense_to_moe(
             moe_config["text_config"]["intermediate_size"] = sub_i
 
         dtype_str = str(resolved_dtype).removeprefix("torch.")
-        if "torch_dtype" in moe_config:
-            moe_config["torch_dtype"] = dtype_str
+        moe_config["torch_dtype"] = dtype_str
         if "dtype" in moe_config:
             moe_config["dtype"] = dtype_str
+
+        # Preserve tie_word_embeddings from the text config when unwrapping multimodal models
+        tie_emb = getattr(text_config, "tie_word_embeddings", None)
+        if tie_emb is not None:
+            moe_config["tie_word_embeddings"] = bool(tie_emb)
+            if isinstance(moe_config.get("text_config"), dict):
+                moe_config["text_config"]["tie_word_embeddings"] = bool(tie_emb)
 
         expert_names = [f"split_{i}" for i in range(num_splits)]
         moe_config.update(
@@ -898,11 +937,37 @@ def upcycle_dense_to_moe(
             cache.clear()
         if ckpt is not None:
             ckpt.close()
+        gc.collect()
 
-    # Copy tokenizer & make config portable across transformers 4/5
-    AutoTokenizer.from_pretrained(model_id, trust_remote_code=True).save_pretrained(
-        resolved_output_dir
+    # Copy tokenizer & make config portable across transformers 4/5.
+    # For local checkpoints, copy tokenizer files directly so custom/fast tokenizers are
+    # preserved byte-for-byte without re-instantiation side effects across transformers versions.
+    _tokenizer_files = (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "tokenizer.model",
+        "tokenizer.model.v3",
+        "tekken.json",
+        "vocab.json",
+        "merges.txt",
+        "added_tokens.json",
+        "chat_template.jinja",
+        "chat_template.json",
     )
+    copied_tokenizer = False
+    if os.path.isdir(model_id):
+        import shutil
+
+        for fname in _tokenizer_files:
+            src_tok = os.path.join(model_id, fname)
+            if os.path.isfile(src_tok):
+                shutil.copy2(src_tok, os.path.join(resolved_output_dir, fname))
+                copied_tokenizer = True
+    if not copied_tokenizer:
+        AutoTokenizer.from_pretrained(model_id, trust_remote_code=True).save_pretrained(
+            resolved_output_dir
+        )
     _make_tokenizer_config_portable(resolved_output_dir)
 
     # Write modeling_<model_type>.py and configuration_<model_type>.py

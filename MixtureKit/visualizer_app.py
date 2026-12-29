@@ -78,16 +78,20 @@ def _arguments():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("model", nargs="?", default="")
     parser.add_argument("--device", default=None)
+    parser.add_argument("--compare", default="")
     args, _ = parser.parse_known_args(sys.argv[1:])
     # The environment wins and fixes the model, e.g. in a Hugging Face Space:
     # MIXTUREKIT_MODEL=org/model (a merged model runs its own modeling code, so visitors of a
     # public app must not choose it)
     args.fixed = bool(os.environ.get("MIXTUREKIT_MODEL"))
     args.model = os.environ.get("MIXTUREKIT_MODEL") or args.model
+    env_compare = os.environ.get("MIXTUREKIT_COMPARE_MODEL", "").strip()
+    args.compare_model = env_compare if args.fixed else (env_compare or args.compare.strip())
+    args.compare_disabled = args.fixed and not bool(env_compare)
     return args
 
 
-@st.cache_resource(max_entries=1, show_spinner="Loading the model...")
+@st.cache_resource(max_entries=2, show_spinner="Loading the model...")
 def _load(model_id, device):
     gc.collect()
     if torch.cuda.is_available():
@@ -137,6 +141,143 @@ def _render_layer_load_chart(load_df, experts, order):
         st.bar_chart(load_df, horizontal=True, stack=True, color=sorted_colours)
 
 
+def _render_coactivation_matrix(trace, pd):
+    with st.expander("Expert co-activation matrix"):
+        if not trace.experts:
+            st.info("No experts traced.")
+            return
+        st.caption(
+            "Percentage of (layer, token) positions where both experts are active "
+            "simultaneously (diagonal = expert activation rate)."
+        )
+        coact = trace.coactivation_matrix()
+        coact_pct = pd.DataFrame(
+            [[round(val * 100, 1) for val in row] for row in coact],
+            index=trace.experts,
+            columns=trace.experts,
+        )
+        try:
+            import altair as alt
+
+            rows = [
+                {
+                    "expert_a": trace.experts[i],
+                    "expert_b": trace.experts[j],
+                    "rate": coact[i][j],
+                    "label": f"{coact[i][j]:.0%}",
+                }
+                for i in range(len(trace.experts))
+                for j in range(len(trace.experts))
+            ]
+            long_df = pd.DataFrame(rows)
+            order = list(trace.experts)
+            base = alt.Chart(long_df).encode(
+                x=alt.X("expert_b:N", sort=order, title=None),
+                y=alt.Y("expert_a:N", sort=order, title=None),
+            )
+            heatmap = base.mark_rect().encode(
+                color=alt.Color(
+                    "rate:Q",
+                    scale=alt.Scale(scheme="blues", domain=[0, 1]),
+                    legend=alt.Legend(title="Co-activation", format=".0%"),
+                ),
+                tooltip=[
+                    alt.Tooltip("expert_a:N", title="Expert A"),
+                    alt.Tooltip("expert_b:N", title="Expert B"),
+                    alt.Tooltip("rate:Q", title="Co-activation", format=".1%"),
+                ],
+            )
+            labels = base.mark_text(fontSize=12).encode(
+                text="label:N",
+                color=alt.condition(
+                    alt.datum.rate > 0.55, alt.value("white"), alt.value("#1f2328")
+                ),
+            )
+            chart = (heatmap + labels).properties(
+                height=max(180, 48 * len(trace.experts))
+            )
+            if _streamlit_version() >= (1, 50):
+                st.altair_chart(chart, width="stretch")
+            else:
+                st.altair_chart(chart, use_container_width=True)
+        except ImportError:
+            pass
+        if _streamlit_version() >= (1, 49):
+            st.dataframe(coact_pct, width="stretch")
+        else:
+            st.dataframe(coact_pct, use_container_width=True)
+
+
+def _render_comparison(trace, model_id, compare_id, device, text, stretch_kwargs):
+    st.divider()
+    st.subheader("Before vs. After comparison")
+    try:
+        compare_model, compare_tokenizer = _load(compare_id, device)
+    except Exception as error:
+        st.error(f"Cannot load comparison model {compare_id} on {device}: {error}")
+        return
+    try:
+        compare_trace = trace_routing(compare_model, compare_tokenizer, text)
+    except Exception as error:
+        st.error(f"Cannot trace comparison model: {error}")
+        return
+    try:
+        diff = trace.compare(compare_trace)
+    except ValueError as error:
+        st.warning(f"Cannot compare routing on this prompt: {error}")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(
+        "Token flip rate",
+        f"{diff['flip_rate']:.1%}",
+        delta=f"{diff['flipped_tokens']}/{diff['num_tokens']} tokens",
+        delta_color="off",
+        help="Share of tokens whose dominant expert changed between models.",
+    )
+    c2.metric(
+        "Mean entropy",
+        f"{diff['entropy_after']:.2f}",
+        delta=f"{diff['entropy_delta']:+.2f}",
+        help="Normalized Shannon entropy change (higher is more balanced).",
+    )
+    c3.metric(
+        "Load imbalance (CV)",
+        f"{diff['load_imbalance_cv_after']:.2f}",
+        delta=f"{diff['load_imbalance_cv_delta']:+.2f}",
+        delta_color="inverse",
+        help="Change in coefficient of variation of expert load (lower is more balanced).",
+    )
+    c4.metric(
+        "Dead experts recovered",
+        str(len(diff["recovered_experts"])),
+        delta=f"dead: {len(diff['dead_experts_before'])} → {len(diff['dead_experts_after'])}",
+        delta_color="off",
+        help="Experts dead (<1% load) in the first model that became active in the second.",
+    )
+
+    compare_card = trace.compare_html(
+        compare_trace,
+        title_before=f"Before · {model_id}",
+        title_after=f"After · {compare_id}",
+        title="Before vs. After routing comparison",
+    )
+    st.html(compare_card)
+
+    compare_document = (
+        "<!doctype html><meta charset='utf-8'><title>Routing comparison</title>"
+        + compare_card
+    )
+    dl_cmp, _ = st.columns([1, 4])
+    dl_cmp.download_button(
+        "Download Comparison HTML",
+        data=compare_document,
+        file_name="routing_comparison.html",
+        mime="text/html",
+        **stretch_kwargs,
+    )
+
+
 def main():
     st.set_page_config(page_title="MixtureKit routing", layout="wide")
     args = _arguments()
@@ -145,6 +286,12 @@ def main():
         st.header("Model")
         model_id = st.text_input(
             "Merged model (directory or Hub id)", value=args.model, disabled=args.fixed
+        )
+        compare_model_id = st.text_input(
+            "Compare with second model (Before vs. After)",
+            value=args.compare_model,
+            disabled=args.compare_disabled,
+            help="Optional second merged model (e.g., calibrated or trained) to compare routing.",
         )
         devices = available_devices()
         default_dev = args.device or default_device()
@@ -161,6 +308,10 @@ def main():
     if args.fixed:
         model_id = args.model
         device = default_dev
+        if not args.compare_model:
+            compare_model_id = ""
+        elif compare_model_id.strip():
+            compare_model_id = args.compare_model
 
     st.title("Which expert does every token use?")
     if not model_id:
@@ -283,6 +434,12 @@ def main():
             "Mean weight of each expert over the tokens. A layer where one expert takes "
             "everything has collapsed routing."
         )
+
+    _render_coactivation_matrix(trace, pd)
+
+    compare_id = compare_model_id.strip()
+    if compare_id:
+        _render_comparison(trace, model_id, compare_id, device, text, stretch_kwargs)
 
 
 if __name__ == "__main__":

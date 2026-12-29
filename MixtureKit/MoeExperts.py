@@ -1,6 +1,7 @@
 import copy
 from functools import partial
 import gc
+import hashlib
 import json
 import math
 import os
@@ -20,6 +21,7 @@ from transformers import (
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING
 
+from ._lora import LoraAdapter
 from ._streaming import (
     ExpertCheckpoint,
     NotStreamable,
@@ -31,7 +33,7 @@ from ._streaming import (
 )
 
 _VALID_METHODS = ("btx", "traditional", "bts")
-_VALID_SHARED_WEIGHTS = ("average", "base", "slerp", "task_arithmetic", "ties")
+_VALID_SHARED_WEIGHTS = ("average", "base", "slerp", "task_arithmetic", "ties", "dare_ties")
 _VALID_ROUTER_INITS = ("none", "uniform", "random", "cheap_embed", "hidden")
 _BUILD_DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
@@ -68,7 +70,11 @@ def _resolve_expert_ref(ref: Any, experts: Sequence[Dict[str, Any]], field_name:
         return ref
     if isinstance(ref, str):
         for idx, expert in enumerate(experts):
-            if expert.get("expert_name") == ref or expert["model_id"] == ref:
+            if (
+                expert.get("expert_name") == ref
+                or expert["model_id"] == ref
+                or expert.get("adapter_id") == ref
+            ):
                 return idx
         raise ValueError(
             f"{field_name}={ref!r} does not match any expert's expert_name or model_id"
@@ -253,6 +259,93 @@ def _merge_ties_fp32(
     return out.to(target_dtype)
 
 
+def _dare_tensor_seed(merge_seed: int, tensor_name: str, expert_idx: int) -> int:
+    """Derives a deterministic cross-process 63-bit seed from (merge_seed, tensor_name, expert_idx)."""
+    payload = f"{merge_seed}:{tensor_name}:{expert_idx}".encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    return int.from_bytes(digest[:8], "little") & ((1 << 63) - 1)
+
+
+def _dare_drop_and_rescale_fp32(
+    delta: torch.Tensor,
+    drop_rate: float,
+    seed: int,
+) -> torch.Tensor:
+    """Drop And REscale (DARE): drops entries with probability `drop_rate` and rescales kept ones."""
+    if drop_rate <= 0.0 or delta.numel() == 0:
+        return delta
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    keep_prob = 1.0 - drop_rate
+    mask = torch.rand(delta.shape, generator=gen, dtype=torch.float32) >= drop_rate
+    return torch.where(mask, delta / keep_prob, torch.zeros_like(delta))
+
+
+def _merge_dare_ties_fp32(
+    base_tensor: torch.Tensor,
+    contributors: Sequence[Tuple[Any, float, int]],
+    drop_rate: float,
+    density: float,
+    scale: float,
+    merge_seed: int,
+    tensor_name: str,
+    target_shape: Tuple[int, ...],
+    target_dtype: torch.dtype,
+) -> torch.Tensor:
+    """DARE-TIES merge in float32 using deterministic per-(tensor, expert) seeds and O(single tensor) RAM."""
+    base_f = base_tensor.detach().cpu().float()
+    base_rows = base_f.shape[0]
+    out = torch.zeros(target_shape, dtype=torch.float32)
+    out[:base_rows] = base_f
+    if not contributors:
+        return out.to(target_dtype)
+
+    extra_rows = target_shape[0] - base_rows
+    extra_acc = None
+    extra_w = None
+    if extra_rows > 0:
+        extra_acc = torch.zeros((extra_rows, *target_shape[1:]), dtype=torch.float32)
+        extra_w = torch.zeros((extra_rows,) + (1,) * (len(target_shape) - 1), dtype=torch.float32)
+
+    # Pass 1: DARE drop+rescale -> TIES magnitude trim -> elect majority sign
+    total_signed = torch.zeros_like(base_f)
+    for load_fn, weight, expert_idx in contributors:
+        t_f = load_fn().detach().cpu().float()
+        common = min(base_rows, t_f.shape[0])
+        seed = _dare_tensor_seed(merge_seed, tensor_name, expert_idx)
+        dare_delta = _dare_drop_and_rescale_fp32(t_f[:common] - base_f[:common], drop_rate, seed)
+        delta = _trim_delta_fp32(dare_delta, density)
+        total_signed[:common].add_(delta, alpha=weight)
+        if extra_acc is not None and t_f.shape[0] > base_rows:
+            span = t_f.shape[0] - base_rows
+            w_abs = abs(weight) if weight != 0 else 1.0
+            extra_acc[:span].add_(t_f[base_rows:], alpha=w_abs)
+            extra_w[:span].add_(w_abs)
+    elected_sign = torch.sign(total_signed)
+
+    # Pass 2: replay deterministic DARE+TIES and average deltas agreeing with elected sign
+    agree_sum = torch.zeros_like(base_f)
+    agree_count = torch.zeros_like(base_f)
+    for load_fn, weight, expert_idx in contributors:
+        t_f = load_fn().detach().cpu().float()
+        common = min(base_rows, t_f.shape[0])
+        seed = _dare_tensor_seed(merge_seed, tensor_name, expert_idx)
+        dare_delta = _dare_drop_and_rescale_fp32(t_f[:common] - base_f[:common], drop_rate, seed)
+        delta = _trim_delta_fp32(dare_delta, density) * weight
+        sign_match = (torch.sign(delta) == elected_sign[:common]) & (elected_sign[:common] != 0)
+        agree_sum[:common].add_(torch.where(sign_match, delta, torch.zeros_like(delta)))
+        agree_count[:common].add_(sign_match.float())
+
+    merged_delta = torch.where(
+        agree_count > 0, agree_sum / agree_count.clamp(min=1.0), torch.zeros_like(agree_sum)
+    )
+    out[:base_rows] = base_f + scale * merged_delta
+    if extra_acc is not None:
+        out[base_rows:] = torch.where(
+            extra_w > 0, extra_acc / extra_w.clamp(min=1e-12), torch.zeros_like(extra_acc)
+        )
+    return out.to(target_dtype)
+
+
 def _make_random_gate(
     num_experts: int,
     in_features: int,
@@ -337,6 +430,7 @@ class MoeExperts:
         # (causal LM class, config class) of each expert, the base of the merged model
         self.model_classes: List[Tuple[str, str]] = []
         self._tied_weights_keys: List[str] = []
+        self._lora_untied_embeddings: bool = False
         # The router layers found in the experts, the others are dropped from the config
         self._matched_router_layers: set = set()
         # Structural metadata of the expert architecture (decoder/layers prefixes, projections, vocab)
@@ -367,20 +461,35 @@ class MoeExperts:
                 f"Invalid moe_method {moe_method!r}: must be one of {', '.join(_VALID_METHODS)}"
             )
 
+        base_model = self.config.get("base_model")
+        if base_model is not None:
+            if not isinstance(base_model, str) or not base_model.strip():
+                raise ValueError(f"base_model must be a non-empty string, got {base_model!r}")
+            self._base_model_id = base_model
+
         experts = self.config.get("experts")
         if not isinstance(experts, (list, tuple)) or len(experts) == 0:
             raise ValueError("config['experts'] must be a non-empty list of expert dicts")
         experts = list(experts)
         self.config["experts"] = experts
         for idx, entry in enumerate(experts):
-            if (
-                not isinstance(entry, dict)
-                or not isinstance(entry.get("model_id"), str)
-                or not entry["model_id"].strip()
-            ):
+            if not isinstance(entry, dict):
                 raise ValueError(
                     f"config['experts'][{idx}] must be a dict with a non-empty string 'model_id'"
                 )
+            if ("model_id" not in entry or entry["model_id"] is None) and self._base_model_id is not None:
+                entry["model_id"] = self._base_model_id
+            if not isinstance(entry.get("model_id"), str) or not entry["model_id"].strip():
+                raise ValueError(
+                    f"config['experts'][{idx}] must be a dict with a non-empty string 'model_id'"
+                )
+            adapter_id = entry.get("adapter_id")
+            if adapter_id is not None:
+                if not isinstance(adapter_id, str) or not adapter_id.strip():
+                    raise ValueError(
+                        f"config['experts'][{idx}]['adapter_id'] must be a non-empty string, "
+                        f"got {adapter_id!r}"
+                    )
 
         if moe_method == "bts" and len(experts) < 2:
             raise ValueError(
@@ -479,12 +588,6 @@ class MoeExperts:
         else:
             self._base_expert_idx = 0
 
-        base_model = self.config.get("base_model")
-        if base_model is not None:
-            if not isinstance(base_model, str) or not base_model.strip():
-                raise ValueError(f"base_model must be a non-empty string, got {base_model!r}")
-            self._base_model_id = base_model
-
         top_weights = self.config.get("expert_weights")
         per_expert_has_weight = any("weight" in e and e["weight"] is not None for e in experts)
         if top_weights is not None and per_expert_has_weight:
@@ -533,6 +636,16 @@ class MoeExperts:
             density = self.config["ties_density"]
             if not _is_number(density) or not (0.0 < density <= 1.0):
                 raise ValueError(f"ties_density must be in (0.0, 1.0], got {density!r}")
+
+        if "dare_drop_rate" in self.config and self.config["dare_drop_rate"] is not None:
+            drop_rate = self.config["dare_drop_rate"]
+            if not _is_number(drop_rate) or not (0.0 <= drop_rate < 1.0):
+                raise ValueError(f"dare_drop_rate must be in [0.0, 1.0), got {drop_rate!r}")
+
+        if "merge_seed" in self.config and self.config["merge_seed"] is not None:
+            merge_seed = self.config["merge_seed"]
+            if isinstance(merge_seed, bool) or not isinstance(merge_seed, int):
+                raise ValueError(f"merge_seed must be an integer, got {merge_seed!r}")
 
         for scale_key in ("merge_scale", "ties_scale"):
             if scale_key in self.config and self.config[scale_key] is not None:
@@ -778,66 +891,121 @@ class MoeExperts:
             for c in self.model_configs
         )
 
-    def _load_expert(self, model_id: str):
+    def _load_expert(self, model_id: str, adapter_id: Optional[str] = None):
         """
-        This function loads the requested model using its id.
+        This function loads the requested model using its id, optionally applying
+        a PEFT LoRA adapter in-place without requiring `peft`.
 
         Parameters
         ----------
         model_id: str
-            The id of the corresponding model from HF.
+            The id of the corresponding model from HF or local directory.
+        adapter_id: str, optional
+            Optional PEFT LoRA adapter (local directory or HF Hub ID).
 
         Returns
         -------
         model: transformers_modules
             The loaded pretrained model.
         """
-        config_cls = getattr(self.model_cls, "config_class", None)
-        if config_cls is None:
-            pre_config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
-        else:
-            pre_config = config_cls.from_pretrained(model_id)
-        if _has_quantization_config(pre_config):
-            raise ValueError(
-                f"{model_id} is a quantized checkpoint (quantization_config is set): "
-                "merging quantized checkpoints is not supported; dequantize the experts first."
-            )
+        lora: Optional[LoraAdapter] = LoraAdapter(adapter_id) if adapter_id is not None else None
+        try:
+            config_cls = getattr(self.model_cls, "config_class", None)
+            if config_cls is None:
+                pre_config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+            else:
+                pre_config = config_cls.from_pretrained(model_id)
+            if _has_quantization_config(pre_config):
+                raise ValueError(
+                    f"{model_id} is a quantized checkpoint (quantization_config is set): "
+                    "merging quantized checkpoints is not supported; dequantize the experts first."
+                )
 
-        model, loading_info = self.model_cls.from_pretrained(
-            model_id,
-            **dtype_kwargs(self.torch_dtype),
-            device_map=self.device_map,
-            trust_remote_code=True,
-            output_loading_info=True,
-        )
-        text_config = (
-            model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
-        )
-        ties_embeddings = bool(getattr(text_config, "tie_word_embeddings", False))
-        tied_keys = set(getattr(model, "_tied_weights_keys", None) or []) if ties_embeddings else set()
-        if tied_keys:
-            state = model.state_dict()
-            missing_set = set(loading_info["missing_keys"])
-            loaded_ptrs = {
-                tensor.data_ptr()
-                for k, tensor in state.items()
-                if k not in missing_set and tensor.numel() > 0
-            }
-            tied_keys = {
-                k
-                for k in tied_keys
-                if k in state and state[k].numel() > 0 and state[k].data_ptr() in loaded_ptrs
-            }
-        missing = [key for key in loading_info["missing_keys"] if key not in tied_keys]
-        if missing:
-            raise ValueError(
-                f"{model_id} does not store {len(missing)} weights of {type(model).__name__}, "
-                f"they would be randomly initialized: {missing[:5]}"
+            model, loading_info = self.model_cls.from_pretrained(
+                model_id,
+                **dtype_kwargs(self.torch_dtype),
+                device_map=self.device_map,
+                trust_remote_code=True,
+                output_loading_info=True,
             )
-        # Moving a dispatched model would break its device map
-        if self.device_map is None:
-            model = model.to(self.device)
-        return model
+            text_config = (
+                model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+            )
+            ties_embeddings = bool(getattr(text_config, "tie_word_embeddings", False))
+            tied_keys = set(getattr(model, "_tied_weights_keys", None) or []) if ties_embeddings else set()
+            if tied_keys:
+                state = model.state_dict()
+                missing_set = set(loading_info["missing_keys"])
+                loaded_ptrs = {
+                    tensor.data_ptr()
+                    for k, tensor in state.items()
+                    if k not in missing_set and tensor.numel() > 0
+                }
+                tied_keys = {
+                    k
+                    for k in tied_keys
+                    if k in state and state[k].numel() > 0 and state[k].data_ptr() in loaded_ptrs
+                }
+            missing = [key for key in loading_info["missing_keys"] if key not in tied_keys]
+            if missing:
+                raise ValueError(
+                    f"{model_id} does not store {len(missing)} weights of {type(model).__name__}, "
+                    f"they would be randomly initialized: {missing[:5]}"
+                )
+            # Moving a dispatched model would break its device map
+            if self.device_map is None:
+                model = model.to(self.device)
+
+            if lora is not None:
+                state = model.state_dict()
+                ptr_to_keys: Dict[int, List[str]] = {}
+                for name, param in state.items():
+                    if param.numel() > 0:
+                        ptr_to_keys.setdefault(param.data_ptr(), []).append(name)
+
+                updates: List[Tuple[str, torch.Tensor, bool]] = []
+                handled_ptrs: set = set()
+                for name, param in state.items():
+                    ptr = param.data_ptr() if param.numel() > 0 else None
+                    group = ptr_to_keys.get(ptr, [name]) if ptr is not None else [name]
+                    if len(group) == 1:
+                        if lora.has_delta(name):
+                            updates.append((name, lora.apply_delta(name, param), False))
+                    else:
+                        if ptr in handled_ptrs:
+                            continue
+                        handled_ptrs.add(ptr)
+                        direct = [k for k in group if lora.has_delta(k)]
+                        if not direct:
+                            continue
+                        owner = next((k for k in group if k not in tied_keys), group[0])
+                        if direct == [owner]:
+                            updates.append((owner, lora.apply_delta(owner, state[owner]), False))
+                        else:
+                            for k in direct:
+                                untie = k != owner
+                                if untie:
+                                    self._lora_untied_embeddings = True
+                                updates.append((k, lora.apply_delta(k, state[k]), untie))
+
+                with torch.no_grad():
+                    for name, updated, untie in updates:
+                        if untie:
+                            mod_path, _, param_name = name.rpartition(".")
+                            parent = model.get_submodule(mod_path) if mod_path else model
+                            if param_name in parent._parameters:
+                                orig = parent._parameters[param_name]
+                                parent._parameters[param_name] = torch.nn.Parameter(
+                                    updated.clone(), requires_grad=orig.requires_grad
+                                )
+                            elif param_name in parent._buffers:
+                                parent._buffers[param_name] = updated.clone()
+                        else:
+                            state[name].copy_(updated)
+            return model
+        finally:
+            if lora is not None:
+                lora.close()
 
     def _record_metadata(self, model) -> None:
         """
@@ -1108,27 +1276,41 @@ class MoeExperts:
                     per_expert[0], per_expert[1], t_val, target_shape, self.torch_dtype
                 )
                 self.state_dict[name] = out.to(self.device)
-        elif strategy in ("task_arithmetic", "ties"):
+        elif strategy in ("task_arithmetic", "ties", "dare_ties"):
             has_base_model = base_weights is not None
             scale = self._merge_scale()
             density = float(self.config.get("ties_density", 0.5))
+            drop_rate = float(self.config.get("dare_drop_rate", 0.3))
+            merge_seed = int(self.config.get("merge_seed", 42))
             for name, per_expert in self._shared_inputs.items():
                 target_shape = self._shared_ref_shapes[name]
                 holders = sorted(per_expert)
                 base_t = base_weights[name] if has_base_model else per_expert[self._base_expert_idx]
                 if base_t.shape[0] > target_shape[0]:
                     target_shape = tuple(base_t.shape)
-                contrib = [
-                    (lambda t=per_expert[i]: t, w)
-                    for i, w in self._delta_weights(holders, has_base_model)
-                ]
+                delta_spec = self._delta_weights(holders, has_base_model)
                 if strategy == "task_arithmetic":
+                    contrib = [(lambda t=per_expert[i]: t, w) for i, w in delta_spec]
                     out = _merge_task_arithmetic_fp32(
                         base_t, contrib, scale, target_shape, self.torch_dtype
                     )
-                else:
+                elif strategy == "ties":
+                    contrib = [(lambda t=per_expert[i]: t, w) for i, w in delta_spec]
                     out = _merge_ties_fp32(
                         base_t, contrib, density, scale, target_shape, self.torch_dtype
+                    )
+                else:
+                    contrib_dare = [(lambda t=per_expert[i]: t, w, i) for i, w in delta_spec]
+                    out = _merge_dare_ties_fp32(
+                        base_t,
+                        contrib_dare,
+                        drop_rate,
+                        density,
+                        scale,
+                        merge_seed,
+                        name,
+                        target_shape,
+                        self.torch_dtype,
                     )
                 self.state_dict[name] = out.to(self.device)
         self._shared_inputs.clear()
@@ -1299,19 +1481,35 @@ class MoeExperts:
 
             return (out_name, shape, dtype, compute_slerp)
 
-        # task_arithmetic / ties
+        # task_arithmetic / ties / dare_ties
         has_base_model = base_ckpt is not None
         anchor_ckpt = base_ckpt if has_base_model else experts[self._base_expert_idx]
         contrib_spec = self._delta_weights(holders, has_base_model)
         scale = self._merge_scale()
         density = float(self.config.get("ties_density", 0.5))
+        drop_rate = float(self.config.get("dare_drop_rate", 0.3))
+        merge_seed = int(self.config.get("merge_seed", 42))
 
         def compute_delta():
             base_t = anchor_ckpt.tensor(name)
-            contributors = [(partial(experts[i].tensor, name), w) for i, w in contrib_spec]
             if strategy == "task_arithmetic":
+                contributors = [(partial(experts[i].tensor, name), w) for i, w in contrib_spec]
                 return _merge_task_arithmetic_fp32(base_t, contributors, scale, shape, self.torch_dtype)
-            return _merge_ties_fp32(base_t, contributors, density, scale, shape, self.torch_dtype)
+            if strategy == "ties":
+                contributors = [(partial(experts[i].tensor, name), w) for i, w in contrib_spec]
+                return _merge_ties_fp32(base_t, contributors, density, scale, shape, self.torch_dtype)
+            contributors_dare = [(partial(experts[i].tensor, name), w, i) for i, w in contrib_spec]
+            return _merge_dare_ties_fp32(
+                base_t,
+                contributors_dare,
+                drop_rate,
+                density,
+                scale,
+                merge_seed,
+                name,
+                shape,
+                self.torch_dtype,
+            )
 
         return (out_name, shape, dtype, compute_delta)
 
@@ -1456,9 +1654,12 @@ class MoeExperts:
         layer-wise semantic router weights.
         """
         ref_idx = self.select_moe_model_config_idx
-        ref_model_id = self.config["experts"][ref_idx]["model_id"]
+        ref_entry = self.config["experts"][ref_idx]
+        ref_model_id = ref_entry["model_id"]
         tokenizer = AutoTokenizer.from_pretrained(ref_model_id, trust_remote_code=True)
-        ref_model = self._load_expert(ref_model_id).eval()
+        ref_model = self._load_expert(
+            ref_model_id, adapter_id=ref_entry.get("adapter_id")
+        ).eval()
         neg_weight = float(self.config.get("negative_prompt_weight", 0.5))
         num_experts = len(self.config["experts"])
 
@@ -1837,14 +2038,25 @@ class MoeExperts:
         base_ckpt: Optional[ExpertCheckpoint] = None
         try:
             for expert in self.config["experts"]:
-                print(f"mapping expert : {expert['model_id']}")
-                ckpt = ExpertCheckpoint(expert["model_id"], self.model_cls, self.torch_dtype)
+                adapter_id = expert.get("adapter_id")
+                if adapter_id:
+                    print(f"mapping expert : {expert['model_id']} + adapter {adapter_id}")
+                else:
+                    print(f"mapping expert : {expert['model_id']}")
+                ckpt = ExpertCheckpoint(
+                    expert["model_id"],
+                    self.model_cls,
+                    self.torch_dtype,
+                    adapter_id=adapter_id,
+                )
+                if ckpt.lora_unties_embeddings:
+                    self._lora_untied_embeddings = True
                 experts.append(ckpt)
                 self._open_checkpoints.append(ckpt)
 
             if (
                 self.config["moe_method"] != "bts"
-                and self.config["shared_weights"] in ("task_arithmetic", "ties")
+                and self.config["shared_weights"] in ("task_arithmetic", "ties", "dare_ties")
                 and self._base_model_id is not None
             ):
                 print(f"mapping base model : {self._base_model_id}")
@@ -1917,6 +2129,7 @@ class MoeExperts:
         self.state_dict = {}
         self._plan = None
         self._tied_weights_keys = []
+        self._lora_untied_embeddings = False
         self.model_configs = []
         self.generation_configs = []
         self.model_classes = []
@@ -1961,7 +2174,7 @@ class MoeExperts:
         base_class_info: Optional[Tuple[str, str]] = None
         if (
             moe_method != "bts"
-            and self.config["shared_weights"] in ("task_arithmetic", "ties")
+            and self.config["shared_weights"] in ("task_arithmetic", "ties", "dare_ties")
             and self._base_model_id is not None
         ):
             base_model = self._load_expert(self._base_model_id)
@@ -1972,8 +2185,12 @@ class MoeExperts:
 
         names_per_expert = []
         for expert_idx, expert in enumerate(experts):
-            model = self._load_expert(expert["model_id"])
-            print(f"merging expert : {expert['model_id']}")
+            adapter_id = expert.get("adapter_id")
+            model = self._load_expert(expert["model_id"], adapter_id=adapter_id)
+            if adapter_id:
+                print(f"merging expert : {expert['model_id']} + adapter {adapter_id}")
+            else:
+                print(f"merging expert : {expert['model_id']}")
             self._record_metadata(model)
             if expert_idx == 0:
                 self._model_structure = inspect_model_structure(model)
@@ -2083,11 +2300,14 @@ class MoeExperts:
                 i for i in set(selected) if i is not None and 0 <= i < n_blocks
             )
 
-        # If experts disagree on tie_word_embeddings under shared merging, lm_head != embed_tokens
+        # If experts disagree on tie_word_embeddings under shared merging, or LoRA unties lm_head
         if (
-            moe_method != "bts"
-            and self.config["shared_weights"] != "base"
-            and not self._all_tie_word_embeddings()
+            (
+                moe_method != "bts"
+                and self.config["shared_weights"] != "base"
+                and not self._all_tie_word_embeddings()
+            )
+            or self._lora_untied_embeddings
         ):
             config["tie_word_embeddings"] = False
             if isinstance(config.get("text_config"), dict):
@@ -2106,7 +2326,7 @@ class MoeExperts:
                 "num_experts": len(self.config["experts"]),
                 # Shown by the routing visualizer
                 "expert_names": [
-                    expert.get("expert_name") or expert["model_id"]
+                    expert.get("expert_name") or expert.get("adapter_id") or expert["model_id"]
                     for expert in self.config["experts"]
                 ],
                 "expert_model_ids": [expert["model_id"] for expert in self.config["experts"]],
@@ -2122,6 +2342,12 @@ class MoeExperts:
                 "_name_or_path": "",
             }
         )
+        adapter_ids = [expert.get("adapter_id") for expert in self.config["experts"]]
+        if any(adapter_ids):
+            config["expert_adapter_ids"] = adapter_ids
+            config["expert_adapter_is_local"] = [
+                bool(aid) and os.path.isdir(aid) for aid in adapter_ids
+            ]
         if moe_method != "bts":
             config["shared_weights"] = self.config.get("shared_weights", "average")
             config["router_init"] = self.config.get("router_init", "none")

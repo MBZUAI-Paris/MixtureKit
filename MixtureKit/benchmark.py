@@ -12,6 +12,7 @@ and the models already evaluated there are skipped when the command runs again.
 from __future__ import annotations
 
 import gc
+import inspect as py_inspect
 import json
 import math
 import os
@@ -136,6 +137,7 @@ def count_parameters(model_id: str) -> Tuple[int, int]:
         if ".experts." not in name:
             shared += param.numel()
     del model
+    gc.collect()
 
     method = getattr(config, "moe_method", None)
     if method == "bts":
@@ -197,18 +199,63 @@ def _sync_device(device: str) -> None:
 def _resolve_profile_dtype(dtype: Optional[Any], device: str) -> Any:
     import torch
 
+    device_str = str(device)
     if dtype is None or dtype == "auto":
-        return torch.bfloat16 if device.startswith("cuda") else torch.float32
+        if device_str.startswith("cuda"):
+            try:
+                if torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+                    return torch.float16
+            except Exception:
+                pass
+            return torch.bfloat16
+        return torch.float32
     if isinstance(dtype, torch.dtype):
-        return dtype
-    if isinstance(dtype, str):
-        cleaned = dtype.replace("torch.", "")
+        candidate = dtype
+    elif isinstance(dtype, str):
+        cleaned = dtype.strip().replace("torch.", "")
         candidate = getattr(torch, cleaned, None)
-        if isinstance(candidate, torch.dtype):
-            if candidate == torch.float16 and device == "cpu":
-                return torch.float32
-            return candidate
-    raise ValueError(f"Unsupported dtype for throughput profiling: {dtype!r}")
+        if not isinstance(candidate, torch.dtype):
+            raise ValueError(f"Unsupported dtype for throughput profiling: {dtype!r}")
+    else:
+        raise ValueError(f"Unsupported dtype for throughput profiling: {dtype!r}")
+
+    if candidate == torch.float16 and device_str == "cpu":
+        return torch.float32
+    return candidate
+
+
+def _extract_scalar_token_id(value: Any) -> Optional[int]:
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, int) and not isinstance(item, bool):
+                return int(item)
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    return None
+
+
+def _resolve_pad_token_id(tokenizer: Any, model: Any) -> int:
+    text_cfg = (
+        model.config.get_text_config()
+        if hasattr(model.config, "get_text_config")
+        else model.config
+    )
+    gen_cfg = getattr(model, "generation_config", None)
+    for candidate in (
+        getattr(tokenizer, "pad_token_id", None),
+        getattr(model.config, "pad_token_id", None),
+        getattr(text_cfg, "pad_token_id", None),
+        getattr(gen_cfg, "pad_token_id", None),
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(model.config, "eos_token_id", None),
+        getattr(text_cfg, "eos_token_id", None),
+        getattr(gen_cfg, "eos_token_id", None),
+    ):
+        resolved = _extract_scalar_token_id(candidate)
+        if resolved is not None:
+            return resolved
+    return 0
 
 
 def profile_throughput(
@@ -252,7 +299,7 @@ def profile_throughput(
     from ._streaming import dtype_kwargs
     from .routing import default_device
 
-    resolved_device = device or default_device()
+    resolved_device = str(device if device is not None else default_device())
     resolved_dtype = _resolve_profile_dtype(dtype, resolved_device)
 
     model = None
@@ -279,12 +326,14 @@ def profile_throughput(
         input_ids = encoded["input_ids"]
         attn_mask = encoded.get("attention_mask")
         if input_ids.shape[-1] == 0:
-            fallback_id = (
-                tokenizer.bos_token_id
-                if tokenizer.bos_token_id is not None
-                else (tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0)
-            )
-            input_ids = torch.tensor([[int(fallback_id)]], dtype=torch.long)
+            fallback_id = _extract_scalar_token_id(getattr(tokenizer, "bos_token_id", None))
+            if fallback_id is None:
+                fallback_id = _extract_scalar_token_id(getattr(tokenizer, "eos_token_id", None))
+            if fallback_id is None:
+                fallback_id = 0
+            input_ids = torch.tensor([[fallback_id]], dtype=torch.long)
+            attn_mask = torch.ones_like(input_ids)
+        elif attn_mask is None:
             attn_mask = torch.ones_like(input_ids)
 
         effective_new_tokens = num_tokens
@@ -293,18 +342,15 @@ def profile_throughput(
             max_prompt_len = max(1, max_pos_int - 1)
             if input_ids.shape[-1] > max_prompt_len:
                 input_ids = input_ids[:, :max_prompt_len]
-                if attn_mask is not None:
-                    attn_mask = attn_mask[:, :max_prompt_len]
+                attn_mask = attn_mask[:, :max_prompt_len]
             effective_new_tokens = max(1, min(num_tokens, max_pos_int - int(input_ids.shape[-1])))
 
-        model_device = next(model.parameters()).device
+        first_param = next(model.parameters(), None)
+        model_device = first_param.device if first_param is not None else torch.device(resolved_device)
         input_ids = input_ids.to(model_device)
-        if attn_mask is not None:
-            attn_mask = attn_mask.to(model_device)
+        attn_mask = attn_mask.to(model_device)
 
-        pad_id = tokenizer.pad_token_id
-        if pad_id is None:
-            pad_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+        pad_id = _resolve_pad_token_id(tokenizer, model)
 
         with torch.no_grad():
             # Single warmup forward pass
@@ -315,22 +361,27 @@ def profile_throughput(
             try:
                 gen_kwargs: Dict[str, Any] = {
                     "input_ids": input_ids,
+                    "attention_mask": attn_mask,
                     "max_new_tokens": effective_new_tokens,
                     "min_new_tokens": effective_new_tokens,
                     "do_sample": False,
                     "pad_token_id": pad_id,
                 }
-                if attn_mask is not None:
-                    gen_kwargs["attention_mask"] = attn_mask
                 output_ids = model.generate(**gen_kwargs)
                 generated_tokens = max(1, int(output_ids.shape[-1] - input_ids.shape[-1]))
             except Exception:
-                # Fallback greedy decode loop if model.generate fails on a custom config
+                # Fallback greedy decode loop if model.generate fails on a custom config;
+                # reset timer so failed generate() overhead is not counted in fallback latency.
+                _sync_device(resolved_device)
+                t0 = time.perf_counter()
                 cur_ids = input_ids
+                cur_mask = attn_mask
+                one_col = torch.ones((cur_ids.shape[0], 1), dtype=cur_mask.dtype, device=model_device)
                 for _ in range(effective_new_tokens):
-                    logits = model(input_ids=cur_ids, use_cache=False).logits[:, -1, :]
+                    logits = model(input_ids=cur_ids, attention_mask=cur_mask, use_cache=False).logits[:, -1, :]
                     next_tok = logits.argmax(dim=-1, keepdim=True)
                     cur_ids = torch.cat([cur_ids, next_tok], dim=-1)
+                    cur_mask = torch.cat([cur_mask, one_col], dim=-1)
                 generated_tokens = effective_new_tokens
             _sync_device(resolved_device)
             elapsed_s = max(time.perf_counter() - t0, 1e-9)
@@ -472,6 +523,16 @@ def _validate_config(settings: Dict[str, Any]) -> None:
     if not isinstance(tasks, list) or not tasks or not all(isinstance(t, str) and t.strip() for t in tasks):
         raise ValueError("tasks must be a non-empty list of task names")
 
+    if settings.get("profile_throughput"):
+        tp_prompt = settings.get("throughput_prompt")
+        if not isinstance(tp_prompt, str) or not tp_prompt.strip():
+            raise ValueError("throughput_prompt must be a non-empty string when profile_throughput is True")
+        tp_tokens = settings.get("throughput_tokens")
+        if isinstance(tp_tokens, bool) or not isinstance(tp_tokens, int) or tp_tokens <= 0:
+            raise ValueError(
+                f"throughput_tokens must be a positive integer when profile_throughput is True, got {tp_tokens!r}"
+            )
+
 
 def run(
     config: Dict[str, Any],
@@ -507,9 +568,17 @@ def run(
     results: Dict[str, Any] = {}
     if os.path.exists(results_file):
         with open(results_file, encoding="utf-8") as f:
-            results = json.load(f)
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{results_file}: expected a JSON object of cached benchmark results")
+        results = loaded
 
     want_throughput = bool(settings.get("profile_throughput", False))
+    explicit_dtype = config.get("dtype")
+    tp_params = py_inspect.signature(throughput).parameters
+    tp_accepts_dtype = "dtype" in tp_params or any(
+        p.kind == py_inspect.Parameter.VAR_KEYWORD for p in tp_params.values()
+    )
     score_settings = {key: settings[key] for key in SCORE_SETTINGS}
     for model in settings["models"]:
         done = results.get(model["name"], {})
@@ -530,7 +599,10 @@ def run(
         total = done.get("parameters") if same_context else None
         active = done.get("active_parameters") if same_context else None
         if total is None or active is None:
-            total, active = parameters(model["model_id"])
+            try:
+                total, active = parameters(model["model_id"])
+            finally:
+                _clear_memory()
 
         merged_tasks = dict(done_tasks) if same_context else {}
         if missing_tasks:
@@ -549,13 +621,15 @@ def run(
         tp_result = existing_tp
         if need_throughput:
             print(f"{model['name']}: profiling throughput on {model['model_id']}")
+            tp_kwargs: Dict[str, Any] = {
+                "prompt": settings["throughput_prompt"],
+                "num_tokens": settings["throughput_tokens"],
+                "device": settings["device"],
+            }
+            if tp_accepts_dtype and explicit_dtype is not None:
+                tp_kwargs["dtype"] = explicit_dtype
             try:
-                tp_result = throughput(
-                    model["model_id"],
-                    prompt=settings["throughput_prompt"],
-                    num_tokens=settings["throughput_tokens"],
-                    device=settings["device"],
-                )
+                tp_result = throughput(model["model_id"], **tp_kwargs)
             finally:
                 _clear_memory()
 

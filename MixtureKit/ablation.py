@@ -37,6 +37,7 @@ from .calibrate import calibrate_routers
 from .inspect import _human_bytes, _human_params, inspect_checkpoint
 from .MoeExperts import _BUILD_DTYPE_MAP, _VALID_METHODS, build_moe
 from .routing import RoutingTrace, default_device, load_model, trace_routing
+from .upcycle import upcycle_dense_to_moe
 
 _VALID_CALIBRATION_METHODS = ("ridge", "prototype")
 _PREFERRED_BTX_LAYERS = (
@@ -49,6 +50,7 @@ _PREFERRED_BTX_LAYERS = (
 _ABLATION_ONLY_VARIANT_KEYS = frozenset(
     {
         "name",
+        "upcycle",
         "calibrate",
         "calibration_data",
         "ridge_alpha",
@@ -59,6 +61,18 @@ _ABLATION_ONLY_VARIANT_KEYS = frozenset(
         "streaming",
         "dead_threshold",
     }
+)
+_UPCYCLE_PASS_THROUGH_KEYS = (
+    "num_splits",
+    "num_experts_per_tok",
+    "split_strategy",
+    "shared_expert_splits",
+    "router_init",
+    "router_seed",
+    "alpha",
+    "router_z_loss_coef",
+    "router_bias_update_speed",
+    "max_shard_size",
 )
 _SANITIZE_RE = re.compile(r"[^A-Za-z0-9_]+")
 
@@ -94,7 +108,13 @@ def _sync_device(device: str) -> None:
 
 
 def _md_cell(text: Any) -> str:
-    return str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    return (
+        str(text)
+        .replace("|", "\\|")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+    )
 
 
 def _resolve_dtype_name_and_torch(dtype_value: Any) -> Tuple[str, torch.dtype]:
@@ -144,21 +164,67 @@ def _load_ablation_config(
     raise ValueError("config_or_path must be a YAML file path or a dict")
 
 
-def _validate_experts(experts: Any) -> List[Dict[str, Any]]:
+def _non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _expert_source_model_id(
+    entry: Mapping[str, Any],
+    default_base_model: Optional[str] = None,
+) -> Optional[str]:
+    """Returns the base/full model path for an expert (supporting LoRA adapter_id + base_model)."""
+    for candidate in (entry.get("model_id"), entry.get("base_model"), default_base_model):
+        if _non_empty_str(candidate):
+            return str(candidate).strip()
+    return None
+
+
+def _validate_experts(
+    experts: Any,
+    *,
+    base_model: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     if not isinstance(experts, (list, tuple)) or not experts:
         raise ValueError("config['experts'] must be a non-empty list of expert dicts")
     result: List[Dict[str, Any]] = []
     for idx, entry in enumerate(experts):
-        if (
-            not isinstance(entry, Mapping)
-            or not isinstance(entry.get("model_id"), str)
-            or not entry["model_id"].strip()
-        ):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"config['experts'][{idx}] must be a mapping")
+        has_model_id = _non_empty_str(entry.get("model_id"))
+        has_base = _non_empty_str(entry.get("base_model")) or _non_empty_str(base_model)
+        if not has_model_id and not has_base:
             raise ValueError(
-                f"config['experts'][{idx}] must be a dict with a non-empty string 'model_id'"
+                f"config['experts'][{idx}] must be a dict with a non-empty string 'model_id' "
+                "or specify/inherit a non-empty 'base_model'"
             )
         result.append(copy.deepcopy(dict(entry)))
     return result
+
+
+def _is_upcycle_variant(variant: Mapping[str, Any]) -> bool:
+    flag = variant.get("upcycle")
+    if flag is not None and not isinstance(flag, bool):
+        raise ValueError(
+            f"Variant {variant.get('name')!r}: 'upcycle' must be a boolean, got {flag!r}"
+        )
+    return bool(flag) or variant.get("moe_method") == "upcycle"
+
+
+def _validate_dead_threshold(value: Any, label: str = "dead_threshold") -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not (0.0 <= float(value) <= 1.0)
+    ):
+        raise ValueError(f"{label} must be a finite number in [0.0, 1.0], got {value!r}")
+    return float(value)
+
+
+def _validate_positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    return value
 
 
 def _resolve_prompts(config: Mapping[str, Any], experts: Sequence[Mapping[str, Any]]) -> List[str]:
@@ -535,6 +601,13 @@ def format_ablation_markdown(
         cfg_parts: List[str] = []
         if item.get("shared_weights"):
             cfg_parts.append(str(item["shared_weights"]))
+        elif item.get("split_strategy"):
+            num_splits = item.get("num_splits") or item.get("num_experts")
+            top_k = item.get("num_experts_per_tok")
+            if num_splits and top_k:
+                cfg_parts.append(f"{item['split_strategy']} ({num_splits}x{top_k})")
+            else:
+                cfg_parts.append(str(item["split_strategy"]))
         if item.get("calibrate"):
             cfg_parts.append(f"cal:{item['calibrate']}")
         elif item.get("router_init"):
@@ -574,9 +647,9 @@ def format_ablation_markdown(
     if num_prompts:
         meta_parts.append(f"{num_prompts} prompt{'s' if num_prompts != 1 else ''}")
     if device:
-        meta_parts.append(f"device: {device}")
+        meta_parts.append(f"device: {_md_cell(device)}")
     if dtype:
-        meta_parts.append(f"dtype: {dtype}")
+        meta_parts.append(f"dtype: {_md_cell(dtype)}")
     footer_prefix = f"Profiled across {', '.join(meta_parts)}. " if meta_parts else ""
     lines.append("")
     lines.append(
@@ -663,7 +736,19 @@ def run_ablation(
         ``{"output_dir", "variants", "markdown", "json_path", "csv_path", "md_path"}``.
     """
     config = _load_ablation_config(config_or_path)
-    experts = _validate_experts(config.get("experts"))
+    top_base_model = config.get("base_model")
+    if top_base_model is not None and not _non_empty_str(top_base_model):
+        raise ValueError(f"config['base_model'] must be a non-empty string, got {top_base_model!r}")
+
+    raw_variants = config.get("variants")
+    raw_experts = config.get("experts")
+    if raw_experts is not None:
+        experts = _validate_experts(raw_experts, base_model=top_base_model)
+    elif raw_variants is not None:
+        experts = []
+    else:
+        experts = _validate_experts(raw_experts, base_model=top_base_model)
+
     prompts = _resolve_prompts(config, experts)
 
     explicit_dtype = config.get("dtype") is not None
@@ -675,15 +760,20 @@ def run_ablation(
     resolved_device = device or config.get("device") or default_device()
     global_force = bool(config.get("force", False))
     global_streaming = config.get("streaming")
-    default_dead_threshold = float(config.get("dead_threshold", 0.01))
-    if not math.isfinite(default_dead_threshold) or default_dead_threshold < 0:
-        raise ValueError(f"dead_threshold must be a non-negative finite number, got {default_dead_threshold!r}")
+    default_dead_threshold = _validate_dead_threshold(config.get("dead_threshold", 0.01))
+    default_eval_max_len = config.get("eval_max_length")
+    if default_eval_max_len is not None:
+        default_eval_max_len = _validate_positive_int(default_eval_max_len, "eval_max_length")
 
     # Inspect expert 0's skeleton lazily (zero weight reads) to resolve BTX projection names
-    expert_projs = _inspect_expert_projections(experts[0]["model_id"])
+    proj_source = (
+        _expert_source_model_id(experts[0], top_base_model)
+        if experts
+        else (top_base_model if _non_empty_str(top_base_model) else None)
+    )
+    expert_projs = _inspect_expert_projections(proj_source) if proj_source else []
     default_btx_layers = _default_btx_router_layers(expert_projs)
 
-    raw_variants = config.get("variants")
     if raw_variants is None:
         variants_cfg = default_variants(len(experts), btx_router_layers=default_btx_layers)
     else:
@@ -703,25 +793,112 @@ def run_ablation(
             raise ValueError(f"Duplicate variant name {name!r}")
         seen_names.add(name)
 
-        moe_method = variant.get("moe_method")
-        if moe_method not in _VALID_METHODS:
-            raise ValueError(
-                f"variants[{idx}] ({name!r}): invalid moe_method {moe_method!r}; "
-                f"must be one of {', '.join(_VALID_METHODS)}"
-            )
-        cal_method, cal_alpha, cal_data = _parse_calibration_spec(variant)
+        is_upcycle = _is_upcycle_variant(variant)
         v_dtype_explicit = variant.get("dtype") is not None or explicit_dtype
         v_dtype_name, v_build_dtype = _resolve_dtype_name_and_torch(
             variant.get("dtype", dtype_name)
         )
-        v_experts = _validate_experts(variant["experts"]) if "experts" in variant else copy.deepcopy(experts)
+        cal_method, cal_alpha, cal_data = _parse_calibration_spec(variant)
+        cal_max_length = _validate_positive_int(
+            variant.get("max_length", 512), f"variants[{idx}]['max_length']"
+        )
+        raw_eval_max_len = variant.get("eval_max_length", default_eval_max_len)
+        eval_max_length = (
+            _validate_positive_int(raw_eval_max_len, f"variants[{idx}]['eval_max_length']")
+            if raw_eval_max_len is not None
+            else None
+        )
+        v_dead_threshold = _validate_dead_threshold(
+            variant.get("dead_threshold", default_dead_threshold),
+            f"variants[{idx}]['dead_threshold']",
+        )
         model_type = _make_model_type(name, variant.get("model_type"), used_model_types)
+
+        if is_upcycle:
+            raw_method = variant.get("moe_method")
+            if raw_method not in (None, "upcycle", "traditional"):
+                raise ValueError(
+                    f"variants[{idx}] ({name!r}): upcycle variant cannot use moe_method={raw_method!r}; "
+                    "omit moe_method or set moe_method='upcycle'"
+                )
+            src_model_id = (
+                variant.get("model_id")
+                or config.get("model_id")
+                or top_base_model
+                or (_expert_source_model_id(experts[0], top_base_model) if experts else None)
+            )
+            if not _non_empty_str(src_model_id):
+                raise ValueError(
+                    f"variants[{idx}] ({name!r}): upcycle variant requires a non-empty string 'model_id'"
+                )
+            upcycle_kwargs: Dict[str, Any] = {}
+            for key in _UPCYCLE_PASS_THROUGH_KEYS:
+                if key in variant and variant[key] is not None:
+                    upcycle_kwargs[key] = copy.deepcopy(variant[key])
+            if (
+                "shared_expert_splits" not in upcycle_kwargs
+                and isinstance(variant.get("shared_expert"), bool)
+            ):
+                upcycle_kwargs["shared_expert_splits"] = 1 if variant["shared_expert"] else 0
+            if "num_splits" in upcycle_kwargs and "num_experts_per_tok" not in upcycle_kwargs:
+                raw_splits = upcycle_kwargs["num_splits"]
+                if isinstance(raw_splits, int) and not isinstance(raw_splits, bool) and raw_splits >= 1:
+                    upcycle_kwargs["num_experts_per_tok"] = min(2, raw_splits)
+
+            prepared_variants.append(
+                {
+                    "name": name,
+                    "moe_method": "upcycle",
+                    "is_upcycle": True,
+                    "model_type": model_type,
+                    "upcycle_model_id": str(src_model_id).strip(),
+                    "upcycle_kwargs": upcycle_kwargs,
+                    "build_cfg": {},
+                    "experts": [],
+                    "dtype_name": v_dtype_name,
+                    "build_dtype": v_build_dtype,
+                    "explicit_dtype": v_dtype_explicit,
+                    "streaming": variant.get("streaming", global_streaming),
+                    "force": bool(variant.get("force", global_force)),
+                    "calibrate_method": cal_method,
+                    "ridge_alpha": cal_alpha,
+                    "calibration_data": cal_data,
+                    "cal_max_length": cal_max_length,
+                    "eval_max_length": eval_max_length,
+                    "dead_threshold": v_dead_threshold,
+                }
+            )
+            continue
+
+        moe_method = variant.get("moe_method")
+        if moe_method not in _VALID_METHODS:
+            raise ValueError(
+                f"variants[{idx}] ({name!r}): invalid moe_method {moe_method!r}; "
+                f"must be one of {', '.join(_VALID_METHODS)}, upcycle"
+            )
+
+        v_base_model = variant.get("base_model", top_base_model)
+        if v_base_model is not None and not _non_empty_str(v_base_model):
+            raise ValueError(
+                f"variants[{idx}] ({name!r}): base_model must be a non-empty string, got {v_base_model!r}"
+            )
+        if "experts" in variant:
+            v_experts = _validate_experts(variant["experts"], base_model=v_base_model)
+        else:
+            if not experts:
+                raise ValueError(
+                    f"variants[{idx}] ({name!r}): non-upcycle variant requires 'experts' "
+                    "(either at top level or on the variant)"
+                )
+            v_experts = copy.deepcopy(experts)
 
         build_cfg: Dict[str, Any] = {
             "moe_method": moe_method,
             "model_type": model_type,
             "experts": v_experts,
         }
+        if v_base_model is not None:
+            build_cfg["base_model"] = str(v_base_model).strip()
         for key, value in variant.items():
             if key in _ABLATION_ONLY_VARIANT_KEYS or key in ("experts", "model_type", "moe_method"):
                 continue
@@ -730,16 +907,25 @@ def run_ablation(
         if moe_method in ("traditional", "btx"):
             build_cfg.setdefault("num_experts_per_tok", min(2, len(v_experts)))
         if moe_method == "btx":
+            v_projs = expert_projs
+            if not v_projs:
+                v_proj_src = _expert_source_model_id(v_experts[0], v_base_model)
+                v_projs = _inspect_expert_projections(v_proj_src) if v_proj_src else []
+            v_default_btx = _default_btx_router_layers(v_projs)
             raw_rl = build_cfg.get("router_layers")
             if raw_rl is None:
-                build_cfg["router_layers"] = list(default_btx_layers)
+                build_cfg["router_layers"] = list(v_default_btx)
             elif isinstance(raw_rl, (list, tuple)) and all(isinstance(x, str) for x in raw_rl):
-                build_cfg["router_layers"] = _normalize_router_layers(raw_rl, expert_projs)
+                build_cfg["router_layers"] = _normalize_router_layers(raw_rl, v_projs)
 
         prepared_variants.append(
             {
                 "name": name,
                 "moe_method": moe_method,
+                "is_upcycle": False,
+                "model_type": model_type,
+                "upcycle_model_id": None,
+                "upcycle_kwargs": {},
                 "build_cfg": build_cfg,
                 "experts": v_experts,
                 "dtype_name": v_dtype_name,
@@ -750,9 +936,9 @@ def run_ablation(
                 "calibrate_method": cal_method,
                 "ridge_alpha": cal_alpha,
                 "calibration_data": cal_data,
-                "cal_max_length": int(variant.get("max_length", 512)),
-                "eval_max_length": variant.get("eval_max_length", config.get("eval_max_length")),
-                "dead_threshold": float(variant.get("dead_threshold", default_dead_threshold)),
+                "cal_max_length": cal_max_length,
+                "eval_max_length": eval_max_length,
+                "dead_threshold": v_dead_threshold,
             }
         )
 
@@ -766,16 +952,26 @@ def run_ablation(
         already_built = _is_checkpoint_built(variant_dir)
         reused_checkpoint = already_built and not spec["force"]
 
-        # 1. Build variant checkpoint (skipping rebuild if already present unless force=True)
+        # 1. Build or upcycle variant checkpoint (skipping rebuild if already present unless force=True)
         if not reused_checkpoint:
             if os.path.isdir(variant_dir):
                 shutil.rmtree(variant_dir)
-            build_moe(
-                spec["build_cfg"],
-                torch_dtype=spec["build_dtype"],
-                streaming=spec["streaming"],
-                output_dir=variant_dir,
-            )
+            if spec["is_upcycle"]:
+                upcycle_dense_to_moe(
+                    spec["upcycle_model_id"],
+                    spec["model_type"],
+                    torch_dtype=spec["build_dtype"],
+                    output_dir=variant_dir,
+                    **spec["upcycle_kwargs"],
+                )
+            else:
+                build_moe(
+                    spec["build_cfg"],
+                    torch_dtype=spec["build_dtype"],
+                    streaming=spec["streaming"],
+                    output_dir=variant_dir,
+                )
+            _clear_memory()
 
         # 2. Optional closed-form router calibration
         cal_method = spec["calibrate_method"]
@@ -805,6 +1001,7 @@ def run_ablation(
                     max_length=spec["cal_max_length"],
                     dtype=cal_exec_dtype,
                 )
+                _clear_memory()
 
         # 3. Checkpoint metadata inspection (zero tensor reads)
         ckpt_info = inspect_checkpoint(variant_dir)
@@ -831,7 +1028,8 @@ def run_ablation(
             "shared_weights": ckpt_info.get("shared_weights")
             or spec["build_cfg"].get("shared_weights"),
             "router_init": ckpt_info.get("router_init")
-            or spec["build_cfg"].get("router_init"),
+            or spec["build_cfg"].get("router_init")
+            or spec["upcycle_kwargs"].get("router_init"),
             "calibrate": cal_method,
             "calibration": cal_summary,
             "num_experts": ckpt_info.get("num_experts"),
@@ -843,6 +1041,9 @@ def run_ablation(
             "export_target": ckpt_info["export_target"],
             **profile,
         }
+        if spec["is_upcycle"]:
+            record["split_strategy"] = spec["upcycle_kwargs"].get("split_strategy", "importance")
+            record["num_splits"] = ckpt_info.get("num_experts")
         variant_results.append(record)
 
     # 5. Write ablation.json, ablation.csv, and ablation.md
@@ -856,15 +1057,23 @@ def run_ablation(
     csv_path = os.path.join(resolved_output_dir, "ablation.csv")
     md_path = os.path.join(resolved_output_dir, "ablation.md")
 
+    serialized_experts: List[Dict[str, Any]] = []
+    for e in experts:
+        entry_rec: Dict[str, Any] = {"expert_name": e.get("expert_name")}
+        if e.get("model_id") is not None:
+            entry_rec["model_id"] = e["model_id"]
+        if e.get("adapter_id") is not None:
+            entry_rec["adapter_id"] = e["adapter_id"]
+        if e.get("base_model") is not None:
+            entry_rec["base_model"] = e["base_model"]
+        serialized_experts.append(entry_rec)
+
     payload = {
         "output_dir": resolved_output_dir,
         "device": resolved_device,
         "dtype": dtype_name,
         "prompts": list(prompts),
-        "experts": [
-            {"expert_name": e.get("expert_name"), "model_id": e["model_id"]}
-            for e in experts
-        ],
+        "experts": serialized_experts,
         "variants": variant_results,
     }
     with open(json_path, "w", encoding="utf-8") as f:

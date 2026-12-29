@@ -212,8 +212,17 @@ def analyze_experts(
     finally:
         del model
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if (
+                getattr(torch, "mps", None) is not None
+                and getattr(torch.backends, "mps", None) is not None
+                and torch.backends.mps.is_available()
+            ):
+                torch.mps.empty_cache()
+        except Exception:
+            pass
 
     avg_load = torch.stack(prompt_loads, dim=0).mean(dim=0).tolist()
     expert_load = {name: float(val) for name, val in zip(experts, avg_load)}
@@ -263,7 +272,10 @@ def _is_router_tensor_to_slice(
         return False
 
     if key.endswith(".e_score_correction_bias"):
-        return True
+        prefix = key.rsplit(".e_score_correction_bias", 1)[0]
+        if routed_prefixes:
+            return prefix in routed_prefixes
+        return moe_method == "btx" or prefix.endswith(".mlp")
 
     if key.endswith(".gate.weight") or key.endswith(".gate.bias"):
         prefix = key.rsplit(".gate.", 1)[0]
@@ -402,7 +414,11 @@ def prune_experts(
         raise ValueError(f"{output_dir} exists and is not a directory")
     real_model = os.path.realpath(model_dir)
     real_out = os.path.realpath(output_dir)
-    if real_out == real_model or os.path.commonpath([real_out, real_model]) == real_out:
+    try:
+        is_ancestor = os.path.commonpath([real_out, real_model]) == real_out
+    except ValueError:
+        is_ancestor = False
+    if real_out == real_model or is_ancestor:
         raise ValueError(
             f"output_dir ({output_dir}) must be a different directory from model_dir ({model_dir})"
         )
@@ -464,10 +480,11 @@ def prune_experts(
     new_config = copy.deepcopy(config)
     new_config["num_experts"] = new_num_experts
     new_config["num_experts_per_tok"] = new_top_k
-    if "expert_names" in new_config:
-        new_config["expert_names"] = _slice_if_matching_length(
-            new_config["expert_names"], old_num_experts, kept_indices
-        )
+    if (
+        isinstance(new_config.get("expert_names"), list)
+        and len(new_config["expert_names"]) == old_num_experts
+    ):
+        new_config["expert_names"] = [new_config["expert_names"][i] for i in kept_indices]
     else:
         new_config["expert_names"] = kept_experts
     if "expert_model_ids" in new_config:
@@ -498,6 +515,10 @@ def prune_experts(
                 updated_mk_config["expert_weights"] = _slice_if_matching_length(
                     updated_mk_config["expert_weights"], old_num_experts, kept_indices
                 )
+            if "num_experts" in updated_mk_config:
+                updated_mk_config["num_experts"] = new_num_experts
+            if "num_splits" in updated_mk_config:
+                updated_mk_config["num_splits"] = new_num_experts
             if "num_experts_per_tok" in updated_mk_config:
                 updated_mk_config["num_experts_per_tok"] = new_top_k
 

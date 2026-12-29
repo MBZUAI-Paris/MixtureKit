@@ -223,8 +223,8 @@ def _render_sglang_script(
 
 def _render_fastapi_server(info: Dict[str, Any], *, port: int) -> str:
     """Render a self-contained OpenAI-compatible FastAPI server with live `/v1/routing`."""
-    default_model_lit = json.dumps(info["model_dir"])
-    default_kind_lit = json.dumps(info["model_kind"])
+    default_model_lit = json.dumps(info["model_dir"], ensure_ascii=True)
+    default_kind_lit = json.dumps(info["model_kind"], ensure_ascii=True)
     default_trc_lit = "True" if info["needs_trust_remote_code"] else "False"
 
     return f'''#!/usr/bin/env python3
@@ -276,9 +276,32 @@ _STATE: Dict[str, Any] = {{
 }}
 
 
+_DTYPE_MAP: Dict[str, torch.dtype] = {{
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}}
+
+
 def _pick_device(requested: Optional[str] = None) -> str:
     if requested:
-        return requested
+        cleaned = requested.strip().lower()
+        if cleaned and cleaned != "auto":
+            if cleaned.startswith("cuda") and not torch.cuda.is_available():
+                raise ValueError(
+                    f"Requested device {{requested!r}}, but CUDA is not available on this host"
+                )
+            if cleaned.startswith("mps") and not (
+                getattr(torch.backends, "mps", None) is not None
+                and torch.backends.mps.is_available()
+            ):
+                raise ValueError(
+                    f"Requested device {{requested!r}}, but MPS is not available on this host"
+                )
+            return cleaned
     if torch.cuda.is_available():
         return "cuda"
     if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
@@ -288,8 +311,23 @@ def _pick_device(requested: Optional[str] = None) -> str:
 
 def _pick_dtype(device: str, requested: Optional[str] = None) -> torch.dtype:
     if requested:
-        return getattr(torch, requested)
-    return torch.bfloat16 if device == "cuda" else torch.float32
+        cleaned = requested.strip().removeprefix("torch.").lower()
+        if cleaned not in _DTYPE_MAP:
+            raise ValueError(
+                f"Invalid dtype {{requested!r}}: expected one of bfloat16, float16, float32"
+            )
+        return _DTYPE_MAP[cleaned]
+    return torch.bfloat16 if device.startswith("cuda") else torch.float32
+
+
+def _model_device(model: Any) -> torch.device:
+    dev = getattr(model, "device", None)
+    if isinstance(dev, torch.device) and dev.type != "meta":
+        return dev
+    param = next(model.parameters(), None)
+    if param is not None and param.device.type != "meta":
+        return param.device
+    return torch.device(_pick_device(_STATE["device"]))
 
 
 def _load_model() -> None:
@@ -314,6 +352,7 @@ def _load_model() -> None:
     _STATE["model"] = model
     _STATE["tokenizer"] = tokenizer
     _STATE["device"] = device
+    _STATE["dtype"] = str(dtype).removeprefix("torch.")
 
 
 def _ensure_loaded():
@@ -370,7 +409,9 @@ def _trace_native_moe_routing(
         enc_kwargs["truncation"] = True
         enc_kwargs["max_length"] = max_length
     encoded = tokenizer(text, **enc_kwargs)
-    input_ids = encoded["input_ids"].to(model.device)
+    input_ids = encoded["input_ids"].to(_model_device(model))
+    if input_ids.numel() == 0:
+        raise ValueError("Input text tokenized to 0 tokens")
     token_ids = input_ids[0].tolist()
     tokens = [tokenizer.decode([tid], skip_special_tokens=False) for tid in token_ids]
 
@@ -529,8 +570,10 @@ def chat_completions(request: ChatCompletionRequest) -> Dict[str, Any]:
     prompt = _format_messages(
         tokenizer, [{{"role": m.role, "content": m.content}} for m in request.messages]
     )
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+    inputs = tokenizer(prompt, return_tensors="pt").to(_model_device(model))
     prompt_tokens = int(inputs["input_ids"].shape[-1])
+    if prompt_tokens == 0:
+        raise HTTPException(status_code=400, detail="Formatted prompt tokenized to 0 tokens")
 
     gen_kwargs: Dict[str, Any] = {{
         "max_new_tokens": request.max_tokens,
@@ -618,14 +661,23 @@ def main() -> None:
     )
     args = parser.parse_args()
     _STATE["model_dir"] = args.model
-    _STATE["device"] = args.device
-    _STATE["dtype"] = args.dtype
+    if args.device is not None:
+        _STATE["device"] = args.device
+    if args.dtype is not None:
+        _STATE["dtype"] = args.dtype
     uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
     main()
 '''
+
+
+def _md_code_cell(text: Any) -> str:
+    cleaned = str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    if "`" in cleaned:
+        return f"`` {cleaned} ``"
+    return f"`{cleaned}`"
 
 
 def _render_readme(
@@ -653,12 +705,12 @@ def _render_readme(
         "",
         "| Field | Value |",
         "| --- | --- |",
-        f"| Model directory | `{model_dir}` |",
-        f"| Model kind | `{model_kind}` |",
-        f"| Architectures | `{arch_str}` |",
-        f"| Base model class | `{base_cls}` |",
+        f"| Model directory | {_md_code_cell(model_dir)} |",
+        f"| Model kind | {_md_code_cell(model_kind)} |",
+        f"| Architectures | {_md_code_cell(arch_str)} |",
+        f"| Base model class | {_md_code_cell(base_cls)} |",
         f"| Experts | `{num_experts}` (top-`{top_k}` per token) |",
-        f"| Native export target | `{export_str}` |",
+        f"| Native export target | {_md_code_cell(export_str)} |",
         f"| Requires `trust_remote_code` | {trc_str} |",
         f"| Default port / TP | `{port}` / `TP={tensor_parallel_size}` |",
         "",
@@ -800,6 +852,10 @@ def generate_serving_bundle(
         `{"output_dir", "model_kind", "export_target", "files_written"}` where
         `files_written` lists the filenames written inside `output_dir`.
     """
+    if not isinstance(output_dir, str) or not output_dir.strip():
+        raise ValueError(f"output_dir must be a non-empty string, got {output_dir!r}")
+    if os.path.exists(output_dir) and not os.path.isdir(output_dir):
+        raise ValueError(f"{output_dir} exists and is not a directory")
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise ValueError(f"port must be an integer between 1 and 65535, got {port!r}")
     if (

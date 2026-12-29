@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import struct
+from typing import Optional
 
 import torch
 import transformers
@@ -17,6 +18,8 @@ from huggingface_hub import hf_hub_download, snapshot_download
 from huggingface_hub.utils import EntryNotFoundError
 from safetensors import safe_open
 from transformers import AutoConfig, GenerationConfig
+
+from ._lora import LoraAdapter
 
 _TO_SAFETENSORS = {
     torch.float64: "F64",
@@ -189,7 +192,7 @@ def inspect_model_structure(model):
 class ExpertCheckpoint:
     MAX_OPEN_HANDLES = 4
 
-    def __init__(self, model_id, model_cls, torch_dtype):
+    def __init__(self, model_id, model_cls, torch_dtype, adapter_id: Optional[str] = None):
         """
         A lazy, read-only view of the weights of an expert, keyed by the
         parameter names of the model (as in `model.state_dict()`).
@@ -202,6 +205,9 @@ class ExpertCheckpoint:
             The class used to load the expert.
         torch_dtype: torch.dtype
             The datatype of the floating point weights.
+        adapter_id: str, optional
+            Optional PEFT LoRA adapter (local directory or HF Hub ID) whose
+            deltas are applied lazily on every `tensor()` read.
 
         Raises
         ------
@@ -209,10 +215,14 @@ class ExpertCheckpoint:
             When the safetensors files do not match the model parameters.
         """
         self.model_id = model_id
+        self.adapter_id = adapter_id
         self.torch_dtype = torch_dtype
         self._handles = OrderedDict()
         self._shapes = {}
         self._stored_dtypes = {}
+        self._owners = {}
+        self.lora_unties_embeddings = False
+        self._lora = LoraAdapter(adapter_id) if adapter_id is not None else None
 
         try:
             # Same configuration class as from_pretrained, e.g. the text config of a
@@ -223,9 +233,11 @@ class ExpertCheckpoint:
             else:
                 config = config_cls.from_pretrained(model_id)
         except Exception as error:
+            self.close()
             raise NotStreamable(f"cannot load the model config: {error}") from error
 
         if _has_quantization_config(config):
+            self.close()
             raise NotStreamable(
                 f"{model_id} is a quantized checkpoint (quantization_config is set); "
                 "streaming cannot dequantize weights"
@@ -234,9 +246,11 @@ class ExpertCheckpoint:
         try:
             model = _instantiate_on_meta(model_cls, config, torch_dtype)
         except Exception as error:
+            self.close()
             raise NotStreamable(f"cannot build the model skeleton: {error}") from error
 
         if getattr(model, "_keep_in_fp32_modules", None):
+            self.close()
             raise NotStreamable(f"{type(model).__name__} keeps modules in float32")
 
         self.model_class_name = type(model).__name__
@@ -272,6 +286,7 @@ class ExpertCheckpoint:
             # A tied copy always takes the values of the owner of the shared parameter,
             # as the loaded model does, even when the checkpoint also stores the copy
             self._sources = {}
+            self._owners = {}
             self.aliases = set()
             for name, tensor in expected.items():
                 group = owners[id(tensor)]
@@ -281,6 +296,7 @@ class ExpertCheckpoint:
                 if owner is None:
                     raise NotStreamable(f"'{name}' is not stored in {model_id}")
                 self._sources[name] = stored[owner]
+                self._owners[name] = owner
                 if name != owner:
                     self.aliases.add(name)
 
@@ -300,6 +316,10 @@ class ExpertCheckpoint:
                     )
                 self._shapes[name] = shape
                 self._stored_dtypes[name] = _FROM_SAFETENSORS[stored_dtype]
+            if self._lora is not None:
+                self.lora_unties_embeddings = any(
+                    self._lora.has_delta(alias) for alias in self.aliases
+                )
         finally:
             # Release all shard file descriptors after metadata inspection
             self.close()
@@ -338,6 +358,8 @@ class ExpertCheckpoint:
     def close(self):
         """Releases all open safetensors shard handles and mmap regions."""
         self._handles.clear()
+        if self._lora is not None:
+            self._lora.close()
 
     def __enter__(self):
         return self
@@ -464,6 +486,13 @@ class ExpertCheckpoint:
         tensor = self._handle(file).get_tensor(key)
         if tensor.is_floating_point():
             tensor = tensor.to(self.torch_dtype)
+        if self._lora is not None:
+            if self._lora.has_delta(name):
+                tensor = self._lora.apply_delta(name, tensor)
+            elif name in self.aliases:
+                owner = self._owners[name]
+                if self._lora.has_delta(owner):
+                    tensor = self._lora.apply_delta(owner, tensor)
         return tensor
 
 

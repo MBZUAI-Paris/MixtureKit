@@ -36,6 +36,46 @@ from .routing import default_device
 
 _VALID_CALIBRATION_METHODS = ("ridge", "prototype")
 _SUPPORTED_MOE_METHODS = ("traditional", "btx")
+_DTYPE_ALIASES = {
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+
+def _clear_memory() -> None:
+    gc.collect()
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if (
+            getattr(torch, "mps", None) is not None
+            and getattr(torch.backends, "mps", None) is not None
+            and torch.backends.mps.is_available()
+        ):
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+def _resolve_exec_dtype(dtype: Optional[Union[torch.dtype, str]], device: str) -> torch.dtype:
+    if dtype is None:
+        return torch.bfloat16 if str(device).startswith("cuda") else torch.float32
+    if isinstance(dtype, torch.dtype):
+        if not dtype.is_floating_point:
+            raise ValueError(f"dtype must be a floating-point torch.dtype, got {dtype!r}")
+        return dtype
+    if isinstance(dtype, str):
+        cleaned = dtype.strip().removeprefix("torch.").lower()
+        if cleaned in _DTYPE_ALIASES:
+            return _DTYPE_ALIASES[cleaned]
+    raise ValueError(
+        f"Invalid dtype {dtype!r}: must be a floating-point torch.dtype or one of "
+        "bfloat16, float16, float32"
+    )
 
 
 def _expert_names_from_config(config: Mapping[str, Any]) -> List[str]:
@@ -279,7 +319,9 @@ def _fit_gate_weights(
         one_hot = F.one_hot(y, num_classes=num_experts).to(dtype=torch.float64)
         targets = one_hot - (1.0 / num_experts)
 
-        if n_samples < dim and ridge_alpha > 0.0:
+        if ridge_alpha == 0.0:
+            w_t = torch.linalg.lstsq(x64, targets).solution
+        elif n_samples < dim:
             gram = x64 @ x64.T
             gram.diagonal().add_(ridge_alpha)
             try:
@@ -292,8 +334,7 @@ def _fit_gate_weights(
                 w_t = x64.T @ dual
         else:
             xtx = x64.T @ x64
-            if ridge_alpha > 0.0:
-                xtx.diagonal().add_(ridge_alpha)
+            xtx.diagonal().add_(ridge_alpha)
             xty = x64.T @ targets
             try:
                 w_t = torch.linalg.solve(xtx, xty)
@@ -397,7 +438,7 @@ def calibrate_routers(
     output_dir: Optional[str] = None,
     device: Optional[str] = None,
     max_length: int = 512,
-    dtype: Optional[torch.dtype] = None,
+    dtype: Optional[Union[torch.dtype, str]] = None,
 ) -> Dict[str, Any]:
     """
     Calibrates all router gate weights of a MixtureKit MoE checkpoint using a single
@@ -490,49 +531,68 @@ def calibrate_routers(
             raise ValueError(f"{output_dir} exists and is not a directory")
         real_model = os.path.realpath(model_dir)
         real_out = os.path.realpath(output_dir)
-        if os.path.commonpath([real_out, real_model]) == real_out:
+        try:
+            is_ancestor = os.path.commonpath([real_out, real_model]) == real_out
+        except ValueError:
+            is_ancestor = False
+        if is_ancestor:
             raise ValueError(
                 f"output_dir ({output_dir}) cannot be an ancestor of model_dir ({model_dir})"
             )
 
     resolved_device = device or default_device()
-    resolved_dtype = dtype if dtype is not None else (
-        torch.bfloat16 if resolved_device == "cuda" else torch.float32
-    )
+    resolved_dtype = _resolve_exec_dtype(dtype, resolved_device)
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_dir,
-        trust_remote_code=True,
-        **dtype_kwargs(resolved_dtype),
-    )
-    model = model.to(resolved_device).eval()
-
-    text_cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
-    max_pos = getattr(text_cfg, "max_position_embeddings", None) or getattr(text_cfg, "n_positions", None)
-    effective_max_length = min(max_length, int(max_pos)) if max_pos is not None else max_length
-
-    module_names = {id(mod): name for name, mod in model.named_modules()}
-    routed_modules = [
-        mod
-        for mod in (
-            model.__dict__.get("_routed_modules")
-            or [m for m in model.modules() if hasattr(m, "gate") and hasattr(m, "experts")]
-        )
-        if isinstance(getattr(mod, "gate", None), nn.Linear)
-    ]
-    if not routed_modules:
-        del model
-        gc.collect()
-        raise ValueError(f"No routed MoE modules with nn.Linear '.gate' found in {model_dir}")
-
+    model = None
     gate_keys: List[str] = []
     captured: Dict[str, List[torch.Tensor]] = {}
     hooks = []
+    saved_dispatch_attrs: List[Tuple[nn.Module, Any, Any]] = []
     labels_list: List[int] = []
 
     try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            trust_remote_code=True,
+            **dtype_kwargs(resolved_dtype),
+        )
+        model = model.to(resolved_device).eval()
+
+        text_cfg = (
+            model.config.get_text_config()
+            if hasattr(model.config, "get_text_config")
+            else model.config
+        )
+        max_pos = getattr(text_cfg, "max_position_embeddings", None) or getattr(
+            text_cfg, "n_positions", None
+        )
+        effective_max_length = min(max_length, int(max_pos)) if max_pos is not None else max_length
+
+        module_names = {id(mod): name for name, mod in model.named_modules()}
+        routed_modules = [
+            mod
+            for mod in (
+                model.__dict__.get("_routed_modules")
+                or [m for m in model.modules() if hasattr(m, "gate") and hasattr(m, "experts")]
+            )
+            if isinstance(getattr(mod, "gate", None), nn.Linear)
+        ]
+        if not routed_modules:
+            raise ValueError(f"No routed MoE modules with nn.Linear '.gate' found in {model_dir}")
+
+        # Temporarily disable adaptive top-p and expert capacity clipping during activation
+        # collection so dropped/truncated tokens never distort downstream layer inputs.
         for mod in routed_modules:
+            orig_top_p = getattr(mod, "router_top_p", None)
+            orig_cap = getattr(mod, "expert_capacity_factor", None)
+            if orig_top_p is not None or orig_cap is not None:
+                saved_dispatch_attrs.append((mod, orig_top_p, orig_cap))
+                if orig_top_p is not None:
+                    mod.router_top_p = None
+                if orig_cap is not None:
+                    mod.expert_capacity_factor = None
+
             mod_name = module_names.get(id(mod))
             if not mod_name:
                 continue
@@ -573,10 +633,11 @@ def calibrate_routers(
     finally:
         for handle in hooks:
             handle.remove()
+        for mod, orig_top_p, orig_cap in saved_dispatch_attrs:
+            mod.router_top_p = orig_top_p
+            mod.expert_capacity_factor = orig_cap
         del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _clear_memory()
 
     labels = torch.tensor(labels_list, dtype=torch.long)
     calibrated_fp32: Dict[str, torch.Tensor] = {}

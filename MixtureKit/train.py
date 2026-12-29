@@ -34,7 +34,12 @@ from trl import SFTConfig, SFTTrainer
 import yaml
 
 from MixtureKit._streaming import dtype_kwargs
-from MixtureKit.training import configure_router_balancing, mark_trained, moe_loss_function
+from MixtureKit.training import (
+    RouterHealthCallback,
+    configure_router_balancing,
+    mark_trained,
+    moe_loss_function,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +126,20 @@ class ScriptArguments:
         metadata={
             "help": "DeepSeek-V3 auxiliary-loss-free router bias update speed (gamma); "
             "calls model.set_router_bias_update_speed(speed) when specified"
+        },
+    )
+    router_top_p: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Adaptive top-p dynamic routing threshold in (0.0, 1.0]; "
+            "calls model.set_router_top_p(top_p) when specified"
+        },
+    )
+    expert_capacity_factor: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "Per-expert capacity factor (> 0) for deterministic overflow clipping; "
+            "calls model.set_expert_capacity_factor(factor) when specified"
         },
     )
 
@@ -323,6 +342,52 @@ def expert_lora_targets(model, target_modules):
     return targets
 
 
+def _freeze_unused_bts_gates(model):
+    """Keeps unused Hub-to-Expert w_gate[0] frozen so DDP never sees an unused trainable parameter."""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if not hasattr(base, "get_decoder"):
+        return
+    for layer in base.get_decoder().layers:
+        stitches = getattr(layer, "stitches", None)
+        if stitches is None:
+            continue
+        candidates = [stitches]
+        if hasattr(stitches, "modules_to_save"):
+            candidates.extend(stitches.modules_to_save.values())
+        if hasattr(stitches, "original_module"):
+            candidates.append(stitches.original_module)
+        for st in candidates:
+            if not getattr(st, "merge_into_hub", True) and hasattr(st, "w_gate") and len(st.w_gate) > 0:
+                st.w_gate[0].weight.requires_grad_(False)
+
+
+def _save_lora_router_biases(model, output_dir):
+    """
+    PEFT's save_pretrained only serializes LoRA adapters and `modules_to_save` submodules,
+    which omits parent-module `e_score_correction_bias` buffers. Save them alongside the
+    adapter checkpoint when present so DeepSeek-V3 learned biases are preserved.
+    """
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    bias_tensors = {
+        name: buf.detach().cpu().float().contiguous()
+        for name, buf in base.named_buffers()
+        if (name == "e_score_correction_bias" or name.endswith(".e_score_correction_bias"))
+        and not buf.is_meta
+    }
+    if not bias_tensors:
+        return
+    from safetensors.torch import save_file
+
+    path = os.path.join(output_dir, "router_biases.safetensors")
+    save_file(bias_tensors, path)
+    logger.warning(
+        "PEFT adapters do not store parent-module e_score_correction_bias buffers; "
+        "saved %d router bias tensor(s) to %s.",
+        len(bias_tensors),
+        path,
+    )
+
+
 def training_function(lora_arguments, script_arguments, training_arguments):
     if not script_arguments.model_id:
         raise ValueError("model_id is required in the training configuration")
@@ -365,11 +430,15 @@ def training_function(lora_arguments, script_arguments, training_arguments):
         alpha=script_arguments.alpha,
         router_z_loss_coef=script_arguments.router_z_loss_coef,
         router_bias_update_speed=script_arguments.router_bias_update_speed,
+        router_top_p=script_arguments.router_top_p,
+        expert_capacity_factor=script_arguments.expert_capacity_factor,
     )
 
     is_trainable = is_stitch if is_bts else is_router
     for name, weight in model.named_parameters():
         weight.requires_grad_(is_trainable(name))
+    if is_bts:
+        _freeze_unused_bts_gates(model)
 
     if lora_arguments.use_lora:
         from peft import LoraConfig, get_peft_model
@@ -391,6 +460,19 @@ def training_function(lora_arguments, script_arguments, training_arguments):
             task_type=lora_arguments.task_type,
         )
         model = get_peft_model(model, lora_config)
+        if is_bts:
+            _freeze_unused_bts_gates(model)
+
+    # Ensure e_score_correction_bias buffers stay float32 and non-trainable (buffer, not param)
+    base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+    for module in base_model.__dict__.get("_routed_modules") or ():
+        bias = getattr(module, "e_score_correction_bias", None)
+        if isinstance(bias, torch.Tensor) and not bias.is_meta:
+            if bias.dtype != torch.float32:
+                bias = bias.float()
+                module._buffers["e_score_correction_bias"] = bias
+            if bias.requires_grad:
+                bias.requires_grad_(False)
 
     # The frozen weights stay in low precision, the trained ones are kept in float32:
     # mixed precision computes in bf16/fp16 but the optimizer updates need float32.
@@ -454,6 +536,7 @@ def training_function(lora_arguments, script_arguments, training_arguments):
     modeling_callback = ModelingFilesCallback(
         script_arguments.model_id, copy_files=not lora_arguments.use_lora
     )
+    router_health_callback = RouterHealthCallback(model)
     trainer = SFTTrainer(
         model=model,
         args=training_arguments,
@@ -462,8 +545,14 @@ def training_function(lora_arguments, script_arguments, training_arguments):
         processing_class=tokenizer,
         data_collator=collator,
         compute_loss_func=moe_loss_function(model),
-        callbacks=[modeling_callback],
+        callbacks=[modeling_callback, router_health_callback],
     )
+    # Run RouterHealthCallback before reporting integrations (WandB, TensorBoard, console)
+    # so injected router metrics appear in every logger on every log step.
+    callbacks_list = getattr(getattr(trainer, "callback_handler", None), "callbacks", None)
+    if isinstance(callbacks_list, list) and router_health_callback in callbacks_list:
+        callbacks_list.remove(router_health_callback)
+        callbacks_list.insert(0, router_health_callback)
     trainer.train(resume_from_checkpoint=training_arguments.resume_from_checkpoint)
     # Restore uniform checkpoint dtype before saving full non-LoRA checkpoints
     if cast_trainable_to_fp32 and not lora_arguments.use_lora:
@@ -472,13 +561,16 @@ def training_function(lora_arguments, script_arguments, training_arguments):
                 param.data = param.data.to(torch_dtype)
     # Also saves the tokenizer (processing_class) from the main process
     trainer.save_model(training_arguments.output_dir)
-    if trainer.is_world_process_zero() and not lora_arguments.use_lora:
-        copy_modeling_files(
-            script_arguments.model_id,
-            training_arguments.output_dir,
-            source=modeling_callback._source,
-        )
-        mark_trained(training_arguments.output_dir)
+    if trainer.is_world_process_zero():
+        if not lora_arguments.use_lora:
+            copy_modeling_files(
+                script_arguments.model_id,
+                training_arguments.output_dir,
+                source=modeling_callback._source,
+            )
+            mark_trained(training_arguments.output_dir)
+        else:
+            _save_lora_router_biases(model, training_arguments.output_dir)
 
 
 def _resolve_modeling_source(model_id):

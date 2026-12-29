@@ -64,11 +64,30 @@ def router_z_loss(router_logits, token_mask=None):
     router logits for numerical stability. token_mask leaves out padding tokens.
     """
     logits = router_logits.reshape(-1, router_logits.shape[-1]).float()
+    if logits.shape[0] == 0:
+        return logits.sum() * 0.0
     z = torch.logsumexp(logits, dim=-1).square()
     if token_mask is None:
         return z.mean()
     weights = (token_mask.reshape(-1) != 0).to(z.device, torch.float)
     return (z * weights).sum() / weights.sum().clamp(min=1)
+
+
+def _active_module_weight(module: nn.Module) -> torch.Tensor:
+    """Returns the active weight tensor, unwrapping PEFT ModulesToSaveWrapper if present."""
+    modules_to_save = getattr(module, "modules_to_save", None)
+    if modules_to_save is not None:
+        active_adapter = getattr(module, "active_adapter", None)
+        if isinstance(active_adapter, str) and active_adapter in modules_to_save:
+            return modules_to_save[active_adapter].weight
+        if isinstance(active_adapter, (list, tuple)):
+            for adapter in active_adapter:
+                if adapter in modules_to_save:
+                    return modules_to_save[adapter].weight
+        orig = getattr(module, "original_module", None)
+        if orig is not None and hasattr(orig, "weight"):
+            return orig.weight
+    return module.weight
 
 
 class _BiasRecomputeCleanup:
@@ -116,6 +135,22 @@ class RoutedModule(nn.Module):
     # Set by MixtureKitForCausalLM during its forward pass so bias updates exclude padding
     _active_token_mask = None
     _cache_bias_for_recompute: bool = False
+    _in_forward: bool = False
+    _last_forward_checkpointed: bool = False
+    _did_forward: bool = False
+
+    def _apply(self, fn, recurse=True):
+        has_bias = "e_score_correction_bias" in self._buffers
+        result = super()._apply(fn, recurse=recurse)
+        if has_bias:
+            bias = self._buffers.get("e_score_correction_bias")
+            if isinstance(bias, torch.Tensor) and not bias.is_meta:
+                if bias.dtype in (torch.float16, torch.bfloat16):
+                    bias = bias.float()
+                    self._buffers["e_score_correction_bias"] = bias
+                if bias.requires_grad:
+                    bias.requires_grad_(False)
+        return result
 
     def _init_router_bias(
         self,
@@ -136,58 +171,104 @@ class RoutedModule(nn.Module):
         """
         Returns `(bias_for_dispatch, is_recomputing)` for the current forward pass.
         Under gradient checkpointing, backward recomputation reuses the pre-update bias
-        from the forward pass so expert routing matches and the bias is not updated twice.
+        from the forward pass so expert routing matches, the bias is not updated twice,
+        and `last_overflow_rate` is not overwritten by backward recomputation.
         """
+        recompute_cache = self.__dict__.get("_recompute_biases")
+        is_recomputing = (
+            not self._in_forward
+            and self.training
+            and torch.is_grad_enabled()
+            and (
+                self._last_forward_checkpointed
+                or (bool(recompute_cache) and not self.collect_aux_loss)
+            )
+        )
         bias = getattr(self, "e_score_correction_bias", None)
         if bias is None:
-            return None, False
+            return None, is_recomputing
         if bias.is_meta:
-            device = None if self.gate.weight.is_meta else self.gate.weight.device
+            gate_w = _active_module_weight(self.gate)
+            device = None if gate_w.is_meta else gate_w.device
             bias = torch.zeros(self.num_experts, device=device, dtype=torch.float32)
             self._buffers["e_score_correction_bias"] = bias
-        recompute_cache = self.__dict__.get("_recompute_biases")
-        if recompute_cache and not self.collect_aux_loss and self.training and torch.is_grad_enabled():
+        if is_recomputing and recompute_cache:
             _, cached_bias = recompute_cache.pop()
             return cached_bias, True
-        return bias, False
+        return bias, is_recomputing
 
     @torch.no_grad()
-    def _update_router_bias(self, top_ids: torch.Tensor) -> None:
-        """Updates `e_score_correction_bias` using DeepSeek-V3 sign-based load balancing."""
+    def _update_router_bias(
+        self, top_ids: torch.Tensor, dispatched_mask: Optional[torch.Tensor] = None
+    ) -> None:
+        """
+        Updates `e_score_correction_bias` using DeepSeek-V3 sign-based load balancing.
+        When `dispatched_mask` is provided (from `router_top_p` or `expert_capacity_factor`),
+        only actually dispatched non-padding slots contribute to expert load.
+        """
         bias = getattr(self, "e_score_correction_bias", None)
         if not self.training or self.router_bias_update_speed <= 0.0 or bias is None:
             return
         n_tokens = top_ids.shape[0]
         if n_tokens == 0:
             return
-        slots = F.one_hot(top_ids, self.num_experts).float().mean(dim=1)
+        one_hot = F.one_hot(top_ids, self.num_experts).float()
+        if dispatched_mask is not None:
+            one_hot = one_hot * dispatched_mask.to(
+                device=one_hot.device, dtype=torch.float32
+            ).unsqueeze(-1)
+        slots = one_hot.sum(dim=1)
         mask = self._active_token_mask
         if mask is not None and mask.dim() in (1, 2) and mask.numel() == n_tokens:
             weights = (mask.reshape(-1) != 0).to(slots.device, dtype=torch.float32)
-            total = weights.sum()
-            if total.item() == 0:
-                return
-            actual_load = (slots * weights[:, None]).sum(dim=0) / total
+            expert_counts = (slots * weights[:, None]).sum(dim=0)
         else:
-            actual_load = slots.mean(dim=0)
+            expert_counts = slots.sum(dim=0)
+        total = expert_counts.sum()
+        if total.item() == 0:
+            return
+        actual_load = expert_counts / total
         target_load = 1.0 / self.num_experts
         delta = self.router_bias_update_speed * torch.sign(target_load - actual_load)
         bias.add_(delta.to(device=bias.device, dtype=bias.dtype))
 
     def _run_dispatch(self, flat, logits, experts, out_features: int):
         bias, is_recomputing = self._select_router_bias()
+        router_top_p = self.router_top_p
+        cap_factor = self.expert_capacity_factor
+
+        # Fast default path: no bias, no top-p, no capacity clipping
+        if bias is None and router_top_p is None and cap_factor is None:
+            output, top_ids = _dispatch(
+                flat,
+                logits,
+                self.num_experts_per_tok,
+                experts,
+                out_features=out_features,
+                norm_topk_prob=self.norm_topk_prob,
+            )
+            if not is_recomputing:
+                self.last_overflow_rate = 0.0
+                self._did_forward = True
+            return output, top_ids
+
+        will_update_bias = (
+            not is_recomputing
+            and self.training
+            and self.router_bias_update_speed > 0.0
+            and bias is not None
+        )
         bias_snapshot = (
             bias.detach().clone()
-            if (
-                bias is not None
-                and not is_recomputing
-                and self.training
-                and self.router_bias_update_speed > 0.0
-                and self._cache_bias_for_recompute
-            )
+            if (will_update_bias and self._cache_bias_for_recompute)
             else None
         )
-        output, top_ids, overflow_rate = _dispatch(
+        need_overflow = cap_factor is not None
+        need_dispatched_mask = will_update_bias and (
+            router_top_p is not None or cap_factor is not None
+        )
+
+        dispatched = _dispatch(
             flat,
             logits,
             self.num_experts_per_tok,
@@ -195,19 +276,34 @@ class RoutedModule(nn.Module):
             out_features=out_features,
             norm_topk_prob=self.norm_topk_prob,
             e_score_correction_bias=bias_snapshot if bias_snapshot is not None else bias,
-            router_top_p=self.router_top_p,
-            expert_capacity_factor=self.expert_capacity_factor,
-            return_overflow_rate=True,
+            router_top_p=router_top_p,
+            expert_capacity_factor=cap_factor,
+            return_overflow_rate=need_overflow,
+            return_dispatched_mask=need_dispatched_mask,
         )
+        if need_overflow and need_dispatched_mask:
+            output, top_ids, overflow_rate, dispatched_mask = dispatched
+        elif need_overflow:
+            output, top_ids, overflow_rate = dispatched
+            dispatched_mask = None
+        elif need_dispatched_mask:
+            output, top_ids, dispatched_mask = dispatched
+            overflow_rate = 0.0
+        else:
+            output, top_ids = dispatched
+            overflow_rate = 0.0
+            dispatched_mask = None
+
         if not is_recomputing:
             self.last_overflow_rate = overflow_rate
-        if not is_recomputing and self.training and self.router_bias_update_speed > 0.0 and bias is not None:
+            self._did_forward = True
+        if will_update_bias:
             if bias_snapshot is not None:
                 cache = self.__dict__.setdefault("_recompute_biases", [])
                 token = object()
                 cache.append((token, bias_snapshot))
                 self.__dict__.setdefault("_pending_recompute_tokens", []).append((cache, token))
-            self._update_router_bias(top_ids)
+            self._update_router_bias(top_ids, dispatched_mask=dispatched_mask)
         return output, top_ids
 
     def _add_load_balancing_loss(self, output, logits, top_ids):
@@ -321,17 +417,24 @@ def _dispatch(
     router_top_p: Optional[float] = None,
     expert_capacity_factor: Optional[float] = None,
     return_overflow_rate: bool = False,
+    return_dispatched_mask: bool = False,
 ):
     """Sends every token to its top-k experts and sums their weighted outputs."""
     if norm_topk_prob is None:
         # Top-1 uses Switch Transformer probabilities over all experts so LM loss yields
         # non-zero gradients to routers; top-k > 1 renormalizes over the selected top-k.
         norm_topk_prob = top_k > 1
-    if router_top_p is not None:
-        router_top_p = _validate_router_top_p(router_top_p)
-    if expert_capacity_factor is not None:
-        expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
+    if logits.device != inputs.device:
+        logits = logits.to(inputs.device)
 
+    fast_default = router_top_p is None and expert_capacity_factor is None
+    if not fast_default:
+        if router_top_p is not None:
+            router_top_p = _validate_router_top_p(router_top_p)
+        if expert_capacity_factor is not None:
+            expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
+
+    keep_mask = None
     if e_score_correction_bias is None:
         top_logits, top_ids = logits.topk(top_k, dim=-1)
         if router_top_p is None:
@@ -367,7 +470,9 @@ def _dispatch(
             top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
         top_weights = top_weights.to(inputs.dtype)
 
-    expert_list = list(experts)
+    expert_list = (
+        experts if isinstance(experts, (list, tuple, nn.ModuleList)) else list(experts)
+    )
     num_experts = len(expert_list)
     n_tokens = inputs.shape[0]
     output = inputs.new_zeros(n_tokens, out_features) if out_features is not None else None
@@ -375,29 +480,41 @@ def _dispatch(
     # Single vectorized token-grouping pass: 1 host sync (bincount.tolist) instead of E
     flat_ids = top_ids.reshape(-1)
     flat_weights = top_weights.reshape(-1)
-    use_stable_sort = expert_capacity_factor is not None
-    if router_top_p is not None:
-        mask = flat_weights > 0
-        active_pos = torch.nonzero(mask, as_tuple=False).squeeze(-1)
-        flat_ids = flat_ids[active_pos]
-        flat_weights = flat_weights[active_pos]
-        order = flat_ids.argsort(stable=use_stable_sort)
-        token_indices = active_pos[order].div(top_k, rounding_mode="trunc")
+    if fast_default:
+        order = flat_ids.argsort()
+        token_indices = order if top_k == 1 else order.div(top_k, rounding_mode="trunc")
         sorted_weights = flat_weights[order]
+        total_assignments = n_tokens * top_k
+        counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
+        cap = None
+        any_overflow = False
+        sorted_pos = None
     else:
-        order = flat_ids.argsort(stable=use_stable_sort)
-        token_indices = order.div(top_k, rounding_mode="trunc")
-        sorted_weights = flat_weights[order]
+        use_stable_sort = expert_capacity_factor is not None
+        if keep_mask is not None:
+            active_pos = torch.nonzero(keep_mask.reshape(-1), as_tuple=False).squeeze(-1)
+            flat_ids = flat_ids[active_pos]
+            flat_weights = flat_weights[active_pos]
+            order = flat_ids.argsort(stable=use_stable_sort)
+            sorted_pos = active_pos[order]
+            token_indices = sorted_pos.div(top_k, rounding_mode="trunc")
+            sorted_weights = flat_weights[order]
+            total_assignments = flat_ids.numel()
+        else:
+            order = flat_ids.argsort(stable=use_stable_sort)
+            sorted_pos = order
+            token_indices = order if top_k == 1 else order.div(top_k, rounding_mode="trunc")
+            sorted_weights = flat_weights[order]
+            total_assignments = n_tokens * top_k
+        counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
+        cap = (
+            max(1, math.ceil(expert_capacity_factor * n_tokens * top_k / num_experts))
+            if expert_capacity_factor is not None
+            else None
+        )
+        any_overflow = cap is not None and any(c > cap for c in counts)
 
-    total_assignments = flat_ids.numel()
-    counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
-    cap = (
-        max(1, math.ceil(expert_capacity_factor * n_tokens * top_k / num_experts))
-        if expert_capacity_factor is not None
-        else None
-    )
     grad_enabled = torch.is_grad_enabled()
-    any_overflow = cap is not None and any(c > cap for c in counts)
 
     if (
         not any_overflow
@@ -409,15 +526,24 @@ def _dispatch(
             inputs, expert_list, token_indices, sorted_weights, counts, output
         )
         if grouped_out is not None:
+            if return_overflow_rate and return_dispatched_mask:
+                return grouped_out, top_ids, 0.0, keep_mask
             if return_overflow_rate:
                 return grouped_out, top_ids, 0.0
+            if return_dispatched_mask:
+                return grouped_out, top_ids, keep_mask
             return grouped_out, top_ids
 
     index_chunks = token_indices.split(counts)
     weight_chunks = sorted_weights.split(counts)
     dropped = 0
+    track_dispatched = return_dispatched_mask and any_overflow
+    pos_chunks = sorted_pos.split(counts) if track_dispatched else None
+    kept_pos_list = [] if track_dispatched else None
 
-    for expert, rows, weights, count in zip(expert_list, index_chunks, weight_chunks, counts):
+    for idx, (expert, rows, weights, count) in enumerate(
+        zip(expert_list, index_chunks, weight_chunks, counts)
+    ):
         if count == 0 and skip_empty:
             # Skip empty experts during inference/eval or when experts are frozen (default
             # router training). Keep graph attachment only for trainable experts under grad
@@ -429,21 +555,48 @@ def _dispatch(
             rows = rows[keep]
             weights = weights[keep]
             dropped += count - cap
-        contribution = expert(inputs[rows]) * weights[:, None]
+            if track_dispatched:
+                kept_pos_list.append(pos_chunks[idx][keep])
+        elif track_dispatched and count > 0:
+            kept_pos_list.append(pos_chunks[idx])
+        ex_out = expert(inputs.index_select(0, rows))
+        w = weights[:, None]
+        if w.device != ex_out.device or w.dtype != ex_out.dtype:
+            w = w.to(device=ex_out.device, dtype=ex_out.dtype)
+        contribution = ex_out * w
         if output is None:
             output = inputs.new_zeros(n_tokens, contribution.shape[-1])
-        output.index_add_(0, rows, contribution.to(device=output.device, dtype=output.dtype))
+        if contribution.device != output.device or contribution.dtype != output.dtype:
+            contribution = contribution.to(device=output.device, dtype=output.dtype)
+        output.index_add_(0, rows, contribution)
 
     if output is None:
         sample = expert_list[0](inputs[:0])
         output = inputs.new_zeros(n_tokens, sample.shape[-1])
+
+    dispatched_mask = None
+    if return_dispatched_mask:
+        if track_dispatched:
+            dispatched_mask = torch.zeros(
+                n_tokens * top_k, dtype=torch.bool, device=top_ids.device
+            )
+            if kept_pos_list:
+                dispatched_mask[torch.cat(kept_pos_list)] = True
+            dispatched_mask = dispatched_mask.view(n_tokens, top_k)
+        else:
+            dispatched_mask = keep_mask
+
     overflow_rate = (
         float(dropped) / float(total_assignments)
         if (cap is not None and total_assignments > 0)
         else 0.0
     )
+    if return_overflow_rate and return_dispatched_mask:
+        return output, top_ids, overflow_rate, dispatched_mask
     if return_overflow_rate:
         return output, top_ids, overflow_rate
+    if return_dispatched_mask:
+        return output, top_ids, dispatched_mask
     return output, top_ids
 
 
@@ -494,7 +647,13 @@ class RoutedExperts(RoutedModule):
 
     def forward(self, inputs):
         flat = inputs.reshape(-1, inputs.shape[-1])
-        logits = self.gate(flat.to(self.gate.weight.dtype))
+        gate_w = _active_module_weight(self.gate)
+        gate_in = (
+            flat
+            if (flat.device == gate_w.device and flat.dtype == gate_w.dtype)
+            else flat.to(device=gate_w.device, dtype=gate_w.dtype)
+        )
+        logits = self.gate(gate_in)
         output, top_ids = self._run_dispatch(
             flat, logits, self.experts.values(), out_features=self.out_features
         )
@@ -551,18 +710,31 @@ class TraditionalMoE(RoutedModule):
 
     def forward(self, hidden_states):
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-        logits = self.gate(flat.to(self.gate.weight.dtype))
+        gate_w = _active_module_weight(self.gate)
+        gate_in = (
+            flat
+            if (flat.device == gate_w.device and flat.dtype == gate_w.dtype)
+            else flat.to(device=gate_w.device, dtype=gate_w.dtype)
+        )
+        logits = self.gate(gate_in)
         output, top_ids = self._run_dispatch(
             flat, logits, self.experts, out_features=self.hidden_size
         )
         if hasattr(self, "shared_expert"):
             shared_out = self.shared_expert(flat)
-            shared_gate = torch.sigmoid(
-                self.shared_expert_gate(flat.to(self.shared_expert_gate.weight.dtype))
+            sg_w = _active_module_weight(self.shared_expert_gate)
+            sg_in = (
+                flat
+                if (flat.device == sg_w.device and flat.dtype == sg_w.dtype)
+                else flat.to(device=sg_w.device, dtype=sg_w.dtype)
             )
-            output = output + (shared_gate * shared_out).to(
-                device=output.device, dtype=output.dtype
-            )
+            shared_gate = torch.sigmoid(self.shared_expert_gate(sg_in))
+            if shared_gate.device != shared_out.device:
+                shared_gate = shared_gate.to(shared_out.device)
+            shared_term = shared_gate * shared_out
+            if shared_term.device != output.device or shared_term.dtype != output.dtype:
+                shared_term = shared_term.to(device=output.device, dtype=output.dtype)
+            output = output + shared_term
         output = self._add_load_balancing_loss(output, logits, top_ids)
         return output.reshape(hidden_states.shape)
 
@@ -606,18 +778,45 @@ class StitchLayer(nn.Module):
         x_hub, x_ex = xs[0], xs[1:]
 
         if self.merge_into_hub:  # Experts to Hub (eq. 3)
-            g = torch.stack([gate(x_hub) for gate in self.w_gate], dim=-1)  # (B, S, D, 1+N)
-            g = self.dropout(torch.softmax(g, dim=-1, dtype=torch.float).to(x_hub.dtype))
-            h_ex = [p(x_ex[i]) for i, p in enumerate(self.w_proj)]
+            g = torch.stack(
+                [
+                    gate(x_hub.to(device=gate.weight.device, dtype=gate.weight.dtype))
+                    for gate in self.w_gate
+                ],
+                dim=-1,
+            )  # (B, S, D, 1+N)
+            g = self.dropout(
+                torch.softmax(g, dim=-1, dtype=torch.float).to(
+                    device=x_hub.device, dtype=x_hub.dtype
+                )
+            )
+            h_ex = [
+                p(x_ex[i].to(device=p.weight.device, dtype=p.weight.dtype)).to(
+                    device=x_hub.device, dtype=x_hub.dtype
+                )
+                for i, p in enumerate(self.w_proj)
+            ]
             stacked_result = torch.stack([x_hub] + h_ex, dim=-1)  # (B, S, D, 1+N)
             h_hub = (g * stacked_result).sum(-1)
             return [h_hub] + h_ex
 
         # Hub to Experts (eq. 4): skip unused w_gate[0]
-        g = torch.stack([gate(x_hub) for gate in self.w_gate[1:]], dim=-1)  # (B, S, D, N)
-        g = self.dropout(torch.sigmoid(g.float()).to(x_hub.dtype))
+        g = torch.stack(
+            [
+                gate(x_hub.to(device=gate.weight.device, dtype=gate.weight.dtype))
+                for gate in self.w_gate[1:]
+            ],
+            dim=-1,
+        )  # (B, S, D, N)
+        g = self.dropout(
+            torch.sigmoid(g.float()).to(device=x_hub.device, dtype=x_hub.dtype)
+        )
         h_ex = [
-            (1 - g[..., i]) * x_ex[i] + g[..., i] * self.w_proj[i](x_hub)
+            (1 - g[..., i]) * x_ex[i]
+            + g[..., i]
+            * self.w_proj[i](
+                x_hub.to(device=self.w_proj[i].weight.device, dtype=self.w_proj[i].weight.dtype)
+            ).to(device=x_ex[i].device, dtype=x_ex[i].dtype)
             for i in range(self.n_experts - 1)
         ]
         return [x_hub] + h_ex
@@ -1124,6 +1323,8 @@ def convert_to_moe(model, config):
         for module in routed:
             module.loss_scale = alpha / len(routed)
             module.z_loss_scale = z_coef / len(routed)
+        if router_bias_update_speed > 0.0 or use_router_bias:
+            config.use_router_bias = True
     return routed
 
 
@@ -1226,7 +1427,16 @@ class MixtureKitForCausalLM(_Base):
 
     def set_load_balancing_alpha(self, alpha: float):
         """Changes the weight of the load balancing loss after loading."""
-        alpha = float(alpha or 0.0)
+        if alpha is None:
+            alpha = 0.0
+        elif (
+            isinstance(alpha, bool)
+            or not isinstance(alpha, (int, float))
+            or not math.isfinite(alpha)
+            or alpha < 0
+        ):
+            raise ValueError(f"alpha must be a non-negative finite number, got {alpha!r}")
+        alpha = float(alpha)
         self.config.alpha = alpha
         if self._routed_modules:
             scale = alpha / len(self._routed_modules)
@@ -1235,7 +1445,18 @@ class MixtureKitForCausalLM(_Base):
 
     def set_router_z_loss_coef(self, coef: float):
         """Changes the weight of the ST-MoE router z-loss after loading."""
-        coef = float(coef or 0.0)
+        if coef is None:
+            coef = 0.0
+        elif (
+            isinstance(coef, bool)
+            or not isinstance(coef, (int, float))
+            or not math.isfinite(coef)
+            or coef < 0
+        ):
+            raise ValueError(
+                f"router_z_loss_coef must be a non-negative finite number, got {coef!r}"
+            )
+        coef = float(coef)
         self.config.router_z_loss_coef = coef
         if self._routed_modules:
             scale = coef / len(self._routed_modules)
@@ -1261,12 +1482,16 @@ class MixtureKitForCausalLM(_Base):
             )
         speed = float(speed)
         self.config.router_bias_update_speed = speed
-        if speed > 0.0 and self._routed_modules:
+        has_any_bias = any(
+            getattr(m, "e_score_correction_bias", None) is not None for m in self._routed_modules
+        )
+        if (speed > 0.0 and self._routed_modules) or has_any_bias:
             self.config.use_router_bias = True
         for module in self._routed_modules:
             module.router_bias_update_speed = speed
             if speed > 0.0 and getattr(module, "e_score_correction_bias", None) is None:
-                device = None if module.gate.weight.is_meta else module.gate.weight.device
+                gate_w = _active_module_weight(module.gate)
+                device = None if gate_w.is_meta else gate_w.device
                 module.register_buffer(
                     "e_score_correction_bias",
                     torch.zeros(module.num_experts, device=device, dtype=torch.float32),
@@ -1329,24 +1554,39 @@ class MixtureKitForCausalLM(_Base):
         is_checkpointing = bool(getattr(self, "is_gradient_checkpointing", False)) and self.training
         for module in routed:
             module.collect_aux_loss = True
+            module._in_forward = True
+            module._last_forward_checkpointed = is_checkpointing
             module._active_token_mask = attention_mask
             module._cache_bias_for_recompute = is_checkpointing
             module.last_overflow_rate = 0.0
+            module._did_forward = False
         pending_recompute = []
+        succeeded = False
         try:
             outputs = super().forward(*args, **kwargs)
+            succeeded = True
         finally:
             # The router choices of this pass. They are not kept on the modules: the model
             # stays copyable and keeps no graph between steps
             choices = [(m, m.router_choices) for m in routed if m.router_choices is not None]
             for module in routed:
                 module.collect_aux_loss = False
+                module._in_forward = False
                 module._active_token_mask = None
                 module._cache_bias_for_recompute = False
                 module.router_choices = None
                 tokens = module.__dict__.pop("_pending_recompute_tokens", None)
                 if tokens:
                     pending_recompute.extend(tokens)
+                if not succeeded:
+                    module.last_overflow_rate = 0.0
+                    module._did_forward = False
+            if not succeeded and pending_recompute:
+                for cache_list, token in pending_recompute:
+                    for idx in range(len(cache_list) - 1, -1, -1):
+                        if cache_list[idx][0] == token:
+                            cache_list.pop(idx)
+                            break
 
         if pending_recompute:
             hook_target = None
@@ -1373,19 +1613,27 @@ class MixtureKitForCausalLM(_Base):
         if self.config.moe_method == "bts":
             outputs = self._slice_bts_hidden_states(outputs)
 
+        overflow_rate = None
         if (
             routed
-            and not isinstance(outputs, tuple)
             and (
                 getattr(self.config, "expert_capacity_factor", None) is not None
                 or any(m.expert_capacity_factor is not None for m in routed)
             )
         ):
-            outputs["router_overflow_rate"] = sum(m.last_overflow_rate for m in routed) / len(
-                routed
+            active_routed = [m for m in routed if m._did_forward]
+            overflow_rate = (
+                sum(m.last_overflow_rate for m in active_routed) / len(active_routed)
+                if active_routed
+                else 0.0
             )
+            if not isinstance(outputs, tuple):
+                outputs["router_overflow_rate"] = overflow_rate
 
         if not choices:
+            if self.training and overflow_rate is not None:
+                self._last_router_metrics = {"router_overflow_rate": float(overflow_rate)}
+                self._router_metrics_seq = getattr(self, "_router_metrics_seq", 0) + 1
             return outputs
 
         # Determine a single target device so multi-GPU (device_map="auto") aggregation never crashes
@@ -1403,7 +1651,7 @@ class MixtureKitForCausalLM(_Base):
         for module, (logits, top_ids) in choices:
             n_tokens = logits.reshape(-1, logits.shape[-1]).shape[0]
             mask = attention_mask
-            if mask is not None and (mask.dim() != 2 or mask.numel() != n_tokens):
+            if mask is not None and (mask.dim() not in (1, 2) or mask.numel() != n_tokens):
                 mask = None  # not one value per token (e.g. a 4D mask): every token counts
             if module.loss_scale:
                 lb = module.loss_scale * switch_load_balancing_loss(
@@ -1419,6 +1667,17 @@ class MixtureKitForCausalLM(_Base):
 
         aux_loss = torch.stack(aux).sum() if aux else None
         z_loss = torch.stack(z_losses).mean() if z_losses else None
+
+        if self.training:
+            metrics = {}
+            if aux_loss is not None:
+                metrics["aux_loss"] = float(aux_loss.detach().float().item())
+            if z_loss is not None:
+                metrics["z_loss"] = float(z_loss.detach().float().item())
+            if overflow_rate is not None:
+                metrics["router_overflow_rate"] = float(overflow_rate)
+            self._last_router_metrics = metrics
+            self._router_metrics_seq = getattr(self, "_router_metrics_seq", 0) + 1
 
         labels = _forward_argument(args, kwargs, "labels")
         extra = None

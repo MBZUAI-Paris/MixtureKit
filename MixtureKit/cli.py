@@ -8,7 +8,7 @@ The `mixturekit` command.
     mixturekit train config_training.yaml
     mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--output DIR]
     mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE] [--dry-run]
-    mixturekit visualize MODEL [--text "..." --html routing.html --json out.json --csv out.csv]
+    mixturekit visualize MODEL [--compare OTHER] [--text "..." --html routing.html --json out.json --csv out.csv]
     mixturekit card MODEL [--repo-id ORG/NAME]
     mixturekit push MODEL ORG/NAME [--private]
     mixturekit export MODEL OUTPUT [--verify] [--fused-experts] [--gguf-script]
@@ -21,7 +21,9 @@ The `mixturekit` command.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import gc
 import importlib.util
 import inspect as py_inspect
 import io
@@ -41,6 +43,74 @@ def _ensure_parent_dir(path: str) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
+
+
+def _json_stdout_guard(as_json: bool) -> Any:
+    """Redirect incidental stdout noise to stderr when emitting machine-readable JSON."""
+    return contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
+
+
+def _free_loaded_model() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if getattr(torch, "mps", None) is not None and getattr(torch.backends, "mps", None) is not None:
+            if torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+def _format_compare_csv(trace: Any, other_trace: Any, diff: Dict[str, Any]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["token_index", "token", "before_expert", "after_expert", "flipped"])
+    dom_before = trace.dominant_experts()
+    dom_after = other_trace.dominant_experts()
+    flipped_set = set(diff.get("flipped_indices") or ())
+    num_tokens = min(len(trace.tokens), len(other_trace.tokens))
+    for idx in range(num_tokens):
+        b_name = trace.experts[dom_before[idx]] if trace.experts and idx < len(dom_before) else ""
+        a_name = (
+            other_trace.experts[dom_after[idx]]
+            if other_trace.experts and idx < len(dom_after)
+            else ""
+        )
+        writer.writerow([idx, trace.tokens[idx], b_name, a_name, idx in flipped_set])
+    return buf.getvalue()
+
+
+def _print_compare_summary(model_before: str, model_after: str, diff: Dict[str, Any]) -> None:
+    print(f"Routing diff · {model_before} → {model_after}")
+    flip_rate = float(diff.get("flip_rate", 0.0))
+    flipped_tokens = int(diff.get("flipped_tokens", 0))
+    num_tokens = int(diff.get("num_tokens", 0))
+    print(f"  Token flip rate:        {flip_rate:.1%} ({flipped_tokens}/{num_tokens} tokens)")
+
+    ent_before = float(diff.get("entropy_before", 0.0))
+    ent_after = float(diff.get("entropy_after", 0.0))
+    ent_delta = float(diff.get("entropy_delta", ent_after - ent_before))
+    print(f"  Mean entropy:           {ent_before:.3f} → {ent_after:.3f} ({ent_delta:+.3f})")
+
+    cv_before = float(diff.get("load_imbalance_cv_before", 0.0))
+    cv_after = float(diff.get("load_imbalance_cv_after", 0.0))
+    cv_delta = float(diff.get("load_imbalance_cv_delta", cv_after - cv_before))
+    print(f"  Load imbalance CV:      {cv_before:.3f} → {cv_after:.3f} ({cv_delta:+.3f})")
+
+    recovered = list(diff.get("recovered_experts") or [])
+    dead_before = list(diff.get("dead_experts_before") or [])
+    dead_after = list(diff.get("dead_experts_after") or [])
+    if recovered:
+        names = ", ".join(str(e) for e in recovered)
+        print(
+            f"  Dead experts recovered: {len(recovered)} ({names}) "
+            f"[{len(dead_before)} → {len(dead_after)} dead]"
+        )
+    else:
+        print(f"  Dead experts recovered: 0 [{len(dead_before)} → {len(dead_after)} dead]")
 
 
 def _format_trace_json(trace: Any) -> str:
@@ -95,6 +165,7 @@ def _print_trace_summary(trace: Any) -> None:
 
 def _visualize(args: argparse.Namespace) -> int:
     cli_mode = any(getattr(args, flag, None) is not None for flag in ("text", "html", "json", "csv"))
+    compare_model = getattr(args, "compare", None)
     if not cli_mode:
         missing = [pkg for pkg in ("streamlit", "pandas") if importlib.util.find_spec(pkg) is None]
         if missing:
@@ -105,16 +176,69 @@ def _visualize(args: argparse.Namespace) -> int:
         app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "visualizer_app.py")
         command = [sys.executable, "-m", "streamlit", "run", app, "--server.port", str(args.port), "--"]
         command += [args.model] + (["--device", args.device] if args.device else [])
+        call_kwargs: Dict[str, Any] = {}
+        if compare_model:
+            env = os.environ.copy()
+            env["MIXTUREKIT_COMPARE_MODEL"] = compare_model
+            call_kwargs["env"] = env
         try:
-            return subprocess.call(command)
+            return subprocess.call(command, **call_kwargs)
         except KeyboardInterrupt:
             return 0
 
     from .routing import load_model, trace_routing
 
+    text = args.text if args.text is not None else DEFAULT_TEXT
+
+    if compare_model:
+        try:
+            model, tokenizer = load_model(args.model, device=args.device)
+            trace = trace_routing(model, tokenizer, text)
+            del model, tokenizer
+            _free_loaded_model()
+
+            other_model, other_tokenizer = load_model(compare_model, device=args.device)
+            other_trace = trace_routing(other_model, other_tokenizer, text)
+            del other_model, other_tokenizer
+            _free_loaded_model()
+
+            diff = trace.compare(other_trace)
+        except (ValueError, TypeError, OSError) as error:
+            sys.exit(str(error))
+
+        _print_compare_summary(args.model, compare_model, diff)
+
+        try:
+            if args.html is not None or (args.json is None and args.csv is None):
+                html_path = args.html or "routing_diff.html"
+                _ensure_parent_dir(html_path)
+                card = trace.compare_html(
+                    other_trace,
+                    title_before=args.model,
+                    title_after=compare_model,
+                    title=f"Routing diff · {args.model} → {compare_model}",
+                )
+                with open(html_path, "w", encoding="utf-8") as f:
+                    if not card.lstrip().lower().startswith(("<!doctype", "<html")):
+                        f.write("<!doctype html><meta charset='utf-8'><title>Routing diff</title>")
+                    f.write(card)
+                print(f"written to {html_path}")
+            if args.json is not None:
+                _ensure_parent_dir(args.json)
+                with open(args.json, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(diff, indent=2, ensure_ascii=False))
+                print(f"written to {args.json}")
+            if args.csv is not None:
+                _ensure_parent_dir(args.csv)
+                with open(args.csv, "w", encoding="utf-8") as f:
+                    f.write(_format_compare_csv(trace, other_trace, diff))
+                print(f"written to {args.csv}")
+        except OSError as error:
+            sys.exit(str(error))
+        return 0
+
     try:
         model, tokenizer = load_model(args.model, device=args.device)
-        text = args.text if args.text is not None else DEFAULT_TEXT
         trace = trace_routing(model, tokenizer, text)
     except (ValueError, TypeError, OSError) as error:
         sys.exit(str(error))
@@ -172,12 +296,27 @@ def _validate_build_config(config: Any, source: str) -> Dict[str, Any]:
         sys.exit(f"{source}: moe_method must be one of {', '.join(VALID_METHODS)}, got {config['moe_method']!r}")
     if not isinstance(config["model_type"], str) or not config["model_type"].strip():
         sys.exit(f"{source}: model_type must be a non-empty string")
+    base_model = config.get("base_model")
+    if base_model is not None and (not isinstance(base_model, str) or not base_model.strip()):
+        sys.exit(f"{source}: base_model must be a non-empty string")
     experts = config["experts"]
     if not isinstance(experts, list) or not experts:
         sys.exit(f"{source}: experts must be a non-empty list")
     for idx, entry in enumerate(experts):
-        if not isinstance(entry, dict) or not entry.get("model_id") or not isinstance(entry["model_id"], str):
+        if not isinstance(entry, dict):
             sys.exit(f"{source}: experts[{idx}] must be a mapping with a string 'model_id'")
+        model_id = entry.get("model_id")
+        if model_id is None:
+            if not base_model:
+                sys.exit(
+                    f"{source}: experts[{idx}] must be a mapping with a string 'model_id' "
+                    "(or set top-level 'base_model')"
+                )
+        elif not isinstance(model_id, str) or not model_id.strip():
+            sys.exit(f"{source}: experts[{idx}] must be a mapping with a string 'model_id'")
+        adapter_id = entry.get("adapter_id")
+        if adapter_id is not None and (not isinstance(adapter_id, str) or not adapter_id.strip()):
+            sys.exit(f"{source}: experts[{idx}]['adapter_id'] must be a non-empty string")
 
     # Normalize explicit YAML null values as well as missing keys
     if config.get("router_layers") is None:
@@ -255,10 +394,11 @@ def _build(args: argparse.Namespace) -> int:
 def _inspect(args: argparse.Namespace) -> int:
     import yaml
 
-    from .inspect import format_inspect_report, inspect_target
-
     try:
-        report = inspect_target(args.target, dtype=args.dtype)
+        with _json_stdout_guard(args.json):
+            from .inspect import format_inspect_report, inspect_target
+
+            report = inspect_target(args.target, dtype=args.dtype)
     except (ValueError, FileNotFoundError, OSError, yaml.YAMLError) as error:
         sys.exit(str(error))
     if args.json:
@@ -333,9 +473,10 @@ def _upgrade(args: argparse.Namespace) -> int:
 
 
 def _doctor(args: argparse.Namespace) -> int:
-    from .inspect import doctor_report, format_doctor_report
+    with _json_stdout_guard(args.json):
+        from .inspect import doctor_report, format_doctor_report
 
-    report = doctor_report()
+        report = doctor_report()
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:
@@ -446,53 +587,51 @@ def _print_upcycle_summary(result: Any) -> None:
 
 
 def _upcycle(args: argparse.Namespace) -> int:
-    import contextlib
-    import torch
-
-    from .upcycle import upcycle_dense_to_moe
-
-    params = py_inspect.signature(upcycle_dense_to_moe).parameters
-    kwargs: Dict[str, Any] = {}
-    mappings = (
-        (("num_splits", "num_experts"), "num_splits", args.num_splits),
-        (("num_experts_per_tok", "top_k"), "num_experts_per_tok", args.top_k),
-        (("strategy", "split_strategy"), "strategy", args.strategy),
-        (("router_init",), "router_init", args.router_init),
-        (("output_dir", "output"), "output_dir", args.output),
-    )
-    for candidates, default_name, value in mappings:
-        key = _pick_param(params, candidates, default_name)
-        if key is not None:
-            kwargs[key] = value
-
-    shared_key = _pick_param(
-        params,
-        ("shared_expert_splits", "shared_expert", "include_shared_expert", "has_shared_expert"),
-        "shared_expert_splits",
-    )
-    if shared_key == "shared_expert_splits":
-        kwargs[shared_key] = 1 if args.shared_expert else 0
-    elif shared_key is not None:
-        kwargs[shared_key] = bool(args.shared_expert)
-
-    dtype_param = _pick_param(params, ("torch_dtype", "dtype"), "torch_dtype")
-    if dtype_param == "torch_dtype":
-        kwargs[dtype_param] = getattr(torch, args.dtype)
-    elif dtype_param == "dtype":
-        param_obj = params.get("dtype")
-        wants_str = param_obj is not None and (
-            isinstance(param_obj.default, str)
-            or (
-                isinstance(param_obj.annotation, str)
-                and "str" in param_obj.annotation
-                and "torch.dtype" not in param_obj.annotation
-            )
-        )
-        kwargs[dtype_param] = args.dtype if wants_str else getattr(torch, args.dtype)
-
-    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     try:
-        with ctx:
+        with _json_stdout_guard(args.json):
+            import torch
+
+            from .upcycle import upcycle_dense_to_moe
+
+            params = py_inspect.signature(upcycle_dense_to_moe).parameters
+            kwargs: Dict[str, Any] = {}
+            mappings = (
+                (("num_splits", "num_experts"), "num_splits", args.num_splits),
+                (("num_experts_per_tok", "top_k"), "num_experts_per_tok", args.top_k),
+                (("strategy", "split_strategy"), "strategy", args.strategy),
+                (("router_init",), "router_init", args.router_init),
+                (("output_dir", "output"), "output_dir", args.output),
+            )
+            for candidates, default_name, value in mappings:
+                key = _pick_param(params, candidates, default_name)
+                if key is not None:
+                    kwargs[key] = value
+
+            shared_key = _pick_param(
+                params,
+                ("shared_expert_splits", "shared_expert", "include_shared_expert", "has_shared_expert"),
+                "shared_expert_splits",
+            )
+            if shared_key == "shared_expert_splits":
+                kwargs[shared_key] = 1 if args.shared_expert else 0
+            elif shared_key is not None:
+                kwargs[shared_key] = bool(args.shared_expert)
+
+            dtype_param = _pick_param(params, ("torch_dtype", "dtype"), "torch_dtype")
+            if dtype_param == "torch_dtype":
+                kwargs[dtype_param] = getattr(torch, args.dtype)
+            elif dtype_param == "dtype":
+                param_obj = params.get("dtype")
+                wants_str = param_obj is not None and (
+                    isinstance(param_obj.default, str)
+                    or (
+                        isinstance(param_obj.annotation, str)
+                        and "str" in param_obj.annotation
+                        and "torch.dtype" not in param_obj.annotation
+                    )
+                )
+                kwargs[dtype_param] = args.dtype if wants_str else getattr(torch, args.dtype)
+
             result = upcycle_dense_to_moe(args.model, args.model_type, **kwargs)
     except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
@@ -510,40 +649,37 @@ def _upcycle(args: argparse.Namespace) -> int:
 
 
 def _ablate(args: argparse.Namespace) -> int:
-    import contextlib
-
-    from .ablation import run_ablation
-
-    params = py_inspect.signature(run_ablation).parameters
-    param_list = list(params.values())
-    config_arg: Any = args.config
-    if param_list:
-        ann = param_list[0].annotation
-        ann_str = ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann))
-        outer_ann = re.sub(r"\b(?:Dict|dict|Mapping)\[[^\]]*\]", "Mapping", ann_str)
-        expects_mapping_only = (
-            ann is not py_inspect.Parameter.empty
-            and any(tok in outer_ann for tok in ("Dict", "dict", "Mapping"))
-            and not any(tok in outer_ann for tok in ("str", "Path", "PathLike", "Any"))
-        )
-        if expects_mapping_only:
-            config_arg = _load_yaml_file(args.config)
-
-    kwargs: Dict[str, Any] = {}
-    out_key = _pick_param(params, ("output_dir", "output"), "output_dir")
-    if out_key is not None:
-        out_param = params.get(out_key)
-        if args.output is not None or out_param is None or out_param.default is None:
-            kwargs[out_key] = args.output
-    dev_key = _pick_param(params, ("device",), "device")
-    if dev_key is not None:
-        dev_param = params.get(dev_key)
-        if args.device is not None or dev_param is None or dev_param.default is None:
-            kwargs[dev_key] = args.device
-
-    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     try:
-        with ctx:
+        with _json_stdout_guard(args.json):
+            from .ablation import run_ablation
+
+            params = py_inspect.signature(run_ablation).parameters
+            param_list = list(params.values())
+            config_arg: Any = args.config
+            if param_list:
+                ann = param_list[0].annotation
+                ann_str = ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann))
+                outer_ann = re.sub(r"\b(?:Dict|dict|Mapping)\[[^\]]*\]", "Mapping", ann_str)
+                expects_mapping_only = (
+                    ann is not py_inspect.Parameter.empty
+                    and any(tok in outer_ann for tok in ("Dict", "dict", "Mapping"))
+                    and not any(tok in outer_ann for tok in ("str", "Path", "PathLike", "Any"))
+                )
+                if expects_mapping_only:
+                    config_arg = _load_yaml_file(args.config)
+
+            kwargs: Dict[str, Any] = {}
+            out_key = _pick_param(params, ("output_dir", "output"), "output_dir")
+            if out_key is not None:
+                out_param = params.get(out_key)
+                if args.output is not None or out_param is None or out_param.default is None:
+                    kwargs[out_key] = args.output
+            dev_key = _pick_param(params, ("device",), "device")
+            if dev_key is not None:
+                dev_param = params.get(dev_key)
+                if args.device is not None or dev_param is None or dev_param.default is None:
+                    kwargs[dev_key] = args.device
+
             result = run_ablation(config_arg, **kwargs)
     except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
@@ -582,24 +718,21 @@ def _print_serve_summary(result: Any, output_dir: str) -> None:
 
 
 def _serve_config(args: argparse.Namespace) -> int:
-    import contextlib
-
-    from .serve import generate_serving_bundle
-
-    params = py_inspect.signature(generate_serving_bundle).parameters
-    kwargs: Dict[str, Any] = {}
-    for candidates, default_name, value in (
-        (("quant", "quantization", "gguf_quant"), "quant", args.quant),
-        (("port",), "port", args.port),
-        (("tensor_parallel_size", "tp"), "tensor_parallel_size", args.tp),
-    ):
-        key = _pick_param(params, candidates, default_name)
-        if key is not None:
-            kwargs[key] = value
-
-    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     try:
-        with ctx:
+        with _json_stdout_guard(args.json):
+            from .serve import generate_serving_bundle
+
+            params = py_inspect.signature(generate_serving_bundle).parameters
+            kwargs: Dict[str, Any] = {}
+            for candidates, default_name, value in (
+                (("quant", "quantization", "gguf_quant"), "quant", args.quant),
+                (("port",), "port", args.port),
+                (("tensor_parallel_size", "tp"), "tensor_parallel_size", args.tp),
+            ):
+                key = _pick_param(params, candidates, default_name)
+                if key is not None:
+                    kwargs[key] = value
+
             result = generate_serving_bundle(args.model, args.output, **kwargs)
     except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
@@ -706,13 +839,10 @@ def _print_calibrate_summary(result: Any, method: str) -> None:
 
 
 def _calibrate(args: argparse.Namespace) -> int:
-    import contextlib
-
-    from .calibrate import calibrate_routers
-
-    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     try:
-        with ctx:
+        with _json_stdout_guard(args.json):
+            from .calibrate import calibrate_routers
+
             result = calibrate_routers(
                 args.model,
                 data=args.data,
@@ -804,8 +934,6 @@ def _print_prune_summary(result: Any, dry_run: bool) -> None:
 
 
 def _prune(args: argparse.Namespace) -> int:
-    from .prune import analyze_experts, prune_experts
-
     prompts = _load_prompts_file(args.prompts) if args.prompts else None
     drop_experts: Optional[List[Any]] = None
     if args.drop:
@@ -819,11 +947,10 @@ def _prune(args: argparse.Namespace) -> int:
     if not analyze_only and not drop_experts and not prompts:
         sys.exit("Provide --drop EXPERT ... or --prompts FILE to select experts to prune.")
 
-    import contextlib
-
-    ctx = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     try:
-        with ctx:
+        with _json_stdout_guard(args.json):
+            from .prune import analyze_experts, prune_experts
+
             if analyze_only:
                 result = analyze_experts(
                     args.model,
@@ -948,9 +1075,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "visualize", help="see which experts every token is routed to"
     )
     visualize.add_argument("model", help="a local directory or a Hub id of a merged model")
+    visualize.add_argument(
+        "--compare",
+        metavar="OTHER_MODEL",
+        help="optional second model (local directory or Hub id) for Before-vs-After routing diff",
+    )
     visualize.add_argument("--text", help="route this text and write an HTML view instead of opening the app")
-    visualize.add_argument("--html", help="where to write the HTML view (default: routing.html)")
-    visualize.add_argument("--json", help="write the routing trace as JSON to this path")
+    visualize.add_argument("--html", help="where to write the HTML view (default: routing.html or routing_diff.html)")
+    visualize.add_argument("--json", help="write the routing trace (or comparison diff) as JSON to this path")
     visualize.add_argument("--csv", help="write the routing trace as CSV to this path")
     visualize.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
     visualize.add_argument("--port", type=int, default=8501, help="port of the app (default: 8501)")

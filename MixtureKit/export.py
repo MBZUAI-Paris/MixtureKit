@@ -48,7 +48,10 @@ _MERGE_KEYS = {
     "expert_names", "expert_model_ids", "expert_is_local", "num_experts_per_tok", "alpha",
     "router_layers", "router_layers_index", "stitch_freq", "stitch_layers_index",
     "mixturekit_trained", "mixturekit_legacy_rope", "router_z_loss_coef", "router_init",
-    "has_shared_expert", "shared_expert", "norm_topk_prob", "_attn_implementation_autoset",
+    "router_bias_update_speed", "use_router_bias", "router_top_p", "expert_capacity_factor",
+    "has_shared_expert", "shared_expert", "shared_weights", "norm_topk_prob",
+    "upcycle_source_model_id", "upcycle_split_strategy", "upcycle_source_intermediate_size",
+    "upcycle_shared_expert_splits", "_attn_implementation_autoset",
     "model_type", "transformers_version", "_name_or_path",
 }
 _ALWAYS_KEPT = {
@@ -157,6 +160,17 @@ def native_config(config: Dict[str, Any]):
             "1.0), whereas this MixtureKit model uses unnormalized routing probabilities "
             "(norm_topk_prob=False); exported outputs will differ from MixtureKit."
         )
+    if config.get("router_top_p") is not None:
+        warnings.warn(
+            f"{target_arch} does not support adaptive top-p routing "
+            f"(router_top_p={config.get('router_top_p')!r}); exported model uses fixed top-k routing."
+        )
+    if config.get("expert_capacity_factor") is not None:
+        warnings.warn(
+            f"{target_arch} does not support expert capacity clipping "
+            f"(expert_capacity_factor={config.get('expert_capacity_factor')!r}); "
+            "exported model runs with unlimited expert capacity."
+        )
 
     if layout == "mixtral":
         values.update(
@@ -213,10 +227,15 @@ def _build_entries(
     seen_keys = set()
     layer_dtypes = {}
     fallback_dtype = torch.float32
+    dropped_nonzero_bias = False
     for file in files:
         path = os.path.join(model_dir, file)
         with safe_open(path, framework="pt") as handle:
             for name in handle.keys():
+                if name.endswith(".e_score_correction_bias"):
+                    if torch.count_nonzero(handle.get_tensor(name)).item() > 0:
+                        dropped_nonzero_bias = True
+                    continue
                 info = handle.get_slice(name)
                 dtype = _FROM_SAFETENSORS[info.get_dtype()]
                 if dtype.is_floating_point:
@@ -231,6 +250,12 @@ def _build_entries(
                     dtype,
                     lambda path=path, name=name: _read(path, name),
                 ))
+    if dropped_nonzero_bias:
+        warnings.warn(
+            "Dropped non-zero MixtureKit `e_score_correction_bias` buffers during native export: "
+            "native transformers MoE architectures do not support DeepSeek-V3 score-correction "
+            "biases, so exported routing outputs may differ from MixtureKit."
+        )
 
     # For Qwen2-MoE without a trained shared expert, synthesize minimal zeroed shared_expert
     # weights (shared_expert_intermediate_size=1) so outputs are mathematically identical.
@@ -267,11 +292,16 @@ def _build_granite_entries(model_dir: str, files, config: Dict[str, Any]):
     # prefix -> {expert_idx: {proj: (path, key, shape, dtype)}}
     expert_sources: Dict[str, Dict[int, Dict[str, tuple]]] = {}
     num_experts = config["num_experts"]
+    dropped_nonzero_bias = False
 
     for file in files:
         path = os.path.join(model_dir, file)
         with safe_open(path, framework="pt") as handle:
             for name in handle.keys():
+                if name.endswith(".e_score_correction_bias"):
+                    if torch.count_nonzero(handle.get_tensor(name)).item() > 0:
+                        dropped_nonzero_bias = True
+                    continue
                 info = handle.get_slice(name)
                 shape = tuple(info.get_shape())
                 dtype = _FROM_SAFETENSORS[info.get_dtype()]
@@ -305,11 +335,24 @@ def _build_granite_entries(model_dir: str, files, config: Dict[str, Any]):
                     lambda path=path, name=name: _read(path, name),
                 ))
 
+    if dropped_nonzero_bias:
+        warnings.warn(
+            "Dropped non-zero MixtureKit `e_score_correction_bias` buffers during native "
+            "GraniteMoe export: GraniteMoeForCausalLM does not support DeepSeek-V3 "
+            "score-correction biases, so exported routing outputs may differ from MixtureKit."
+        )
+
     for prefix, by_expert in sorted(expert_sources.items()):
         if len(by_expert) != num_experts:
             raise ValueError(
                 f"Expected {num_experts} experts under {prefix}.mlp.experts, found {len(by_expert)}"
             )
+        for e in range(num_experts):
+            if e not in by_expert or not {"gate_proj", "up_proj", "down_proj"} <= set(by_expert[e]):
+                raise ValueError(
+                    f"Incomplete expert {e} under {prefix}.mlp.experts: "
+                    f"found {sorted(by_expert.get(e, {}))}"
+                )
         sample_gate = by_expert[0]["gate_proj"]
         sample_down = by_expert[0]["down_proj"]
         intermediate_size, hidden_size = sample_gate[2]
@@ -364,11 +407,16 @@ def _build_fused_entries(model_dir: str, files, config: Dict[str, Any], layout: 
     # (layer_idx, prefix) -> {expert_idx: {proj: (path, key, shape, dtype)}}
     expert_sources: Dict[Tuple[int, str], Dict[int, Dict[str, tuple]]] = {}
     num_experts = config["num_experts"]
+    dropped_nonzero_bias = False
 
     for file in files:
         path = os.path.join(model_dir, file)
         with safe_open(path, framework="pt") as handle:
             for name in handle.keys():
+                if name.endswith(".e_score_correction_bias"):
+                    if torch.count_nonzero(handle.get_tensor(name)).item() > 0:
+                        dropped_nonzero_bias = True
+                    continue
                 info = handle.get_slice(name)
                 shape = tuple(info.get_shape())
                 dtype = _FROM_SAFETENSORS[info.get_dtype()]
@@ -407,6 +455,13 @@ def _build_fused_entries(model_dir: str, files, config: Dict[str, Any], layout: 
                     dtype,
                     lambda path=path, name=name: _read(path, name),
                 ))
+
+    if dropped_nonzero_bias:
+        warnings.warn(
+            "Dropped non-zero MixtureKit `e_score_correction_bias` buffers during fused native "
+            "export: native transformers MoE architectures do not support DeepSeek-V3 "
+            "score-correction biases, so exported routing outputs may differ from MixtureKit."
+        )
 
     block_attr = "block_sparse_moe" if layout == "granite_moe" else "mlp"
     for (_, prefix), by_expert in sorted(expert_sources.items()):
@@ -857,7 +912,7 @@ def _build_gguf_plan(
         f'"$LLAMA_QUANTIZE" {router_tensor_flag} '
         f"{shlex.quote(f16_gguf)} {shlex.quote(quantized_gguf)} {shlex.quote(quant_upper)}",
         "",
-        f'echo "Wrote router-safe GGUF: {quantized_gguf}"',
+        f'echo {shlex.quote(f"Wrote router-safe GGUF: {quantized_gguf}")}',
         f"# Next (Ollama): ollama create {ollama_name} -f Modelfile && ollama run {ollama_name}",
         f"# Next (Apple Silicon MLX): {mlx_command}",
         "",
@@ -1059,7 +1114,11 @@ def _validate_output_dir(model_dir: str, output_dir: str) -> None:
         raise ValueError(f"{output_dir} exists and is not a directory")
     real_model = os.path.realpath(model_dir)
     real_out = os.path.realpath(output_dir)
-    if real_out == real_model or os.path.commonpath([real_out, real_model]) == real_out:
+    try:
+        is_ancestor = os.path.commonpath([real_out, real_model]) == real_out
+    except ValueError:
+        is_ancestor = False
+    if real_out == real_model or is_ancestor:
         raise ValueError("Export to another directory than the merged model")
     if os.path.isdir(output_dir) and os.listdir(output_dir):
         previous = os.path.join(output_dir, "config.json")

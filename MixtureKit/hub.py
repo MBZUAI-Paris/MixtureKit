@@ -95,16 +95,33 @@ def _cell(text: Any) -> str:
     return str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
-def _redacted(build: Dict[str, Any], is_local: Sequence[bool]) -> Dict[str, Any]:
-    """The build configuration without the local paths of the experts (private)."""
+def _redacted(
+    build: Dict[str, Any],
+    is_local: Sequence[bool],
+    adapter_is_local: Optional[Sequence[bool]] = None,
+    base_model_is_local: bool = False,
+) -> Dict[str, Any]:
+    """The build configuration without the local paths of the experts, adapters, or base model."""
     redacted = json.loads(json.dumps(build))
     redacted.pop("output_dir", None)
+    if "base_model" in redacted and redacted["base_model"] is not None:
+        if base_model_is_local or not _is_hub_id(redacted["base_model"]):
+            redacted["base_model"] = f"<local: {_local_basename(redacted['base_model'])}>"
     for i, expert in enumerate(redacted.get("experts", [])):
-        if not isinstance(expert, dict) or "model_id" not in expert:
+        if not isinstance(expert, dict):
             continue
-        local = is_local[i] if i < len(is_local) else False
-        if local or not _is_hub_id(expert["model_id"]):
-            expert["model_id"] = f"<local: {_local_basename(expert['model_id'])}>"
+        if "model_id" in expert and expert["model_id"] is not None:
+            local = is_local[i] if i < len(is_local) else False
+            if local or not _is_hub_id(expert["model_id"]):
+                expert["model_id"] = f"<local: {_local_basename(expert['model_id'])}>"
+        if "adapter_id" in expert and expert["adapter_id"] is not None:
+            a_local = (
+                adapter_is_local[i]
+                if adapter_is_local is not None and i < len(adapter_is_local)
+                else False
+            )
+            if a_local or not _is_hub_id(expert["adapter_id"]):
+                expert["adapter_id"] = f"<local: {_local_basename(expert['adapter_id'])}>"
     return redacted
 
 
@@ -158,9 +175,36 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         with open(build_file, encoding="utf-8") as f:
             build = json.load(f)
 
-    model_ids = list(config.get("expert_model_ids") or [e["model_id"] for e in (build or {}).get("experts", [])])
+    base_model = config.get("base_model") or (build or {}).get("base_model")
+    model_ids = list(
+        config.get("expert_model_ids")
+        or [e.get("model_id") or base_model for e in (build or {}).get("experts", [])]
+    )
     num_experts = int(config.get("num_experts") or len(model_ids))
     is_local = list(config.get("expert_is_local") or [not _is_hub_id(m) for m in model_ids])
+    if "expert_adapter_ids" in config and config["expert_adapter_ids"] is not None:
+        adapter_ids = list(config["expert_adapter_ids"])
+    elif build and any(isinstance(e, dict) and e.get("adapter_id") for e in build.get("experts", [])):
+        adapter_ids = [
+            e.get("adapter_id") if isinstance(e, dict) else None
+            for e in build.get("experts", [])
+        ]
+    else:
+        adapter_ids = []
+    has_adapters = any(bool(a) for a in adapter_ids)
+    if "expert_adapter_is_local" in config and config["expert_adapter_is_local"] is not None:
+        adapter_is_local = list(config["expert_adapter_is_local"])
+    else:
+        adapter_is_local = [(not _is_hub_id(a)) if a else False for a in adapter_ids]
+    if "base_model_is_local" in config:
+        base_model_is_local = bool(config["base_model_is_local"])
+    elif base_model and any(
+        m == base_model and loc for m, loc in zip(model_ids, is_local)
+    ):
+        base_model_is_local = True
+    else:
+        base_model_is_local = bool(base_model) and not _is_hub_id(base_model)
+
     names = list(config.get("expert_names") or model_ids)
     if len(names) < num_experts:
         names.extend(f"expert {i}" for i in range(len(names), num_experts))
@@ -187,12 +231,22 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         )
     name = repo_id or _local_basename(os.path.normpath(model_dir))
 
+    tags = ["mixturekit", "mixture-of-experts", "moe", method, "merge"]
+    if has_adapters:
+        tags.append("lora")
     front: Dict[str, Any] = {
         "library_name": "transformers",
         "pipeline_tag": "text-generation",
-        "tags": ["mixturekit", "mixture-of-experts", "moe", method, "merge"],
+        "tags": tags,
     }
-    hub_ids = sorted({m for m, local in zip(model_ids, is_local) if not local and _is_hub_id(m)})
+    hub_ids_set = {m for m, local in zip(model_ids, is_local) if m and not local and _is_hub_id(m)}
+    if base_model and not base_model_is_local and _is_hub_id(base_model):
+        hub_ids_set.add(base_model)
+    if has_adapters:
+        for adapter_id, a_local in zip(adapter_ids, adapter_is_local):
+            if adapter_id and not a_local and _is_hub_id(adapter_id):
+                hub_ids_set.add(adapter_id)
+    hub_ids = sorted(hub_ids_set)
     if hub_ids:
         front["base_model"] = hub_ids
         front["base_model_relation"] = "merge"
@@ -204,13 +258,33 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
             return f"local model `{_cell(_local_basename(model_id))}`"
         return f"[{_cell(model_id)}](https://huggingface.co/{model_id})"
 
+    def adapter_cell(adapter_id: Optional[str], local: bool) -> str:
+        if not adapter_id:
+            return "*(base)*"
+        if local or not _is_hub_id(adapter_id):  # never a private path
+            return f"local adapter `{_cell(_local_basename(adapter_id))}`"
+        return f"[{_cell(adapter_id)}](https://huggingface.co/{adapter_id})"
+
     row_list = []
     for i in range(num_experts):
         expert_name = names[i] if i < len(names) else f"expert {i}"
         expert_id = model_ids[i] if i < len(model_ids) else None
         expert_local = is_local[i] if i < len(is_local) else True
-        row_list.append(f"| {i} | {_cell(expert_name)} | {model_cell(expert_id, expert_local)} |")
+        if has_adapters:
+            a_id = adapter_ids[i] if i < len(adapter_ids) else None
+            a_local = adapter_is_local[i] if i < len(adapter_is_local) else True
+            row_list.append(
+                f"| {i} | {_cell(expert_name)} | {model_cell(expert_id, expert_local)} | "
+                f"{adapter_cell(a_id, a_local)} |"
+            )
+        else:
+            row_list.append(f"| {i} | {_cell(expert_name)} | {model_cell(expert_id, expert_local)} |")
     rows = "\n".join(row_list)
+    table_header = (
+        "| # | Expert | Model | Adapter |\n| --- | --- | --- | --- |\n"
+        if has_adapters
+        else "| # | Expert | Model |\n| --- | --- | --- |\n"
+    )
 
     details = [f"- Method: {title}: {how.format(k=top_k)}."]
     if method == "btx":
@@ -223,15 +297,42 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
     else:
         details.append(f"- Experts per token: {top_k} of {num_experts}")
         details.append(f"- Load balancing weight (alpha): {config.get('alpha', 0)}")
+        z_loss = config.get("router_z_loss_coef")
+        if isinstance(z_loss, (int, float)) and not isinstance(z_loss, bool) and z_loss > 0:
+            details.append(f"- Router z-loss coefficient (router_z_loss_coef): {z_loss}")
         bias_speed = config.get("router_bias_update_speed")
         if isinstance(bias_speed, (int, float)) and not isinstance(bias_speed, bool) and bias_speed > 0:
             details.append(f"- Aux-loss-free balancing (router_bias_update_speed): {bias_speed}")
-    if config.get("shared_weights"):
-        details.append(f"- Shared weights merge: `{_cell(config['shared_weights'])}`")
+        router_top_p = config.get("router_top_p")
+        if isinstance(router_top_p, (int, float)) and not isinstance(router_top_p, bool):
+            details.append(f"- Dynamic top-p routing (router_top_p): {router_top_p}")
+        capacity_factor = config.get("expert_capacity_factor")
+        if isinstance(capacity_factor, (int, float)) and not isinstance(capacity_factor, bool):
+            details.append(f"- Expert capacity factor (expert_capacity_factor): {capacity_factor}")
+    shared_weights = config.get("shared_weights")
+    if shared_weights:
+        if shared_weights == "dare_ties":
+            details.append(
+                "- Shared weights merge: `dare_ties` (Drop-And-REscale + TIES sign-consensus delta merge)"
+            )
+        else:
+            details.append(f"- Shared weights merge: `{_cell(shared_weights)}`")
     if config.get("router_init"):
         details.append(f"- Router initialization: `{_cell(config['router_init'])}`")
     if config.get("has_shared_expert"):
         details.append("- Shared expert: enabled (always-active shared feed-forward block)")
+    if has_adapters:
+        redacted_adapter_labels = [
+            f"`<local: {_cell(_local_basename(a))}>`"
+            if (a_loc or not _is_hub_id(a))
+            else f"`{_cell(a)}`"
+            for a, a_loc in zip(adapter_ids, adapter_is_local)
+            if a
+        ]
+        if redacted_adapter_labels:
+            details.append(
+                f"- LoRA adapters (`expert_adapter_ids`): {', '.join(redacted_adapter_labels)}"
+            )
     base_cls = config.get("base_model_class", "?")
     details.append(f"- Base architecture: `{_cell(base_cls)}`")
 
@@ -244,7 +345,7 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         MARKER,
         f"# {name}",
         f"A {num_experts}-expert {title} built with [MixtureKit]({REPOSITORY}) {intro_suffix}",
-        "| # | Expert | Model |\n| --- | --- | --- |\n" + rows,
+        table_header + rows,
         "\n".join(details),
         trained_line,
         "## Usage\n\nThe model loads with transformers (4.52 or later), MixtureKit is not needed:\n\n"
@@ -262,6 +363,12 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
             f"```bash\npip install mixturekit\n"
             f"mixturekit export {quoted_sh_name} {export_out} --verify\n```"
         )
+    serve_out = shlex.quote(f"{_local_basename(name)}-serve")
+    sections.append(
+        "## Deploy\n\n"
+        "Generate ready-to-run serving configs (vLLM, SGLang, llama.cpp / Ollama, or OpenAI-compatible FastAPI):\n\n"
+        f"```bash\nmixturekit serve-config {quoted_sh_name} {serve_out}\n```"
+    )
     sections.append(
         '## Inspect token routing\n\n```bash\npip install "mixturekit[vis]"\n'
         f"mixturekit visualize {quoted_sh_name}\n```"
@@ -278,7 +385,16 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
     if build:
         sections.append(
             "## Rebuild it\n\n```yaml\n"
-            + yaml.safe_dump(_redacted(build, is_local), sort_keys=False, allow_unicode=True)
+            + yaml.safe_dump(
+                _redacted(
+                    build,
+                    is_local,
+                    adapter_is_local=adapter_is_local,
+                    base_model_is_local=base_model_is_local,
+                ),
+                sort_keys=False,
+                allow_unicode=True,
+            )
             + "```\n\n```bash\nmixturekit build config.yaml\n```"
         )
     sections.append(f"## Citation\n\n```bibtex\n{CITATION}\n```")

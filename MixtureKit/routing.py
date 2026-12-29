@@ -169,10 +169,32 @@ class RoutingTrace:
             return torch.zeros(0, dtype=torch.float)
         return _normalized_entropy(weights)
 
+    def coactivation_matrix(self, threshold: float = 0.0) -> List[List[float]]:
+        """
+        (E, E) matrix where entry [i][j] is the fraction of (layer, token) positions
+        where both expert i and expert j had routing weight > threshold. The diagonal
+        [i][i] is the activation rate of expert i, and the matrix is symmetric.
+        """
+        n_experts = len(self.experts)
+        if n_experts == 0:
+            return []
+        counts = torch.zeros((n_experts, n_experts), dtype=torch.float64)
+        total = 0
+        for weights in self.layers.values():
+            if weights.shape[0] == 0:
+                continue
+            active = (weights.detach().cpu().float() > threshold).to(torch.float64)
+            counts += active.T @ active
+            total += int(weights.shape[0])
+        if total == 0:
+            return [[0.0] * n_experts for _ in range(n_experts)]
+        return [[float(val) for val in row] for row in (counts / total).tolist()]
+
     def summary(self, dead_threshold: float = 0.01) -> Dict[str, Any]:
         """
         Structured routing health summary including entropy, load imbalance (coefficient
-        of variation), and dead experts (receiving less than `dead_threshold` average load).
+        of variation), dead experts (receiving less than `dead_threshold` average load),
+        and expert co-activation matrix.
         """
         shares = self.expert_share()
         entropies = self.layer_entropy()
@@ -191,6 +213,7 @@ class RoutingTrace:
             avg_load_list = [0.0] * len(self.experts)
             load_imbalance_cv = 0.0
             dead_experts = []
+        coact = [[round(val, 4) for val in row] for row in self.coactivation_matrix()]
         return {
             "method": self.method,
             "num_tokens": len(self.tokens),
@@ -202,7 +225,294 @@ class RoutingTrace:
             "layer_entropy": entropies,
             "load_imbalance_cv": float(load_imbalance_cv),
             "dead_experts": dead_experts,
+            "coactivation_matrix": coact,
         }
+
+    def compare(self, other: "RoutingTrace", dead_threshold: float = 0.01) -> Dict[str, Any]:
+        """
+        Compares this trace ("before") against `other` ("after") on the same text.
+        Raises ValueError if the two traces have different token counts.
+        """
+        if not isinstance(other, RoutingTrace):
+            raise TypeError("other must be a RoutingTrace")
+        if len(self.tokens) != len(other.tokens):
+            raise ValueError(
+                f"Cannot compare routing traces with different token counts "
+                f"({len(self.tokens)} vs {len(other.tokens)})."
+            )
+        num_tokens = len(self.tokens)
+        dom_before = self.dominant_experts()
+        dom_after = other.dominant_experts()
+        if not dom_before and not dom_after:
+            flipped_indices: List[int] = []
+        elif len(dom_before) != len(dom_after):
+            flipped_indices = list(range(num_tokens))
+        else:
+            same_names = self.experts == other.experts
+            flipped_indices = [
+                i
+                for i, (b_idx, a_idx) in enumerate(zip(dom_before, dom_after))
+                if (
+                    b_idx != a_idx
+                    if same_names
+                    else self.experts[b_idx] != other.experts[a_idx]
+                )
+            ]
+
+        before_sum = self.summary(dead_threshold=dead_threshold)
+        after_sum = other.summary(dead_threshold=dead_threshold)
+        dead_before = list(before_sum["dead_experts"])
+        dead_after = list(after_sum["dead_experts"])
+        dead_after_set = set(dead_after)
+        other_experts_set = set(other.experts)
+        recovered_experts = [
+            name
+            for name in dead_before
+            if name in other_experts_set and name not in dead_after_set
+        ]
+
+        entropy_before = float(before_sum["mean_entropy"])
+        entropy_after = float(after_sum["mean_entropy"])
+        cv_before = float(before_sum["load_imbalance_cv"])
+        cv_after = float(after_sum["load_imbalance_cv"])
+
+        return {
+            "num_tokens": num_tokens,
+            "tokens": list(self.tokens),
+            "flipped_tokens": len(flipped_indices),
+            "flip_rate": len(flipped_indices) / max(1, num_tokens),
+            "flipped_indices": flipped_indices,
+            "entropy_before": entropy_before,
+            "entropy_after": entropy_after,
+            "entropy_delta": entropy_after - entropy_before,
+            "load_imbalance_cv_before": cv_before,
+            "load_imbalance_cv_after": cv_after,
+            "load_imbalance_cv_delta": cv_after - cv_before,
+            "dead_experts_before": dead_before,
+            "dead_experts_after": dead_after,
+            "recovered_experts": recovered_experts,
+            "expert_share_before": dict(before_sum["expert_share"]),
+            "expert_share_after": dict(after_sum["expert_share"]),
+        }
+
+    def compare_html(
+        self,
+        other: "RoutingTrace",
+        *,
+        title_before: str = "Before",
+        title_after: str = "After",
+        title: str = "Routing Comparison",
+    ) -> str:
+        """
+        Produces a self-contained, XSS-escaped HTML card comparing this trace ("before")
+        against `other` ("after") with KPI summary, side-by-side highlighted token views,
+        shared expert legend, and per-expert load comparison bars.
+        """
+        diff = self.compare(other)
+        flipped_set = set(diff["flipped_indices"])
+
+        all_experts: List[str] = list(self.experts)
+        for name in other.experts:
+            if name not in all_experts:
+                all_experts.append(name)
+        color_map = {name: PALETTE[i % len(PALETTE)] for i, name in enumerate(all_experts)}
+
+        esc_title = html.escape(title, quote=True)
+        esc_before = html.escape(title_before, quote=True)
+        esc_after = html.escape(title_after, quote=True)
+        esc_method_before = html.escape(self.method.upper(), quote=True)
+        esc_method_after = html.escape(other.method.upper(), quote=True)
+
+        def _delta_pill(delta: float, *, higher_is_better: bool) -> str:
+            if abs(delta) < 1e-6:
+                fg, bg, txt = "#57606a", "#f6f8fa", "0.00"
+            else:
+                good = (delta > 0) if higher_is_better else (delta < 0)
+                fg, bg = ("#1a7f37", "#dafbe1") if good else ("#cf222e", "#ffebe9")
+                txt = f"{delta:+.2f}"
+            return (
+                f"<span style='display:inline-block;padding:1px 6px;border-radius:10px;"
+                f"font-size:11px;font-weight:600;color:{fg};background:{bg};margin-left:6px'>"
+                f"{txt}</span>"
+            )
+
+        recovered = diff["recovered_experts"]
+        if recovered:
+            recovered_sub = html.escape(", ".join(recovered), quote=True)
+        else:
+            recovered_sub = (
+                f"dead: {len(diff['dead_experts_before'])} &rarr; "
+                f"{len(diff['dead_experts_after'])}"
+            )
+
+        kpi_card_style = (
+            "background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:8px 10px"
+        )
+        kpi_label_style = "font-size:11px;color:#57606a;text-transform:uppercase;letter-spacing:.03em"
+        kpi_val_style = "font-size:17px;font-weight:600;margin-top:2px;color:#1f2328"
+        kpi_sub_style = "font-size:11px;color:#57606a;margin-top:2px"
+
+        kpi_strip = (
+            "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));"
+            "gap:8px;margin:10px 0 12px'>"
+            f"<div style='{kpi_card_style}'>"
+            f"<div style='{kpi_label_style}'>Token Flip Rate</div>"
+            f"<div style='{kpi_val_style}'>{diff['flip_rate']:.1%}</div>"
+            f"<div style='{kpi_sub_style}'>{diff['flipped_tokens']} / {diff['num_tokens']} tokens</div>"
+            "</div>"
+            f"<div style='{kpi_card_style}'>"
+            f"<div style='{kpi_label_style}'>Mean Entropy</div>"
+            f"<div style='{kpi_val_style}'>{diff['entropy_before']:.2f} &rarr; "
+            f"{diff['entropy_after']:.2f}"
+            f"{_delta_pill(diff['entropy_delta'], higher_is_better=True)}</div>"
+            f"<div style='{kpi_sub_style}'>0 = collapsed, 1 = uniform</div>"
+            "</div>"
+            f"<div style='{kpi_card_style}'>"
+            f"<div style='{kpi_label_style}'>Load Imbalance (CV)</div>"
+            f"<div style='{kpi_val_style}'>{diff['load_imbalance_cv_before']:.2f} &rarr; "
+            f"{diff['load_imbalance_cv_after']:.2f}"
+            f"{_delta_pill(diff['load_imbalance_cv_delta'], higher_is_better=False)}</div>"
+            f"<div style='{kpi_sub_style}'>lower is more balanced</div>"
+            "</div>"
+            f"<div style='{kpi_card_style}'>"
+            f"<div style='{kpi_label_style}'>Dead Experts Recovered</div>"
+            f"<div style='{kpi_val_style}'>{len(recovered)}</div>"
+            f"<div style='{kpi_sub_style}'>{recovered_sub}</div>"
+            "</div>"
+            "</div>"
+        )
+
+        dom_before = self.dominant_experts()
+        dom_after = other.dominant_experts()
+
+        def _render_panel(trace: "RoutingTrace", panel_title_esc: str, method_esc: str) -> str:
+            weights = trace.mean_weights().tolist()
+            dominant = trace.dominant_experts()
+            spans = []
+            for idx, token in enumerate(trace.tokens):
+                if trace.experts and idx < len(dominant):
+                    exp_idx = dominant[idx]
+                    exp_name = trace.experts[exp_idx]
+                    colour = color_map.get(exp_name, PALETTE[exp_idx % len(PALETTE)])
+                    row = weights[idx]
+                    alpha = 0.25 + 0.65 * row[exp_idx]
+                    tip_parts = [
+                        f"{trace.experts[e]}: {w:.0%}" for e, w in enumerate(row) if w > 0.005
+                    ]
+                else:
+                    colour = "#d0d7de"
+                    alpha = 0.3
+                    tip_parts = []
+                is_flipped = idx in flipped_set
+                if is_flipped:
+                    b_name = self.experts[dom_before[idx]] if self.experts and idx < len(dom_before) else "none"
+                    a_name = other.experts[dom_after[idx]] if other.experts and idx < len(dom_after) else "none"
+                    tip_parts.insert(0, f"Flipped: {b_name} -> {a_name}")
+                    border_css = (
+                        "border:2px solid #1f2328;font-weight:600;"
+                        "box-shadow:0 1px 2px rgba(31,35,40,0.18);"
+                    )
+                else:
+                    border_css = "border:1px solid transparent;"
+                tip = " | ".join(tip_parts)
+                text = html.escape(token).replace("\n", "↵<br>") or "&nbsp;"
+                spans.append(
+                    f"<span title='{html.escape(tip, quote=True)}' "
+                    f"style='background:{_rgba(colour, alpha)};{border_css}"
+                    f"border-radius:4px;padding:1px 3px;margin:1px 0;white-space:pre-wrap'>"
+                    f"{text}</span>"
+                )
+            return (
+                "<div style='background:#ffffff;border:1px solid #d0d7de;border-radius:6px;"
+                "padding:10px 12px'>"
+                f"<div style='font-weight:600;font-size:13px;margin-bottom:4px'>{panel_title_esc}"
+                f" <span style='font-weight:400;font-size:11px;color:#57606a'>· {method_esc} · "
+                f"{len(trace.layers)} layers</span></div>"
+                f"<div dir='auto' style='font-size:14px;line-height:2.1'>{''.join(spans)}</div>"
+                "</div>"
+            )
+
+        panels = (
+            "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));"
+            "gap:12px;margin-bottom:12px'>"
+            + _render_panel(self, esc_before, esc_method_before)
+            + _render_panel(other, esc_after, esc_method_after)
+            + "</div>"
+        )
+
+        legend_items = [
+            (
+                "<span style='display:inline-block;margin:2px 10px 2px 0'>"
+                f"<span style='display:inline-block;width:12px;height:12px;border-radius:3px;"
+                f"background:{color_map[name]};vertical-align:middle;margin-right:5px'></span>"
+                f"{html.escape(name, quote=True)}</span>"
+            )
+            for name in all_experts
+        ]
+        legend_items.append(
+            "<span style='display:inline-block;margin:2px 10px 2px 0'>"
+            "<span style='display:inline-block;width:12px;height:12px;border-radius:3px;"
+            "border:2px solid #1f2328;background:#f6f8fa;vertical-align:middle;"
+            "margin-right:5px;box-sizing:border-box'></span>"
+            "Flipped dominant expert</span>"
+        )
+        legend = f"<div style='font-size:12px;margin-bottom:10px'>{''.join(legend_items)}</div>"
+
+        load_before = self.summary()["expert_load"]
+        load_after = other.summary()["expert_load"]
+        bar_rows = []
+        for name in all_experts:
+            lb = float(load_before.get(name, 0.0))
+            la = float(load_after.get(name, 0.0))
+            colour = color_map[name]
+            esc_name = html.escape(name, quote=True)
+            wb = max(0.0, min(100.0, lb * 100.0))
+            wa = max(0.0, min(100.0, la * 100.0))
+            bar_rows.append(
+                "<div style='margin-bottom:6px'>"
+                "<div style='display:flex;justify-content:space-between;font-size:12px;"
+                "margin-bottom:2px'>"
+                f"<span><span style='display:inline-block;width:9px;height:9px;border-radius:2px;"
+                f"background:{colour};vertical-align:middle;margin-right:6px'></span>"
+                f"<strong>{esc_name}</strong></span>"
+                f"<span style='color:#57606a'>{lb:.1%} &rarr; {la:.1%} ({la - lb:+.1%})</span>"
+                "</div>"
+                "<div style='background:#eef1f4;border-radius:3px;height:6px;overflow:hidden;"
+                "margin-bottom:2px'>"
+                f"<div title='{esc_before}: {lb:.1%}' style='width:{wb:.1f}%;height:100%;"
+                f"background:{_rgba(colour, 0.45)}'></div></div>"
+                "<div style='background:#eef1f4;border-radius:3px;height:7px;overflow:hidden'>"
+                f"<div title='{esc_after}: {la:.1%}' style='width:{wa:.1f}%;height:100%;"
+                f"background:{colour}'></div></div>"
+                "</div>"
+            )
+
+        bars_section = (
+            "<div style='background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;"
+            "padding:10px 12px'>"
+            f"<div style='font-weight:600;font-size:12px;color:#1f2328;margin-bottom:6px'>"
+            f"Per-expert mean load "
+            f"<span style='font-weight:400;color:#57606a'>(top bar: {esc_before}, "
+            f"bottom bar: {esc_after})</span></div>"
+            f"{''.join(bar_rows)}"
+            "</div>"
+            if bar_rows
+            else ""
+        )
+
+        return (
+            "<div style='font-family:system-ui,sans-serif;line-height:1.5;color:#1f2328;"
+            "background:#ffffff;padding:14px 16px;border-radius:8px;border:1px solid #d0d7de'>"
+            f"<div style='font-weight:600;font-size:16px'>{esc_title}</div>"
+            f"<div style='font-size:12px;color:#57606a;margin-top:2px'>"
+            f"{esc_before} ({esc_method_before}) vs {esc_after} ({esc_method_after}) · "
+            f"hover any token for per-expert weights</div>"
+            f"{kpi_strip}"
+            f"{legend}"
+            f"{panels}"
+            f"{bars_section}"
+            "</div>"
+        )
 
     def to_json(self, indent: int = 2) -> str:
         """Serializes the routing summary, per-token weights, and per-layer loads to JSON."""

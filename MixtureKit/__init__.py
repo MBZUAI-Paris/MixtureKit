@@ -16,6 +16,7 @@ __all__ = [
     "run_ablation",
     "generate_serving_bundle",
     "gguf_quantization_plan",
+    "RouterHealthCallback",
 ]
 
 _LAZY_EXPORTS = {
@@ -29,6 +30,7 @@ _LAZY_EXPORTS = {
     "run_ablation": (".ablation", "run_ablation"),
     "generate_serving_bundle": (".serve", "generate_serving_bundle"),
     "gguf_quantization_plan": (".export", "gguf_quantization_plan"),
+    "RouterHealthCallback": (".training", "RouterHealthCallback"),
 }
 
 
