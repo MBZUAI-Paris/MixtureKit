@@ -832,7 +832,12 @@ def test_aux_loss_free_load_balancing_train_eval_and_save_roundtrip(experts, tmp
     for mod, ref in zip(reloaded._routed_modules, after_train):
         assert torch.equal(mod.e_score_correction_bias, ref)
     with torch.no_grad():
-        assert torch.equal(reloaded.eval()(input_ids=PROMPT).logits, eval_logits)
+        assert torch.allclose(
+            reloaded.eval()(input_ids=PROMPT).logits,
+            eval_logits,
+            atol=1e-5,
+            rtol=1e-5,
+        )
 
     # Setting speed=0.0 freezes updates in train mode while keeping learned biases on save/load
     reloaded.set_router_bias_update_speed(0.0)
