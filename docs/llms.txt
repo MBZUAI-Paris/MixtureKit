@@ -1,0 +1,76 @@
+# MixtureKit
+
+> Open-source framework (MBZUAI-Paris, ACL 2026 System Demonstrations, BSD-3-Clause) for composing, calibrating, training, visualizing, steering, compressing, and exporting Mixture-of-Experts (MoE) LLMs and VLMs from Hugging Face checkpoints or PEFT LoRA adapters.
+
+## Links
+- GitHub: https://github.com/MBZUAI-Paris/MixtureKit
+- Docs: https://mbzuai-paris.github.io/MixtureKit/
+- Interactive Studio Demo (zero GPU): https://mbzuai-paris.github.io/MixtureKit/studio/
+- PyPI: https://pypi.org/project/mixturekit/
+- ACL 2026 Paper: https://aclanthology.org/2026.acl-demo.15/
+- arXiv: https://arxiv.org/abs/2512.12121
+- Colab Quickstart: https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/build_your_own_moe.ipynb
+
+## Install
+```bash
+pip install mixturekit                  # build, calibrate, prune, upcycle, compress, expand, export, inspect
+pip install "mixturekit[vis]"           # + MixtureKit Studio (React/FastAPI) & Streamlit visualizer
+pip install "mixturekit[train,vis]"     # + TRL/PEFT/Accelerate/DeepSpeed router training
+pip install "mixturekit[bench]"         # + lm-evaluation-harness benchmarking
+```
+
+## Core CLI Commands
+- `mixturekit init --preset traditional|lora-moe|della|btx|bts|vlm|heterogeneous|ablation`: generate a starter YAML config.
+- `mixturekit build config.yaml [--dry-run] [--dtype bfloat16|float16|float32] [--output DIR]`: stream-merge experts (or zero-disk LoRA adapters via `base_model` + `adapter_id`) on a laptop.
+- `mixturekit upcycle MODEL MODEL_TYPE --num-splits 4 --top-k 2 [--shared-expert]`: dense-to-MoE fine-grained neuron upcycling.
+- `mixturekit calibrate MODEL [--data FILE] --method ridge|prototype`: closed-form router calibration in seconds.
+- `mixturekit train train_config.yaml`: router / stitch training with Switch aux loss, DeepSeek-V3 aux-loss-free bias (`router_bias_update_speed`), ST-MoE z-loss (`router_z_loss_coef`), live `RouterHealthCallback`, and optional LoRA.
+- `mixturekit studio [MODEL] [--compare MODEL_B] [--port 7860]`: 60fps React/TypeScript + FastAPI routing & SteerMoE workbench.
+- `mixturekit visualize MODEL [--text ...] [--compare MODEL_B] [--prompts-file corpus.yaml] [--html OUT] [--json OUT] [--csv OUT]`: HTML routing trace, before-vs-after diff, or interactive corpus report.
+- `mixturekit steer MODEL --pos pos.txt --neg neg.txt`: SteerMoE (ICLR 2026) contrastive behavioral expert discovery.
+- `mixturekit compress MODEL OUT --rank 16`: D²-MoE / MoE-SVD Delta-SVD expert compression.
+- `mixturekit expand MODEL OUT --add-experts 1 [--prompts FILE]`: progressive MoE expert expansion.
+- `mixturekit prune MODEL --output OUT --prompts FILE`: drop dead experts.
+- `mixturekit merge-experts MODEL --output OUT --method average|slerp|subspace_svd`: consolidate redundant co-activating experts.
+- `mixturekit audit-quant MODEL --format int|mxfp4 --prompts FILE`: quantify INT2–INT8 & OCP MXFP4 router sensitivity (`ffn_gate_inp=f32`).
+- `mixturekit ablate ablation.yaml --output OUT`: head-to-head Traditional vs. BTX vs. BTS comparison table.
+- `mixturekit export MODEL OUT [--target mixtral|qwen2_moe|qwen3_moe|granite_moe|olmoe] [--verify] [--verify-logits] [--fused-experts] [--gguf-script]`: export native HF MoE weights (zero `trust_remote_code`, ready for GGUF/llama.cpp/Ollama/vLLM/SGLang/MLX).
+- `mixturekit serve-config MODEL OUT`: generate vLLM (`VLLM_PLUGINS=mixturekit`), SGLang, FastAPI, and 2-stage `llama-imatrix` GGUF / Ollama deployment configs.
+- `mixturekit benchmark bench.yaml`: side-by-side `lm-evaluation-harness` scoring + active parameter table.
+- `mixturekit inspect TARGET [--json]` / `mixturekit doctor` / `mixturekit upgrade MODEL` / `mixturekit push MODEL ORG/NAME`.
+
+## Key YAML Config Options (`build_moe`)
+- `moe_method`: `traditional` | `btx` | `bts`
+- `model_type`: unique checkpoint identifier
+- `base_model`: optional shared base model for zero-disk streaming LoRA-to-MoE (`experts: [{expert_name, adapter_id}]`)
+- `num_experts_per_tok`: top-k experts per token
+- `shared_weights`: `average` | `base` | `slerp` | `multi_slerp` | `task_arithmetic` | `ties` | `dare_ties` | `della` | `activation`
+- `router_init`: `none` | `uniform` | `random` | `cheap_embed` | `hidden`
+- `routing_strategy`: `topk_softmax` | `softmax_topk`
+- `shared_expert`: optional expert index, name, or `"average"` (Traditional MoE)
+- `preserve_vision`: `true` to keep VLM vision towers & multimodal projectors intact
+- `align_vocabularies`: `true` to align mismatched/extended tokenizers by token string
+- `router_top_p`, `expert_capacity_factor`, `router_bias_update_speed`, `router_z_loss_coef`, `use_batched_experts`
+
+## Python API
+```python
+from MixtureKit import (
+    build_moe, upcycle_dense_to_moe, calibrate_routers,
+    analyze_experts, prune_experts, merge_redundant_experts,
+    compress_experts_svd, expand_experts,
+    discover_behavioral_experts, expert_steering, steered_generate,
+    audit_quantization, run_ablation, generate_serving_bundle,
+    trace_corpus, create_studio_app,
+)
+```
+
+## Documentation Pages
+- Quickstart: https://mbzuai-paris.github.io/MixtureKit/quickstart.html
+- Methods (BTX / Traditional / BTS): https://mbzuai-paris.github.io/MixtureKit/methods.html
+- Configuration Reference: https://mbzuai-paris.github.io/MixtureKit/configuration.html
+- CLI Reference: https://mbzuai-paris.github.io/MixtureKit/cli.html
+- Training & Router Telemetry: https://mbzuai-paris.github.io/MixtureKit/training.html
+- Visualizer & MixtureKit Studio: https://mbzuai-paris.github.io/MixtureKit/visualizer.html
+- Native Export, GGUF & vLLM Plugin: https://mbzuai-paris.github.io/MixtureKit/export.html
+- Benchmarks: https://mbzuai-paris.github.io/MixtureKit/benchmark.html
+- API Reference: https://mbzuai-paris.github.io/MixtureKit/api.html

@@ -32,6 +32,10 @@ def test_model_card_includes_new_metadata_and_escapes_markdown(experts, tmp_path
     # Markdown table cell escapes pipe and newline
     assert "math\\|v1 line2" in card
     assert "my-org/cardmeta" in card
+    # Viral Built-with-MixtureKit and MixtureKit Studio badges + studio CLI snippet
+    assert "[![Built with MixtureKit]" in card
+    assert "[![MixtureKit Studio]" in card
+    assert "mixturekit studio my-org/cardmeta" in card
 
 
 def test_write_model_card_refreshes_unmodified_and_preserves_user_edits(experts, build, tmp_path):

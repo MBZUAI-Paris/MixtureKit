@@ -2093,9 +2093,55 @@ def _expand(args: argparse.Namespace) -> int:
     return 0
 
 
+def _init(args: argparse.Namespace) -> int:
+    from .init_cmd import list_presets, write_preset_config
+
+    if args.list:
+        presets = list_presets()
+        if args.json:
+            print(json.dumps(presets, indent=2))
+        else:
+            print("Available MixtureKit starter presets:")
+            width = max(len(name) for name in presets) + 2
+            for name, desc in presets.items():
+                print(f"  {name:<{width}} {desc}")
+        return 0
+
+    try:
+        result = write_preset_config(args.preset, args.output, force=bool(args.force))
+    except (ValueError, FileExistsError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Wrote {result['preset']} starter config to {result['path']}")
+        print("\nNext steps:")
+        for step in result["next_steps"]:
+            print(f"  {step}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="mixturekit", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
+
+    from .init_cmd import PRESETS
+
+    init_cmd = commands.add_parser(
+        "init", help="generate a commented starter YAML config for common MoE workflows"
+    )
+    init_cmd.add_argument(
+        "--preset",
+        choices=tuple(PRESETS.keys()),
+        default="traditional",
+        help="workflow preset to scaffold (default: traditional)",
+    )
+    init_cmd.add_argument("--output", help="where to write the YAML file (default depends on preset)")
+    init_cmd.add_argument("--list", action="store_true", help="list available presets and exit")
+    init_cmd.add_argument("--force", action="store_true", help="overwrite an existing file")
+    init_cmd.add_argument("--json", action="store_true", help="print result as JSON")
+    init_cmd.set_defaults(handler=_init)
 
     build = commands.add_parser("build", help="merge experts into a Mixture-of-Experts")
     build.add_argument("config", help="a YAML file with the build_moe configuration")

@@ -453,7 +453,9 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
     sections = [
         "---\n" + yaml.safe_dump(front, sort_keys=False, allow_unicode=True) + "---",
         MARKER,
-        f"# {name}",
+        f"# {name}\n\n"
+        f"[![Built with MixtureKit](https://img.shields.io/badge/Built%20with-MixtureKit-10b981)]({REPOSITORY}) "
+        f"[![MixtureKit Studio](https://img.shields.io/badge/Inspect%20in-MixtureKit%20Studio-6366f1)](https://mbzuai-paris.github.io/MixtureKit/studio/)",
         f"A {num_experts}-expert {title} built with [MixtureKit]({REPOSITORY}) {intro_suffix}",
         table_header + rows,
         "\n".join(details),
@@ -498,6 +500,8 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         )
     sections.append(
         '## Inspect token routing\n\n```bash\npip install "mixturekit[vis]"\n'
+        f"mixturekit studio {quoted_sh_name}\n"
+        f"# or generate a static HTML trace:\n"
         f"mixturekit visualize {quoted_sh_name}\n```"
     )
     benchmark_file = os.path.join(model_dir, "benchmark.md")

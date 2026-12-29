@@ -46,6 +46,7 @@ jobs:
           npm run build
           cd ..
           cp -r MixtureKit/_studio_dist docs/_build/html/studio
+          cp docs/llms.txt docs/_build/html/llms.txt
           touch docs/_build/html/.nojekyll
       - uses: actions/upload-pages-artifact@v4
         if: github.ref == 'refs/heads/main'

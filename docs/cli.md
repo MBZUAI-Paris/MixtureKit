@@ -1,6 +1,7 @@
 # Command line
 
 ```text
+mixturekit init [--preset NAME] [--output FILE] [--list] [--force] [--json]
 mixturekit build CONFIG.yaml [--output DIR] [--dtype bfloat16|float16|float32] [--no-streaming]
                              [--dry-run] [--push-to-hub ORG/NAME] [--private]
 mixturekit inspect TARGET [--dtype bfloat16|float16|float32] [--json]
@@ -40,6 +41,13 @@ mixturekit ablate CONFIG.yaml [--output DIR] [--device cuda|mps|cpu] [--json]
 mixturekit serve-config MODEL OUTPUT [--quant Q4_K_M] [--port 8000] [--tp 1] [--json]
 mixturekit benchmark CONFIG.yaml
 ```
+
+`init`
+: Scaffolds a ready-to-edit YAML configuration from one of 8 curated presets (`traditional`,
+  `lora-moe`, `della`, `btx`, `bts`, `vlm`, `heterogeneous`, `ablation`). Pass `--list` to
+  view all presets, `--preset NAME` to choose a template, `--output FILE` (default
+  `mixturekit.yaml`), `--force` to overwrite an existing file, or `--json` for
+  machine-readable output.
 
 `build`
 : Merges the experts described in the YAML file (see {doc}`configuration`) — including
