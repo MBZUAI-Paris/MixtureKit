@@ -34,12 +34,45 @@ from .MoeExperts import MoeExperts, _legacy_rope_fields
 
 VALID_METHODS = ("btx", "traditional", "bts")
 VALID_DTYPES = ("bfloat16", "float16", "float32")
+VALID_SHARED_WEIGHTS = (
+    "average",
+    "base",
+    "slerp",
+    "task_arithmetic",
+    "ties",
+    "dare_ties",
+    "activation",
+)
 _EXPORT_DISPLAY_NAMES = {
     "mixtral": "Mixtral",
     "qwen3_moe": "Qwen3-MoE",
     "qwen2_moe": "Qwen2-MoE",
     "granite_moe": "Granite-MoE",
+    "olmoe": "OLMoE",
 }
+_NATIVE_MOE_ARCHS = frozenset(
+    {
+        "MixtralForCausalLM",
+        "Qwen2MoeForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "GraniteMoeForCausalLM",
+        "OlmoeForCausalLM",
+        "OLMoEForCausalLM",
+    }
+)
+_NATIVE_MOE_MODEL_TYPES = frozenset({"mixtral", "qwen2_moe", "qwen3_moe", "granite_moe", "olmoe"})
+_VISION_MODULES = frozenset(
+    {
+        "vision_tower",
+        "vision_model",
+        "visual",
+        "multi_modal_projector",
+        "mm_projector",
+        "vision_encoder",
+        "image_encoder",
+        "audio_tower",
+    }
+)
 
 
 def _human_params(n: int) -> str:
@@ -109,6 +142,9 @@ def _export_eligibility(
             return "none", "BTS runs all experts in parallel with stitch layers (no native export)"
         return "none", "Not a MixtureKit traditional MoE model"
 
+    if config_dict.get("preserve_vision"):
+        return "none", "Multimodal (preserve_vision=True) checkpoints have no native text-only MoE export target"
+
     if not base_model_class or base_model_class not in TARGETS:
         supported = ", ".join(sorted(TARGETS))
         return "none", f"Base architecture {base_model_class!r} has no native target (supported: {supported})"
@@ -138,6 +174,27 @@ def _estimate_shards(tensor_byte_sizes: List[int], max_shard_size: str = "9GB") 
     return shards
 
 
+def _resolve_multimodal_model_class(cfg: Any) -> Any:
+    """Resolve the full multimodal model class (e.g. Gemma3ForConditionalGeneration) for a VLM config."""
+    for arch in getattr(cfg, "architectures", None) or []:
+        cls = getattr(transformers, arch, None)
+        if cls is not None:
+            return cls
+    auto_img2txt = getattr(transformers, "AutoModelForImageTextToText", None)
+    if auto_img2txt is not None:
+        mapping = getattr(auto_img2txt, "_model_mapping", None)
+        if mapping is not None and type(cfg) in mapping:
+            return auto_img2txt
+    auto_v2s = getattr(transformers, "AutoModelForVision2Seq", None)
+    if auto_v2s is not None:
+        mapping = getattr(auto_v2s, "_model_mapping", None)
+        if mapping is not None and type(cfg) in mapping:
+            return auto_v2s
+    if auto_img2txt is not None:
+        return auto_img2txt
+    return AutoModelForCausalLM
+
+
 def _is_routed_name(
     param_name: str,
     moe_method: str,
@@ -145,7 +202,10 @@ def _is_routed_name(
     router_layers_index: List[Any],
     matched_out: set[str],
 ) -> bool:
-    block_ids = [int(part) for part in param_name.split(".") if part.isdigit()]
+    parts = param_name.split(".")
+    if any(seg in _VISION_MODULES for seg in parts):
+        return False
+    block_ids = [int(part) for part in parts if part.isdigit()]
     if len(block_ids) != 1:
         return False
     if moe_method != "traditional":
@@ -286,6 +346,31 @@ def inspect_config(
         )
     router_z_loss_coef = float(raw_z_loss)
 
+    shared_weights = config.get("shared_weights")
+    if shared_weights is not None:
+        if not isinstance(shared_weights, str) or shared_weights not in VALID_SHARED_WEIGHTS:
+            raise ValueError(
+                f"Invalid shared_weights {shared_weights!r}: must be one of {', '.join(VALID_SHARED_WEIGHTS)}"
+            )
+        if shared_weights == "slerp" and moe_method != "bts" and num_experts != 2:
+            raise ValueError(
+                f"shared_weights='slerp' requires exactly 2 experts, got {num_experts}"
+            )
+
+    raw_preserve_vision = config.get("preserve_vision", False)
+    if raw_preserve_vision is None:
+        raw_preserve_vision = False
+    if not isinstance(raw_preserve_vision, bool):
+        raise ValueError(f"preserve_vision must be a boolean, got {raw_preserve_vision!r}")
+    preserve_vision = raw_preserve_vision
+
+    raw_batched = config.get("use_batched_experts", False)
+    if raw_batched is None:
+        raw_batched = False
+    if not isinstance(raw_batched, bool):
+        raise ValueError(f"use_batched_experts must be a boolean, got {raw_batched!r}")
+    use_batched_experts = raw_batched
+
     resolved_dtype = dtype or config.get("dtype") or "bfloat16"
     if resolved_dtype not in VALID_DTYPES:
         raise ValueError(f"dtype must be one of {', '.join(VALID_DTYPES)}, got {resolved_dtype!r}")
@@ -306,7 +391,20 @@ def inspect_config(
             config_cache[mid] = AutoConfig.from_pretrained(mid, trust_remote_code=True)
         raw_configs.append(config_cache[mid])
     multimodal = any(cfg.get_text_config() is not cfg for cfg in raw_configs)
-    if multimodal:
+    if multimodal and preserve_vision:
+        if not all(cfg.get_text_config() is not cfg for cfg in raw_configs):
+            raise ValueError(
+                "preserve_vision=True requires all experts to be multimodal models"
+            )
+        vlm_types = {type(cfg) for cfg in raw_configs}
+        if len(vlm_types) > 1:
+            raise ValueError(
+                "preserve_vision=True requires experts with the same multimodal architecture: "
+                f"{sorted(t.__name__ for t in vlm_types)}"
+            )
+        model_cls: Any = _resolve_multimodal_model_class(raw_configs[0])
+        effective_configs = raw_configs
+    elif multimodal:
         text_types = {type(cfg.get_text_config()) for cfg in raw_configs}
         if len(text_types) > 1:
             raise ValueError(
@@ -314,7 +412,7 @@ def inspect_config(
                 f"{sorted(t.__name__ for t in text_types)}"
             )
         text_cfg_cls = next(iter(text_types))
-        model_cls: Any = MODEL_FOR_CAUSAL_LM_MAPPING.get(text_cfg_cls, AutoModelForCausalLM)
+        model_cls = MODEL_FOR_CAUSAL_LM_MAPPING.get(text_cfg_cls, AutoModelForCausalLM)
         effective_configs = [cfg.get_text_config() for cfg in raw_configs]
     else:
         model_cls = AutoModelForCausalLM
@@ -337,6 +435,10 @@ def inspect_config(
             else:
                 seen_ids[tid] = name
         adapter_id = entry.get("adapter_id")
+        text_cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+        vocab_size = getattr(model.config, "vocab_size", None)
+        if vocab_size is None:
+            vocab_size = getattr(text_cfg, "vocab_size", None)
         expert_meta.append(
             {
                 "name": entry.get("expert_name") or adapter_id or entry["model_id"],
@@ -346,7 +448,8 @@ def inspect_config(
                 "adapter_is_local": os.path.isdir(adapter_id) if adapter_id else False,
                 "model_class": type(model).__name__,
                 "config_dict": model.config.to_dict(),
-                "vocab_size": getattr(model.config, "vocab_size", None),
+                "text_config_dict": text_cfg.to_dict() if text_cfg is not model.config else model.config.to_dict(),
+                "vocab_size": vocab_size,
                 "tensors": tensors,
                 "tied_copies": tied_copies,
             }
@@ -383,9 +486,20 @@ def inspect_config(
             selected_idx = idx
 
     ref_config_dict = expert_meta[selected_idx]["config_dict"]
+    ref_text_config_dict = expert_meta[selected_idx]["text_config_dict"]
     base_model_class = expert_meta[selected_idx]["model_class"]
-    n_blocks = int(ref_config_dict.get("n_layer") or ref_config_dict.get("num_hidden_layers") or 0)
-    hidden_size = int(ref_config_dict.get("hidden_size") or 0)
+    n_blocks = int(
+        ref_config_dict.get("n_layer")
+        or ref_config_dict.get("num_hidden_layers")
+        or ref_text_config_dict.get("n_layer")
+        or ref_text_config_dict.get("num_hidden_layers")
+        or 0
+    )
+    hidden_size = int(
+        ref_config_dict.get("hidden_size")
+        or ref_text_config_dict.get("hidden_size")
+        or 0
+    )
 
     if moe_method == "traditional" or not router_layers_index_cfg:
         resolved_layers_index = list(range(n_blocks))
@@ -397,9 +511,13 @@ def inspect_config(
         )
 
     warnings_list: List[str] = []
-    if multimodal:
+    if multimodal and not preserve_vision:
         warnings_list.append(
             f"Multimodal experts detected: merging language model via {base_model_class} (vision tower dropped)."
+        )
+    elif preserve_vision and not multimodal:
+        warnings_list.append(
+            "preserve_vision=True was set, but the experts are text-only (no vision tower detected)."
         )
 
     matched_router_layers: set[str] = set()
@@ -529,7 +647,10 @@ def inspect_config(
     estimated_shards = _estimate_shards(planned_sizes, max_shard_size=max_shard_size)
     peak_streaming_ram_bytes = largest_tensor_bytes * num_experts
 
-    export_target, export_reason = _export_eligibility(moe_method, base_model_class, ref_config_dict)
+    export_cfg = dict(ref_config_dict)
+    if preserve_vision:
+        export_cfg["preserve_vision"] = True
+    export_target, export_reason = _export_eligibility(moe_method, base_model_class, export_cfg)
 
     resolved_router_layers = (
         [layer for layer in router_layers_cfg if layer in matched_router_layers]
@@ -553,9 +674,11 @@ def inspect_config(
         "router_bias_update_speed": router_bias_update_speed,
         "router_z_loss_coef": router_z_loss_coef,
         "multimodal": multimodal,
+        "preserve_vision": preserve_vision,
+        "use_batched_experts": use_batched_experts,
         "router_layers": resolved_router_layers,
         "router_layers_index": resolved_layers_index,
-        "shared_weights": config.get("shared_weights"),
+        "shared_weights": shared_weights,
         "router_init": config.get("router_init"),
         "has_shared_expert": config.get("shared_expert") is not None or bool(config.get("has_shared_expert", False)),
         "has_lora_adapters": has_lora_adapters,
@@ -653,6 +776,7 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
     routed_parameters = 0
     router_count = 0
     stitch_count = 0
+    has_vision_weights = False
 
     for path in weight_files:
         with safe_open(path, framework="pt") as handle:
@@ -666,12 +790,18 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
                 tensor_count += 1
                 stored_parameters += numel
                 dtypes_seen[dtype_label] = dtypes_seen.get(dtype_label, 0) + numel
-                if ".experts." in key:
+                if (
+                    ".experts." in key
+                    or ".block_sparse_moe.input_linear" in key
+                    or ".block_sparse_moe.output_linear" in key
+                ):
                     routed_parameters += numel
-                if key.endswith(".gate.weight"):
+                if key.endswith(".gate.weight") or key.endswith(".router.layer.weight"):
                     router_count += 1
                 if ".stitches." in key:
                     stitch_count += 1
+                if not has_vision_weights and any(seg in _VISION_MODULES for seg in key.split(".")):
+                    has_vision_weights = True
 
     primary_dtype = (
         str(config.get("dtype") or config.get("torch_dtype") or "").replace("torch.", "")
@@ -736,6 +866,22 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
             tokenizer_portable = False
 
     is_mixturekit = moe_method in VALID_METHODS
+    is_native_moe = (not is_mixturekit) and (
+        bool(set(architectures) & _NATIVE_MOE_ARCHS)
+        or (model_type in _NATIVE_MOE_MODEL_TYPES)
+        or (moe_method is None and bool(num_experts) and bool(top_k) and routed_parameters > 0)
+    )
+    preserve_vision = bool(
+        config.get("preserve_vision")
+        if "preserve_vision" in config
+        else (build or {}).get("preserve_vision", False)
+    )
+    multimodal = bool(preserve_vision or "vision_config" in config or has_vision_weights)
+    use_batched_experts = bool(
+        config.get("use_batched_experts")
+        if "use_batched_experts" in config
+        else (build or {}).get("use_batched_experts", False)
+    )
     modeling_files_present = (
         os.path.isfile(os.path.join(model_dir, f"modeling_{model_type}.py"))
         and os.path.isfile(os.path.join(model_dir, f"configuration_{model_type}.py"))
@@ -744,7 +890,10 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
     )
     needs_upgrade = is_mixturekit and not bool(base_model_class)
 
-    export_target, export_reason = _export_eligibility(moe_method, base_model_class, config)
+    export_cfg = dict(config)
+    if preserve_vision:
+        export_cfg["preserve_vision"] = True
+    export_target, export_reason = _export_eligibility(moe_method, base_model_class, export_cfg)
 
     warnings_list: List[str] = []
     if needs_upgrade:
@@ -762,11 +911,15 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
         "kind": "checkpoint",
         "source": model_dir,
         "is_mixturekit": is_mixturekit,
+        "is_native_moe": is_native_moe,
         "moe_method": moe_method,
         "model_type": model_type,
         "architectures": architectures,
         "base_model": base_model,
         "base_model_class": base_model_class,
+        "multimodal": multimodal,
+        "preserve_vision": preserve_vision,
+        "use_batched_experts": use_batched_experts,
         "num_experts": num_experts,
         "num_experts_per_tok": top_k,
         "alpha": config.get("alpha"),
@@ -975,6 +1128,10 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
             lines.append(f"  Router init:       {report['router_init']}")
         if report.get("has_shared_expert"):
             lines.append("  Shared expert:     enabled")
+        if report.get("preserve_vision"):
+            lines.append("  Preserve vision:   yes (multimodal VLM)")
+        if report.get("use_batched_experts"):
+            lines.append("  Batched experts:   enabled")
         lines.append(
             f"  Parameters:        {_human_params(report['total_parameters'])} total | "
             f"{_human_params(report['active_parameters'])} active ({report['active_percent']:.1f}%)"
@@ -993,7 +1150,11 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
         lines.append(f"  Native export:     {export_line}")
     else:
         lines.append(f"Checkpoint: {report['source']}")
-        method_label = report["moe_method"] or ("native MoE" if report["active_parameters"] < report["total_parameters"] else "dense")
+        method_label = report["moe_method"] or (
+            "native MoE"
+            if (report.get("is_native_moe") or report["active_parameters"] < report["total_parameters"])
+            else "dense"
+        )
         lines.append(f"  Method:            {method_label}")
         if report.get("model_type"):
             lines.append(f"  Model type:        {report['model_type']}")
@@ -1041,6 +1202,10 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
                 lines.append(f"  Shared weights:    {report['shared_weights']}")
             if report.get("has_shared_expert"):
                 lines.append("  Shared expert:     enabled")
+            if report.get("preserve_vision"):
+                lines.append("  Preserve vision:   yes (multimodal VLM)")
+            if report.get("use_batched_experts"):
+                lines.append("  Batched experts:   enabled")
             port = report["portability"]
             port_ok = port["legacy_rope"] and port["tokenizer"] and not port["needs_upgrade"]
             port_details = []

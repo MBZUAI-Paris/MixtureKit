@@ -15,7 +15,23 @@ import streamlit as st
 import torch
 
 from MixtureKit.cli import DEFAULT_TEXT
-from MixtureKit.routing import PALETTE, available_devices, default_device, load_model, trace_routing
+from MixtureKit.routing import (
+    PALETTE,
+    available_devices,
+    default_device,
+    load_model,
+    trace_corpus,
+    trace_routing,
+)
+
+DEFAULT_BATCH_CORPUS = (
+    "code: def fibonacci(n: int) -> int: return n if n < 2 else fibonacci(n - 1) + fibonacci(n - 2)\n"
+    "code: SELECT user_id, COUNT(*) FROM events GROUP BY user_id ORDER BY 2 DESC;\n"
+    "math: Compute the derivative of f(x) = 3x^3 - 5x + 7 and evaluate at x = 2.\n"
+    "math: If 2x + 5 = 17, solve for x step by step.\n"
+    "chat: Bonjour, how are you doing today? Tell me a short story about Paris.\n"
+    "chat: What are three tips for writing clear, maintainable documentation?"
+)
 
 DEFAULT_DEMO_PROMPTS = [
     {
@@ -206,6 +222,205 @@ def _render_coactivation_matrix(trace, pd):
             st.dataframe(coact_pct, width="stretch")
         else:
             st.dataframe(coact_pct, use_container_width=True)
+
+
+def _parse_batch_prompts(raw_text, *, max_prompts=None, max_chars=None):
+    """Parses newline-separated `domain: prompt` lines into (prompts, labels)."""
+    prompts = []
+    labels = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if ":" in line:
+            domain_part, prompt_part = line.split(":", 1)
+            domain = domain_part.strip()
+            prompt = prompt_part.strip()
+            if not domain:
+                domain = "general"
+            if not prompt:
+                continue
+        else:
+            domain = "general"
+            prompt = line
+        if max_chars is not None:
+            prompt = prompt[:max_chars]
+        prompts.append(prompt)
+        labels.append(domain)
+        if max_prompts is not None and len(prompts) >= max_prompts:
+            break
+    return prompts, labels
+
+
+def _render_batch_specialization(model, tokenizer, model_id, device, pd, stretch_kwargs, *, fixed=False):
+    with st.expander("Batch / Domain Specialization"):
+        st.caption(
+            "Enter one `domain: prompt` per line to measure Domain × Expert specialization, "
+            "Domain Purity, and export a standalone interactive HTML Routing Gallery."
+        )
+        if "batch_corpus_text" not in st.session_state:
+            st.session_state["batch_corpus_text"] = DEFAULT_BATCH_CORPUS
+
+        raw_limit = 4000 if fixed else None
+        raw_batch = st.text_area(
+            "Batch prompts (one `domain: prompt` per line)",
+            key="batch_corpus_text",
+            height=150,
+            max_chars=raw_limit,
+        )
+        if raw_limit is not None:
+            raw_batch = raw_batch[:raw_limit]
+
+        run_clicked = st.button(
+            "Run Batch Analysis",
+            key="run_batch_corpus",
+            **stretch_kwargs,
+        )
+
+        cache_key = (model_id, device)
+        if run_clicked:
+            batch_prompts, batch_labels = _parse_batch_prompts(
+                raw_batch,
+                max_prompts=24 if fixed else None,
+                max_chars=500 if fixed else None,
+            )
+            if not batch_prompts:
+                st.warning("Enter at least one non-empty `domain: prompt` line.")
+            else:
+                try:
+                    with st.spinner(f"Tracing {len(batch_prompts)} prompts..."):
+                        corpus = trace_corpus(
+                            model,
+                            tokenizer,
+                            batch_prompts,
+                            labels=batch_labels,
+                        )
+                    st.session_state["batch_corpus_result"] = {
+                        "key": cache_key,
+                        "corpus": corpus,
+                    }
+                except Exception as error:
+                    st.error(f"Cannot trace batch corpus: {error}")
+
+        cached = st.session_state.get("batch_corpus_result")
+        if not cached or cached.get("key") != cache_key:
+            return
+
+        corpus = cached["corpus"]
+        data = corpus.summary()
+        spec = data["specialization_matrix"]
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Prompts", str(data["num_prompts"]))
+        k2.metric("Total tokens", str(data["total_tokens"]))
+        k3.metric(
+            "Domain purity",
+            f"{data['domain_purity']:.3f}",
+            help="Normalized specialization in [0, 1] (0 = uniform, 1 = pure single-expert per domain).",
+        )
+        k4.metric(
+            "Mean entropy",
+            f"{data['mean_entropy']:.3f}",
+            help="Mean normalized Shannon entropy across traced prompts.",
+        )
+        k5.metric(
+            "Dead experts",
+            str(len(data["dead_experts"])),
+            help="Experts receiving <1% average routing share across the corpus.",
+        )
+
+        if data["dead_experts"]:
+            st.warning(
+                f"Dead experts (<1% corpus load): {', '.join(data['dead_experts'])}"
+            )
+
+        if spec and corpus.experts:
+            domains = list(spec.keys())
+            spec_pct = pd.DataFrame(
+                [
+                    [round(spec[dom].get(exp, 0.0) * 100.0, 1) for exp in corpus.experts]
+                    for dom in domains
+                ],
+                index=domains,
+                columns=corpus.experts,
+            )
+            try:
+                import altair as alt
+
+                rows = [
+                    {
+                        "domain": dom,
+                        "expert": exp,
+                        "share": float(spec[dom].get(exp, 0.0)),
+                        "label": f"{spec[dom].get(exp, 0.0):.0%}",
+                    }
+                    for dom in domains
+                    for exp in corpus.experts
+                ]
+                long_df = pd.DataFrame(rows)
+                base = alt.Chart(long_df).encode(
+                    x=alt.X("expert:N", sort=list(corpus.experts), title=None),
+                    y=alt.Y("domain:N", sort=domains, title=None),
+                )
+                heatmap = base.mark_rect().encode(
+                    color=alt.Color(
+                        "share:Q",
+                        scale=alt.Scale(scheme="blues", domain=[0, 1]),
+                        legend=alt.Legend(title="Mean share", format=".0%"),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("domain:N", title="Domain"),
+                        alt.Tooltip("expert:N", title="Expert"),
+                        alt.Tooltip("share:Q", title="Mean share", format=".1%"),
+                    ],
+                )
+                labels_layer = base.mark_text(fontSize=12).encode(
+                    text="label:N",
+                    color=alt.condition(
+                        alt.datum.share > 0.55, alt.value("white"), alt.value("#1f2328")
+                    ),
+                )
+                chart = (heatmap + labels_layer).properties(
+                    height=max(160, 44 * len(domains))
+                )
+                if _streamlit_version() >= (1, 50):
+                    st.altair_chart(chart, width="stretch")
+                else:
+                    st.altair_chart(chart, use_container_width=True)
+            except ImportError:
+                pass
+
+            st.caption("Domain × Expert mean routing share (%)")
+            if _streamlit_version() >= (1, 49):
+                st.dataframe(spec_pct, width="stretch")
+            else:
+                st.dataframe(spec_pct, use_container_width=True)
+
+        report_html = corpus.to_report_html(
+            title=f"MixtureKit Corpus Routing Report · {model_id}"
+        )
+        dl_rep, dl_cjson, dl_ccsv, _ = st.columns([2, 1, 1, 2])
+        dl_rep.download_button(
+            "Download Corpus Report HTML",
+            data=report_html,
+            file_name="corpus_routing_report.html",
+            mime="text/html",
+            **stretch_kwargs,
+        )
+        dl_cjson.download_button(
+            "Download Corpus JSON",
+            data=corpus.to_json(),
+            file_name="corpus_routing.json",
+            mime="application/json",
+            **stretch_kwargs,
+        )
+        dl_ccsv.download_button(
+            "Download Corpus CSV",
+            data=corpus.to_csv(),
+            file_name="corpus_routing.csv",
+            mime="text/csv",
+            **stretch_kwargs,
+        )
 
 
 def _render_comparison(trace, model_id, compare_id, device, text, stretch_kwargs):
@@ -436,6 +651,15 @@ def main():
         )
 
     _render_coactivation_matrix(trace, pd)
+    _render_batch_specialization(
+        model,
+        tokenizer,
+        model_id,
+        device,
+        pd,
+        stretch_kwargs,
+        fixed=args.fixed,
+    )
 
     compare_id = compare_model_id.strip()
     if compare_id:

@@ -132,6 +132,8 @@ class RoutedModule(nn.Module):
     expert_capacity_factor: Optional[float] = None
     # Fraction of routed token-slot assignments dropped by capacity clipping on the last forward
     last_overflow_rate: float = 0.0
+    # Vectorized stacked-weight batched expert execution during eval mode
+    use_batched_experts: bool = False
     # Set by MixtureKitForCausalLM during its forward pass so bias updates exclude padding
     _active_token_mask = None
     _cache_bias_for_recompute: bool = False
@@ -139,7 +141,24 @@ class RoutedModule(nn.Module):
     _last_forward_checkpointed: bool = False
     _did_forward: bool = False
 
+    def _invalidate_batched_cache(self) -> None:
+        pass
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._invalidate_batched_cache()
+        return super().train(mode)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._invalidate_batched_cache()
+        return super()._load_from_state_dict(*args, **kwargs)
+
+    def load_state_dict(self, *args, **kwargs):
+        self._invalidate_batched_cache()
+        return super().load_state_dict(*args, **kwargs)
+
     def _apply(self, fn, recurse=True):
+        self._invalidate_batched_cache()
         has_bias = "e_score_correction_bias" in self._buffers
         result = super()._apply(fn, recurse=recurse)
         if has_bias:
@@ -315,9 +334,144 @@ class RoutedModule(nn.Module):
 _GROUPED_MM_FN = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
 
 
+def _get_grouped_mm_fn():
+    """Returns the native PyTorch grouped-GEMM kernel if available."""
+    return getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+
+
 def has_grouped_gemm() -> bool:
     """Returns True when PyTorch exposes a native grouped-GEMM kernel (`grouped_mm`)."""
-    return _GROUPED_MM_FN is not None
+    return _get_grouped_mm_fn() is not None
+
+
+def _compute_topk_routing(
+    logits: torch.Tensor,
+    top_k: int,
+    out_dtype: torch.dtype,
+    norm_topk_prob: bool,
+    e_score_correction_bias: Optional[torch.Tensor] = None,
+    router_top_p: Optional[float] = None,
+):
+    """Computes `(top_ids, top_weights, keep_mask)` identically for loop and batched dispatch."""
+    keep_mask = None
+    if e_score_correction_bias is None:
+        top_logits, top_ids = logits.topk(top_k, dim=-1)
+        if router_top_p is None:
+            if norm_topk_prob:
+                top_weights = top_logits.softmax(dim=-1, dtype=torch.float).to(out_dtype)
+            else:
+                probs = logits.softmax(dim=-1, dtype=torch.float)
+                top_weights = probs.gather(-1, top_ids).to(out_dtype)
+        else:
+            probs = logits.softmax(dim=-1, dtype=torch.float)
+            top_weights = probs.gather(-1, top_ids)
+            if top_k > 1:
+                cumsum = top_weights.cumsum(dim=-1)
+                keep_mask = torch.ones_like(top_weights, dtype=torch.bool)
+                keep_mask[:, 1:] = cumsum[:, :-1] < router_top_p
+                top_weights = top_weights.masked_fill(~keep_mask, 0.0)
+            if norm_topk_prob:
+                top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+            top_weights = top_weights.to(out_dtype)
+    else:
+        probs = F.softmax(logits.float(), dim=-1)
+        selection_scores = probs + e_score_correction_bias.to(
+            device=probs.device, dtype=probs.dtype
+        )
+        top_ids = torch.topk(selection_scores, top_k, dim=-1).indices
+        top_weights = probs.gather(-1, top_ids)
+        if router_top_p is not None and top_k > 1:
+            cumsum = top_weights.cumsum(dim=-1)
+            keep_mask = torch.ones_like(top_weights, dtype=torch.bool)
+            keep_mask[:, 1:] = cumsum[:, :-1] < router_top_p
+            top_weights = top_weights.masked_fill(~keep_mask, 0.0)
+        if norm_topk_prob:
+            top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+        top_weights = top_weights.to(out_dtype)
+    return top_ids, top_weights, keep_mask
+
+
+def _prepare_batched_assignments(
+    n_tokens: int,
+    num_experts: int,
+    top_k: int,
+    top_ids: torch.Tensor,
+    top_weights: torch.Tensor,
+    keep_mask: Optional[torch.Tensor] = None,
+    expert_capacity_factor: Optional[float] = None,
+):
+    """
+    Groups active token-expert assignments by expert ID without any Python loop over experts.
+    Returns `(unique_experts, counts, sorted_tokens, sorted_weights, compact_e, pos_in_expert, max_c, overflow_rate)`.
+    """
+    flat_ids = top_ids.reshape(-1)
+    flat_weights = top_weights.reshape(-1)
+    if keep_mask is not None:
+        active_pos = torch.nonzero(keep_mask.reshape(-1), as_tuple=False).squeeze(-1)
+        flat_ids = flat_ids[active_pos]
+        flat_weights = flat_weights[active_pos]
+        flat_tokens = active_pos.div(top_k, rounding_mode="trunc")
+        total_assignments = flat_ids.numel()
+    else:
+        total_assignments = n_tokens * top_k
+        if top_k == 1:
+            flat_tokens = torch.arange(n_tokens, device=top_ids.device)
+        else:
+            flat_tokens = torch.arange(n_tokens, device=top_ids.device).repeat_interleave(top_k)
+
+    if total_assignments == 0:
+        empty = top_ids.new_empty(0)
+        return empty, empty, empty, flat_weights[:0], empty, empty, 0, 0.0
+
+    if expert_capacity_factor is not None:
+        # Two-pass stable sort: group by expert_id, highest weight first, ties in token order
+        w_order = flat_weights.argsort(descending=True, stable=True)
+        e_order = flat_ids[w_order].argsort(stable=True)
+        order = w_order[e_order]
+    else:
+        order = flat_ids.argsort()
+
+    sorted_experts = flat_ids[order]
+    sorted_tokens = flat_tokens[order]
+    sorted_weights = flat_weights[order]
+
+    unique_experts, counts = torch.unique_consecutive(sorted_experts, return_counts=True)
+    n_active = unique_experts.shape[0]
+    ends = counts.cumsum(0)
+    starts = ends - counts
+    compact_e = torch.repeat_interleave(
+        torch.arange(n_active, device=sorted_experts.device), counts
+    )
+    pos_in_expert = (
+        torch.arange(total_assignments, device=sorted_experts.device)
+        - torch.repeat_interleave(starts, counts)
+    )
+    max_c = int(counts.max().item())
+
+    overflow_rate = 0.0
+    if expert_capacity_factor is not None:
+        cap = max(1, math.ceil(expert_capacity_factor * n_tokens * top_k / num_experts))
+        if max_c > cap:
+            keep = pos_in_expert < cap
+            dropped = total_assignments - int(keep.sum().item())
+            overflow_rate = float(dropped) / float(total_assignments)
+            sorted_tokens = sorted_tokens[keep]
+            sorted_weights = sorted_weights[keep]
+            compact_e = compact_e[keep]
+            pos_in_expert = pos_in_expert[keep]
+            counts = counts.clamp(max=cap)
+            max_c = cap
+
+    return (
+        unique_experts,
+        counts,
+        sorted_tokens,
+        sorted_weights,
+        compact_e,
+        pos_in_expert,
+        max_c,
+        overflow_rate,
+    )
 
 
 def _validate_router_top_p(top_p: Optional[float]) -> Optional[float]:
@@ -434,41 +588,14 @@ def _dispatch(
         if expert_capacity_factor is not None:
             expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
 
-    keep_mask = None
-    if e_score_correction_bias is None:
-        top_logits, top_ids = logits.topk(top_k, dim=-1)
-        if router_top_p is None:
-            if norm_topk_prob:
-                top_weights = top_logits.softmax(dim=-1, dtype=torch.float).to(inputs.dtype)
-            else:
-                probs = logits.softmax(dim=-1, dtype=torch.float)
-                top_weights = probs.gather(-1, top_ids).to(inputs.dtype)
-        else:
-            probs = logits.softmax(dim=-1, dtype=torch.float)
-            top_weights = probs.gather(-1, top_ids)
-            if top_k > 1:
-                cumsum = top_weights.cumsum(dim=-1)
-                keep_mask = torch.ones_like(top_weights, dtype=torch.bool)
-                keep_mask[:, 1:] = cumsum[:, :-1] < router_top_p
-                top_weights = top_weights.masked_fill(~keep_mask, 0.0)
-            if norm_topk_prob:
-                top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
-            top_weights = top_weights.to(inputs.dtype)
-    else:
-        probs = F.softmax(logits.float(), dim=-1)
-        selection_scores = probs + e_score_correction_bias.to(
-            device=probs.device, dtype=probs.dtype
-        )
-        top_ids = torch.topk(selection_scores, top_k, dim=-1).indices
-        top_weights = probs.gather(-1, top_ids)
-        if router_top_p is not None and top_k > 1:
-            cumsum = top_weights.cumsum(dim=-1)
-            keep_mask = torch.ones_like(top_weights, dtype=torch.bool)
-            keep_mask[:, 1:] = cumsum[:, :-1] < router_top_p
-            top_weights = top_weights.masked_fill(~keep_mask, 0.0)
-        if norm_topk_prob:
-            top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
-        top_weights = top_weights.to(inputs.dtype)
+    top_ids, top_weights, keep_mask = _compute_topk_routing(
+        logits,
+        top_k,
+        inputs.dtype,
+        norm_topk_prob,
+        e_score_correction_bias=e_score_correction_bias,
+        router_top_p=router_top_p,
+    )
 
     expert_list = (
         experts if isinstance(experts, (list, tuple, nn.ModuleList)) else list(experts)
@@ -618,6 +745,7 @@ class RoutedExperts(RoutedModule):
         use_router_bias: bool = False,
         router_top_p: Optional[float] = None,
         expert_capacity_factor: Optional[float] = None,
+        use_batched_experts: bool = False,
     ):
         super().__init__()
         weight = projection.weight
@@ -631,6 +759,9 @@ class RoutedExperts(RoutedModule):
         self.router_top_p = _validate_router_top_p(router_top_p)
         self.expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
         self.last_overflow_rate = 0.0
+        self.use_batched_experts = bool(use_batched_experts)
+        self._stacked_weight: Optional[torch.Tensor] = None
+        self._stacked_bias: Optional[torch.Tensor] = None
         # The parameter names (gate, experts.expert_i) define the checkpoint layout
         self.gate = nn.Linear(
             self.in_features, num_experts, bias=False, device=weight.device, dtype=weight.dtype
@@ -645,6 +776,194 @@ class RoutedExperts(RoutedModule):
             device=weight.device,
         )
 
+    def _invalidate_batched_cache(self) -> None:
+        self._stacked_weight = None
+        self._stacked_bias = None
+
+    def _get_stacked_weights(self):
+        experts = list(self.experts.values())
+        if not experts:
+            return None, None
+        ref = experts[0]
+        if (
+            type(ref) is not nn.Linear
+            or ref.weight.is_meta
+            or ref._forward_hooks
+            or ref._forward_pre_hooks
+        ):
+            return None, None
+        ref_device = ref.weight.device
+        ref_dtype = ref.weight.dtype
+        ref_in = ref.in_features
+        ref_out = ref.out_features
+
+        has_any_bias = False
+        for e in experts:
+            if (
+                type(e) is not nn.Linear
+                or e._forward_hooks
+                or e._forward_pre_hooks
+                or e.weight.is_meta
+                or e.weight.device != ref_device
+                or e.weight.dtype != ref_dtype
+                or e.in_features != ref_in
+                or e.out_features != ref_out
+            ):
+                return None, None
+            if e.bias is not None:
+                if e.bias.is_meta or e.bias.device != ref_device or e.bias.dtype != ref_dtype:
+                    return None, None
+                has_any_bias = True
+
+        stacked_w = self._stacked_weight
+        stacked_b = self._stacked_bias
+        if (
+            stacked_w is None
+            or stacked_w.device != ref_device
+            or stacked_w.dtype != ref_dtype
+            or stacked_w.shape != (len(experts), ref_out, ref_in)
+            or (
+                has_any_bias
+                and (
+                    stacked_b is None
+                    or stacked_b.device != ref_device
+                    or stacked_b.dtype != ref_dtype
+                    or stacked_b.shape != (len(experts), ref_out)
+                )
+            )
+            or (not has_any_bias and stacked_b is not None)
+        ):
+            with torch.no_grad():
+                stacked_w = torch.stack([e.weight.detach() for e in experts], dim=0).contiguous()
+                if has_any_bias:
+                    stacked_b = torch.stack(
+                        [
+                            e.bias.detach()
+                            if e.bias is not None
+                            else torch.zeros(ref_out, device=ref_device, dtype=ref_dtype)
+                            for e in experts
+                        ],
+                        dim=0,
+                    ).contiguous()
+                else:
+                    stacked_b = None
+            self._stacked_weight = stacked_w
+            self._stacked_bias = stacked_b
+        return stacked_w, stacked_b
+
+    def _run_batched_dispatch(self, flat, logits):
+        stacked_w, stacked_b = self._get_stacked_weights()
+        if stacked_w is None:
+            return None
+
+        bias, _ = self._select_router_bias()
+        router_top_p = _validate_router_top_p(self.router_top_p)
+        cap_factor = _validate_expert_capacity_factor(self.expert_capacity_factor)
+        if logits.device != flat.device:
+            logits = logits.to(flat.device)
+
+        top_ids, top_weights, keep_mask = _compute_topk_routing(
+            logits,
+            self.num_experts_per_tok,
+            flat.dtype,
+            self.norm_topk_prob,
+            e_score_correction_bias=bias,
+            router_top_p=router_top_p,
+        )
+
+        n_tokens = flat.shape[0]
+        if n_tokens == 0:
+            self.last_overflow_rate = 0.0
+            self._did_forward = True
+            return flat.new_zeros(0, self.out_features), top_ids
+
+        (
+            unique_experts,
+            counts,
+            sorted_tokens,
+            sorted_weights,
+            compact_e,
+            pos_in_expert,
+            max_c,
+            overflow_rate,
+        ) = _prepare_batched_assignments(
+            n_tokens,
+            self.num_experts,
+            self.num_experts_per_tok,
+            top_ids,
+            top_weights,
+            keep_mask=keep_mask,
+            expert_capacity_factor=cap_factor,
+        )
+
+        if sorted_tokens.numel() == 0:
+            self.last_overflow_rate = overflow_rate
+            self._did_forward = True
+            return flat.new_zeros(n_tokens, self.out_features), top_ids
+
+        w_device, w_dtype = stacked_w.device, stacked_w.dtype
+        x = (
+            flat
+            if (flat.device == w_device and flat.dtype == w_dtype)
+            else flat.to(device=w_device, dtype=w_dtype)
+        )
+        idx_unique = unique_experts if unique_experts.device == w_device else unique_experts.to(w_device)
+        idx_tokens = sorted_tokens if sorted_tokens.device == w_device else sorted_tokens.to(w_device)
+        n_active = idx_unique.shape[0]
+        w_act = stacked_w if n_active == self.num_experts else stacked_w.index_select(0, idx_unique)
+        b_act = (
+            None
+            if stacked_b is None
+            else (stacked_b if n_active == self.num_experts else stacked_b.index_select(0, idx_unique))
+        )
+
+        y_flat = None
+        grouped_mm_fn = _get_grouped_mm_fn()
+        if (
+            grouped_mm_fn is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and n_active >= 2
+            and self.in_features % 16 == 0
+            and self.out_features % 16 == 0
+        ):
+            try:
+                gathered = x.index_select(0, idx_tokens).contiguous()
+                offs = counts.to(w_device).cumsum(0, dtype=torch.int32)
+                y_flat = grouped_mm_fn(gathered, w_act.transpose(-2, -1), offs=offs)
+                if b_act is not None:
+                    idx_compact = compact_e if compact_e.device == w_device else compact_e.to(w_device)
+                    y_flat = y_flat + b_act.index_select(0, idx_compact)
+            except (RuntimeError, NotImplementedError, TypeError):
+                y_flat = None
+
+        if y_flat is None:
+            if max_c == 1:
+                x_batched = x.index_select(0, idx_tokens).unsqueeze(1)
+                y_batched = torch.bmm(x_batched, w_act.transpose(-2, -1))
+                if b_act is not None:
+                    y_batched = y_batched + b_act.unsqueeze(1)
+                y_flat = y_batched.squeeze(1)
+            else:
+                idx_compact = compact_e if compact_e.device == w_device else compact_e.to(w_device)
+                idx_pos = pos_in_expert if pos_in_expert.device == w_device else pos_in_expert.to(w_device)
+                x_batched = x.new_zeros(n_active, max_c, self.in_features)
+                x_batched[idx_compact, idx_pos] = x.index_select(0, idx_tokens)
+                y_batched = torch.bmm(x_batched, w_act.transpose(-2, -1))
+                if b_act is not None:
+                    y_batched = y_batched + b_act.unsqueeze(1)
+                y_flat = y_batched[idx_compact, idx_pos]
+
+        w_mul = sorted_weights.to(device=y_flat.device, dtype=y_flat.dtype).unsqueeze(-1)
+        contribution = y_flat * w_mul
+        output = flat.new_zeros(n_tokens, self.out_features)
+        if contribution.device != output.device or contribution.dtype != output.dtype:
+            contribution = contribution.to(device=output.device, dtype=output.dtype)
+        output.index_add_(0, sorted_tokens, contribution)
+        self.last_overflow_rate = overflow_rate
+        self._did_forward = True
+        return output, top_ids
+
     def forward(self, inputs):
         flat = inputs.reshape(-1, inputs.shape[-1])
         gate_w = _active_module_weight(self.gate)
@@ -654,9 +973,17 @@ class RoutedExperts(RoutedModule):
             else flat.to(device=gate_w.device, dtype=gate_w.dtype)
         )
         logits = self.gate(gate_in)
-        output, top_ids = self._run_dispatch(
-            flat, logits, self.experts.values(), out_features=self.out_features
+        batched = (
+            self._run_batched_dispatch(flat, logits)
+            if (not self.training and self.use_batched_experts)
+            else None
         )
+        if batched is not None:
+            output, top_ids = batched
+        else:
+            output, top_ids = self._run_dispatch(
+                flat, logits, self.experts.values(), out_features=self.out_features
+            )
         output = self._add_load_balancing_loss(output, logits, top_ids)
         return output.reshape(*inputs.shape[:-1], self.out_features)
 
@@ -681,6 +1008,7 @@ class TraditionalMoE(RoutedModule):
         use_router_bias: bool = False,
         router_top_p: Optional[float] = None,
         expert_capacity_factor: Optional[float] = None,
+        use_batched_experts: bool = False,
     ):
         super().__init__()
         weight = next(mlp.parameters())
@@ -691,6 +1019,9 @@ class TraditionalMoE(RoutedModule):
         self.router_top_p = _validate_router_top_p(router_top_p)
         self.expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
         self.last_overflow_rate = 0.0
+        self.use_batched_experts = bool(use_batched_experts)
+        self._stacked_gate_up: Optional[torch.Tensor] = None
+        self._stacked_down: Optional[torch.Tensor] = None
         self.gate = nn.Linear(
             hidden_size, num_experts, bias=False, device=weight.device, dtype=weight.dtype
         )
@@ -708,6 +1039,242 @@ class TraditionalMoE(RoutedModule):
             device=weight.device,
         )
 
+    def _invalidate_batched_cache(self) -> None:
+        self._stacked_gate_up = None
+        self._stacked_down = None
+
+    def _get_stacked_swiglu_weights(self):
+        experts = self.experts
+        if not experts:
+            return None, None, None
+        ref = experts[0]
+        ref_cls = type(ref)
+        ref_modules = set(ref._modules.keys())
+        if not (
+            {"gate_proj", "up_proj", "down_proj"}
+            <= ref_modules
+            <= {"gate_proj", "up_proj", "down_proj", "act_fn"}
+        ):
+            return None, None, None
+        ref_act = getattr(ref, "act_fn", None)
+        if not callable(ref_act):
+            return None, None, None
+        if isinstance(ref_act, nn.Module):
+            if (
+                ref_act._forward_hooks
+                or ref_act._forward_pre_hooks
+                or any(True for _ in ref_act.parameters())
+                or any(True for _ in ref_act.buffers())
+            ):
+                return None, None, None
+        if (
+            type(ref.gate_proj) is not nn.Linear
+            or type(ref.up_proj) is not nn.Linear
+            or type(ref.down_proj) is not nn.Linear
+            or ref.gate_proj.weight.is_meta
+            or ref.up_proj.weight.is_meta
+            or ref.down_proj.weight.is_meta
+        ):
+            return None, None, None
+        ref_device = ref.gate_proj.weight.device
+        ref_dtype = ref.gate_proj.weight.dtype
+        hidden = ref.gate_proj.in_features
+        inter = ref.gate_proj.out_features
+        if (
+            hidden != self.hidden_size
+            or ref.up_proj.in_features != hidden
+            or ref.up_proj.out_features != inter
+            or ref.down_proj.in_features != inter
+            or ref.down_proj.out_features != hidden
+        ):
+            return None, None, None
+
+        for e in experts:
+            if (
+                type(e) is not ref_cls
+                or set(e._modules.keys()) != ref_modules
+                or e._parameters
+                or e._forward_hooks
+                or e._forward_pre_hooks
+            ):
+                return None, None, None
+            e_act = getattr(e, "act_fn", None)
+            if isinstance(ref_act, nn.Module):
+                if (
+                    type(e_act) is not type(ref_act)
+                    or getattr(e_act, "approximate", None)
+                    != getattr(ref_act, "approximate", None)
+                    or e_act._forward_hooks
+                    or e_act._forward_pre_hooks
+                    or any(True for _ in e_act.parameters())
+                    or any(True for _ in e_act.buffers())
+                ):
+                    return None, None, None
+            elif e_act is not ref_act:
+                return None, None, None
+            for proj, in_f, out_f in (
+                (e.gate_proj, hidden, inter),
+                (e.up_proj, hidden, inter),
+                (e.down_proj, inter, hidden),
+            ):
+                if (
+                    type(proj) is not nn.Linear
+                    or proj.bias is not None
+                    or proj._forward_hooks
+                    or proj._forward_pre_hooks
+                    or proj.weight.is_meta
+                    or proj.weight.device != ref_device
+                    or proj.weight.dtype != ref_dtype
+                    or proj.in_features != in_f
+                    or proj.out_features != out_f
+                ):
+                    return None, None, None
+
+        stacked_gu = self._stacked_gate_up
+        stacked_down = self._stacked_down
+        n_experts = len(experts)
+        if (
+            stacked_gu is None
+            or stacked_down is None
+            or stacked_gu.device != ref_device
+            or stacked_gu.dtype != ref_dtype
+            or stacked_gu.shape != (n_experts, 2 * inter, hidden)
+            or stacked_down.device != ref_device
+            or stacked_down.dtype != ref_dtype
+            or stacked_down.shape != (n_experts, hidden, inter)
+        ):
+            with torch.no_grad():
+                stacked_gu = torch.stack(
+                    [
+                        torch.cat(
+                            [e.gate_proj.weight.detach(), e.up_proj.weight.detach()], dim=0
+                        )
+                        for e in experts
+                    ],
+                    dim=0,
+                ).contiguous()
+                stacked_down = torch.stack(
+                    [e.down_proj.weight.detach() for e in experts], dim=0
+                ).contiguous()
+            self._stacked_gate_up = stacked_gu
+            self._stacked_down = stacked_down
+        return stacked_gu, stacked_down, ref_act
+
+    def _run_batched_dispatch(self, flat, logits):
+        stacked_gu, stacked_down, act_fn = self._get_stacked_swiglu_weights()
+        if stacked_gu is None:
+            return None
+
+        bias, _ = self._select_router_bias()
+        router_top_p = _validate_router_top_p(self.router_top_p)
+        cap_factor = _validate_expert_capacity_factor(self.expert_capacity_factor)
+        if logits.device != flat.device:
+            logits = logits.to(flat.device)
+
+        top_ids, top_weights, keep_mask = _compute_topk_routing(
+            logits,
+            self.num_experts_per_tok,
+            flat.dtype,
+            self.norm_topk_prob,
+            e_score_correction_bias=bias,
+            router_top_p=router_top_p,
+        )
+
+        n_tokens = flat.shape[0]
+        if n_tokens == 0:
+            self.last_overflow_rate = 0.0
+            self._did_forward = True
+            return flat.new_zeros(0, self.hidden_size), top_ids
+
+        (
+            unique_experts,
+            counts,
+            sorted_tokens,
+            sorted_weights,
+            compact_e,
+            pos_in_expert,
+            max_c,
+            overflow_rate,
+        ) = _prepare_batched_assignments(
+            n_tokens,
+            self.num_experts,
+            self.num_experts_per_tok,
+            top_ids,
+            top_weights,
+            keep_mask=keep_mask,
+            expert_capacity_factor=cap_factor,
+        )
+
+        if sorted_tokens.numel() == 0:
+            self.last_overflow_rate = overflow_rate
+            self._did_forward = True
+            return flat.new_zeros(n_tokens, self.hidden_size), top_ids
+
+        w_device, w_dtype = stacked_gu.device, stacked_gu.dtype
+        x = (
+            flat
+            if (flat.device == w_device and flat.dtype == w_dtype)
+            else flat.to(device=w_device, dtype=w_dtype)
+        )
+        idx_unique = unique_experts if unique_experts.device == w_device else unique_experts.to(w_device)
+        idx_tokens = sorted_tokens if sorted_tokens.device == w_device else sorted_tokens.to(w_device)
+        n_active = idx_unique.shape[0]
+        inter_size = stacked_down.shape[-1]
+        w_gu = stacked_gu if n_active == self.num_experts else stacked_gu.index_select(0, idx_unique)
+        w_down = (
+            stacked_down
+            if n_active == self.num_experts
+            else stacked_down.index_select(0, idx_unique)
+        )
+
+        y_flat = None
+        grouped_mm_fn = _get_grouped_mm_fn()
+        if (
+            grouped_mm_fn is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and n_active >= 2
+            and self.hidden_size % 16 == 0
+            and inter_size % 16 == 0
+        ):
+            try:
+                gathered = x.index_select(0, idx_tokens).contiguous()
+                offs = counts.to(w_device).cumsum(0, dtype=torch.int32)
+                gate_up = grouped_mm_fn(gathered, w_gu.transpose(-2, -1), offs=offs)
+                gate_out, up_out = gate_up.chunk(2, dim=-1)
+                mid = (act_fn(gate_out) * up_out).contiguous()
+                y_flat = grouped_mm_fn(mid, w_down.transpose(-2, -1), offs=offs)
+            except (RuntimeError, NotImplementedError, TypeError):
+                y_flat = None
+
+        if y_flat is None:
+            if max_c == 1:
+                x_batched = x.index_select(0, idx_tokens).unsqueeze(1)
+                gate_up = torch.bmm(x_batched, w_gu.transpose(-2, -1))
+                gate_out, up_out = gate_up.chunk(2, dim=-1)
+                mid = act_fn(gate_out) * up_out
+                y_flat = torch.bmm(mid, w_down.transpose(-2, -1)).squeeze(1)
+            else:
+                idx_compact = compact_e if compact_e.device == w_device else compact_e.to(w_device)
+                idx_pos = pos_in_expert if pos_in_expert.device == w_device else pos_in_expert.to(w_device)
+                x_batched = x.new_zeros(n_active, max_c, self.hidden_size)
+                x_batched[idx_compact, idx_pos] = x.index_select(0, idx_tokens)
+                gate_up = torch.bmm(x_batched, w_gu.transpose(-2, -1))
+                gate_out, up_out = gate_up.chunk(2, dim=-1)
+                mid = act_fn(gate_out) * up_out
+                y_batched = torch.bmm(mid, w_down.transpose(-2, -1))
+                y_flat = y_batched[idx_compact, idx_pos]
+
+        w_mul = sorted_weights.to(device=y_flat.device, dtype=y_flat.dtype).unsqueeze(-1)
+        contribution = y_flat * w_mul
+        output = flat.new_zeros(n_tokens, self.hidden_size)
+        if contribution.device != output.device or contribution.dtype != output.dtype:
+            contribution = contribution.to(device=output.device, dtype=output.dtype)
+        output.index_add_(0, sorted_tokens, contribution)
+        self.last_overflow_rate = overflow_rate
+        self._did_forward = True
+        return output, top_ids
+
     def forward(self, hidden_states):
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
         gate_w = _active_module_weight(self.gate)
@@ -717,9 +1284,17 @@ class TraditionalMoE(RoutedModule):
             else flat.to(device=gate_w.device, dtype=gate_w.dtype)
         )
         logits = self.gate(gate_in)
-        output, top_ids = self._run_dispatch(
-            flat, logits, self.experts, out_features=self.hidden_size
+        batched = (
+            self._run_batched_dispatch(flat, logits)
+            if (not self.training and self.use_batched_experts)
+            else None
         )
+        if batched is not None:
+            output, top_ids = batched
+        else:
+            output, top_ids = self._run_dispatch(
+                flat, logits, self.experts, out_features=self.hidden_size
+            )
         if hasattr(self, "shared_expert"):
             shared_out = self.shared_expert(flat)
             sg_w = _active_module_weight(self.shared_expert_gate)
@@ -1089,7 +1664,7 @@ def _bts_layer_class(base):
 
 def bts_stitch_layers(config):
     """The blocks followed by a stitch layer: every stitch_freq blocks and the last one."""
-    n_blocks = config.num_hidden_layers
+    n_blocks = _text_config(config).num_hidden_layers
     raw_index = getattr(config, "stitch_layers_index", None)
     if raw_index:
         invalid = [i for i in raw_index if not isinstance(i, int) or not 0 <= i < n_blocks]
@@ -1112,7 +1687,7 @@ def convert_to_bts(decoder, config):
     n_streams = config.num_experts
     if n_streams < 2:
         raise ValueError(f"BTS requires at least 2 experts, got num_experts={n_streams}")
-    hidden_size = config.hidden_size
+    hidden_size = _text_config(config).hidden_size
     layers = decoder.layers
     weight = decoder.embed_tokens.weight
 
@@ -1188,7 +1763,9 @@ def _post_embed_transform(decoder, embeds):
         decoder.embed_tokens, "embed_scale"
     ):
         normalizer = torch.tensor(
-            decoder.config.hidden_size**0.5, dtype=embeds.dtype, device=embeds.device
+            _text_config(decoder.config).hidden_size**0.5,
+            dtype=embeds.dtype,
+            device=embeds.device,
         )
         embeds = embeds * normalizer
     if hasattr(decoder, "embedding_multiplier"):
@@ -1260,9 +1837,53 @@ def _keep_hub_stream(hidden_size, module, args):
 # ----------------------------------------------------------------------------------------
 
 
+def _text_config(config):
+    """Returns the text sub-config for multimodal configs, or `config` itself for text LMs."""
+    return config.get_text_config() if hasattr(config, "get_text_config") else config
+
+
+def _resolve_moe_decoder(model):
+    """
+    Resolves the text transformer decoder (with `.layers`, `.embed_tokens`, `.norm`)
+    for both text-only CausalLMs and multimodal VLMs across Transformers 4.51–5.x.
+    """
+    lm = None
+    if hasattr(model, "language_model") and model.language_model is not None:
+        lm = model.language_model
+    elif (
+        hasattr(model, "model")
+        and hasattr(model.model, "language_model")
+        and model.model.language_model is not None
+    ):
+        lm = model.model.language_model
+    if lm is not None:
+        if hasattr(lm, "layers"):
+            return lm
+        if hasattr(lm, "get_decoder"):
+            return lm.get_decoder()
+        return getattr(lm, "model", lm)
+    return model.get_decoder()
+
+
+def _is_multimodal_base_class(base_cls) -> bool:
+    """Returns True when `base_cls` is a vision-language ConditionalGeneration model class."""
+    name = getattr(base_cls, "__name__", "")
+    auto_itt = getattr(transformers, "AutoModelForImageTextToText", None)
+    if auto_itt is not None:
+        mapping = getattr(auto_itt, "_model_mapping", None)
+        raw_map = getattr(mapping, "_model_mapping", None)
+        if isinstance(raw_map, dict):
+            return any(
+                v == name or (isinstance(v, (list, tuple)) and name in v)
+                for v in raw_map.values()
+            )
+    return "ConditionalGeneration" in name
+
+
 def convert_to_moe(model, config):
-    """Converts the dense causal LM into the Mixture-of-Experts described by the config."""
-    decoder = model.get_decoder()
+    """Converts the dense causal LM (or multimodal VLM text decoder) into an MoE."""
+    decoder = _resolve_moe_decoder(model)
+    text_cfg = _text_config(config)
     layers = decoder.layers
     routed = []
     norm_topk_prob = getattr(config, "norm_topk_prob", None)
@@ -1272,6 +1893,7 @@ def convert_to_moe(model, config):
     expert_capacity_factor = _validate_expert_capacity_factor(
         getattr(config, "expert_capacity_factor", None)
     )
+    use_batched_experts = bool(getattr(config, "use_batched_experts", False))
 
     if config.moe_method == "btx":
         for block_id in config.router_layers_index:
@@ -1292,6 +1914,7 @@ def convert_to_moe(model, config):
                     use_router_bias=use_router_bias,
                     router_top_p=router_top_p,
                     expert_capacity_factor=expert_capacity_factor,
+                    use_batched_experts=use_batched_experts,
                 )
                 setattr(parent, attribute, experts)
                 routed.append(experts)
@@ -1300,7 +1923,7 @@ def convert_to_moe(model, config):
         for layer in layers:
             layer.mlp = TraditionalMoE(
                 layer.mlp,
-                config.hidden_size,
+                text_cfg.hidden_size,
                 config.num_experts,
                 config.num_experts_per_tok,
                 norm_topk_prob=norm_topk_prob,
@@ -1309,6 +1932,7 @@ def convert_to_moe(model, config):
                 use_router_bias=use_router_bias,
                 router_top_p=router_top_p,
                 expert_capacity_factor=expert_capacity_factor,
+                use_batched_experts=use_batched_experts,
             )
             routed.append(layer.mlp)
     elif config.moe_method == "bts":
@@ -1385,7 +2009,8 @@ class MixtureKitForCausalLM(_Base):
             if hasattr(module, "shared_expert_gate") and not module.shared_expert_gate.weight.is_meta:
                 nn.init.zeros_(module.shared_expert_gate.weight)
         if config.moe_method == "bts":
-            for layer in self.get_decoder().layers:
+            decoder = _resolve_moe_decoder(self)
+            for layer in decoder.layers:
                 if hasattr(layer, "stitches"):
                     for proj in layer.stitches.w_proj:
                         if not proj.weight.is_meta:
@@ -1394,19 +2019,33 @@ class MixtureKitForCausalLM(_Base):
                         if not gate.weight.is_meta:
                             nn.init.zeros_(gate.weight)
             # A hub layer runs its expert layers and stitch layer: keep them on one device
-            swapped = {type(layer).__name__ for layer in self.get_decoder().layers}
+            swapped = {type(layer).__name__ for layer in decoder.layers}
             self._no_split_modules = list(getattr(self, "_no_split_modules", None) or []) + sorted(swapped)
 
     def tie_weights(self, *args, **kwargs):
         result = super().tie_weights(*args, **kwargs)
         if getattr(self.config, "moe_method", None) == "bts":
-            _copy_unsaved_buffers(self.get_decoder())
+            _copy_unsaved_buffers(_resolve_moe_decoder(self))
         return result
 
     def _apply(self, fn, recurse=True):
         if getattr(self.config, "moe_method", None) == "bts":
-            _copy_unsaved_buffers(self.get_decoder())
+            _copy_unsaved_buffers(_resolve_moe_decoder(self))
         return super()._apply(fn, recurse=recurse)
+
+    def save_pretrained(self, *args, **kwargs):
+        if (
+            _is_multimodal_base_class(_Base)
+            or getattr(self.config, "vision_config", None) is not None
+            or getattr(self.config, "preserve_vision", False)
+        ) and self.__class__.__module__ != "__main__":
+            last_module = self.__class__.__module__.split(".")[-1]
+            full_name = f"{last_module}.{self.__class__.__name__}"
+            auto_map = dict(getattr(self.config, "auto_map", None) or {})
+            auto_map["AutoModelForImageTextToText"] = full_name
+            auto_map["AutoModelForCausalLM"] = full_name
+            self.config.auto_map = auto_map
+        return super().save_pretrained(*args, **kwargs)
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs):
         """
@@ -1519,9 +2158,22 @@ class MixtureKitForCausalLM(_Base):
             if factor is None:
                 module.last_overflow_rate = 0.0
 
+    def set_use_batched_experts(self, enabled: bool):
+        """
+        Enables or disables the vectorized stacked-weight batched expert fast path
+        during eval-mode inference on RoutedExperts and TraditionalMoE layers.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError(f"use_batched_experts must be a bool, got {enabled!r}")
+        self.config.use_batched_experts = enabled
+        for module in self._routed_modules:
+            module.use_batched_experts = enabled
+            if not enabled:
+                module._invalidate_batched_cache()
+
     def _slice_bts_hidden_states(self, outputs):
         """Slices intermediate packed BTS hidden states back to the hub's hidden_size."""
-        hidden_size = self.config.hidden_size
+        hidden_size = _text_config(self.config).hidden_size
         packed_size = self.config.num_experts * hidden_size
         if isinstance(outputs, tuple):
             return tuple(
@@ -1711,4 +2363,7 @@ class MixtureKitForCausalLM(_Base):
 
 
 # save_pretrained copies this file and the configuration file next to the weights
-MixtureKitForCausalLM.register_for_auto_class("AutoModelForCausalLM")
+if _is_multimodal_base_class(_Base) and hasattr(transformers, "AutoModelForImageTextToText"):
+    MixtureKitForCausalLM.register_for_auto_class("AutoModelForImageTextToText")
+else:
+    MixtureKitForCausalLM.register_for_auto_class("AutoModelForCausalLM")

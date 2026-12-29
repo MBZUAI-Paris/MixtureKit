@@ -231,9 +231,22 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         )
     name = repo_id or _local_basename(os.path.normpath(model_dir))
 
+    preserve_vision = bool(
+        config.get("preserve_vision")
+        if "preserve_vision" in config
+        else (build or {}).get("preserve_vision", False)
+    )
+    use_batched_experts = bool(
+        config.get("use_batched_experts")
+        if "use_batched_experts" in config
+        else (build or {}).get("use_batched_experts", False)
+    )
+
     tags = ["mixturekit", "mixture-of-experts", "moe", method, "merge"]
     if has_adapters:
         tags.append("lora")
+    if preserve_vision:
+        tags.extend(["multimodal", "vlm"])
     front: Dict[str, Any] = {
         "library_name": "transformers",
         "pipeline_tag": "text-generation",
@@ -309,11 +322,15 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         capacity_factor = config.get("expert_capacity_factor")
         if isinstance(capacity_factor, (int, float)) and not isinstance(capacity_factor, bool):
             details.append(f"- Expert capacity factor (expert_capacity_factor): {capacity_factor}")
-    shared_weights = config.get("shared_weights")
+    shared_weights = config.get("shared_weights") or (build or {}).get("shared_weights")
     if shared_weights:
         if shared_weights == "dare_ties":
             details.append(
                 "- Shared weights merge: `dare_ties` (Drop-And-REscale + TIES sign-consensus delta merge)"
+            )
+        elif shared_weights == "activation":
+            details.append(
+                "- Shared weights merge: `activation` (activation-weighted shared parameter merge)"
             )
         else:
             details.append(f"- Shared weights merge: `{_cell(shared_weights)}`")
@@ -321,6 +338,14 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         details.append(f"- Router initialization: `{_cell(config['router_init'])}`")
     if config.get("has_shared_expert"):
         details.append("- Shared expert: enabled (always-active shared feed-forward block)")
+    if use_batched_experts:
+        details.append(
+            "- Batched experts (`use_batched_experts`): enabled (vectorized batched expert dispatch)"
+        )
+    if preserve_vision:
+        details.append(
+            "- Vision tower (`preserve_vision`): preserved (multimodal VLM weights kept intact alongside MoE language layers)"
+        )
     if has_adapters:
         redacted_adapter_labels = [
             f"`<local: {_cell(_local_basename(a))}>`"
@@ -353,7 +378,7 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         f"model = AutoModelForCausalLM.from_pretrained({quoted_py_name}, trust_remote_code=True)\n"
         f"tokenizer = AutoTokenizer.from_pretrained({quoted_py_name})\n```",
     ]
-    if method == "traditional" and base_cls in _EXPORT_TARGETS:
+    if method == "traditional" and not preserve_vision and base_cls in _EXPORT_TARGETS:
         native_name = _EXPORT_TARGETS[base_cls]
         export_out = shlex.quote(f"{_local_basename(name)}-native")
         sections.append(

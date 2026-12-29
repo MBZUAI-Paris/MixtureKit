@@ -20,8 +20,9 @@ import io
 import json
 import math
 import threading
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -849,3 +850,797 @@ def _token_texts(tokenizer, text, encoded, add_special_tokens=True):
 def _layer_order(label):
     parts = label.split(" ", 2)
     return (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else -1, label)
+
+
+def _aligned_layer_weights(trace: RoutingTrace, experts: List[str]) -> List[torch.Tensor]:
+    """Returns detached float32 layer weight tensors with columns aligned to `experts`."""
+    n_experts = len(experts)
+    if n_experts == 0:
+        return []
+    if trace.experts == experts:
+        return [
+            w.detach().cpu().float()
+            for w in trace.layers.values()
+            if w.shape[0] > 0 and w.shape[1] == n_experts
+        ]
+    index_map = {name: i for i, name in enumerate(experts)}
+    col_pairs = [
+        (src_idx, index_map[name])
+        for src_idx, name in enumerate(trace.experts)
+        if name in index_map
+    ]
+    aligned = []
+    for w in trace.layers.values():
+        if w.shape[0] == 0:
+            continue
+        src = w.detach().cpu().float()
+        out = torch.zeros((src.shape[0], n_experts), dtype=torch.float)
+        for src_idx, dst_idx in col_pairs:
+            if src_idx < src.shape[1]:
+                out[:, dst_idx] = src[:, src_idx]
+        aligned.append(out)
+    return aligned
+
+
+@dataclass
+class RoutingCorpus:
+    """
+    Multi-prompt routing analytics across one or more labeled domains.
+
+    Attributes
+    ----------
+    traces: list of RoutingTrace
+        One trace per prompt in the corpus.
+    labels: list of str
+        Domain label for each prompt (e.g. ``"code"``, ``"math"``, ``"chat"``).
+    prompts: list of str
+        Original prompt text for each trace.
+    experts: list of str
+        Expert names, in router order.
+    method: str
+        ``"btx"``, ``"traditional"``, or ``"bts"``.
+    """
+
+    traces: List[RoutingTrace]
+    labels: List[str]
+    prompts: List[str]
+    experts: List[str]
+    method: str = "btx"
+
+    def __post_init__(self) -> None:
+        if not (len(self.traces) == len(self.labels) == len(self.prompts)):
+            raise ValueError(
+                f"traces ({len(self.traces)}), labels ({len(self.labels)}), and "
+                f"prompts ({len(self.prompts)}) must have the same length."
+            )
+
+    def _aggregate_share(self, indices: Sequence[int]) -> Tuple[Dict[str, float], int]:
+        n_experts = len(self.experts)
+        if n_experts == 0:
+            return {}, 0
+        totals = torch.zeros(n_experts, dtype=torch.float64)
+        count = 0
+        for idx in indices:
+            for weights in _aligned_layer_weights(self.traces[idx], self.experts):
+                totals += weights.to(torch.float64).sum(dim=0)
+                count += int(weights.shape[0])
+        if count == 0:
+            return {name: 0.0 for name in self.experts}, 0
+        shares = (totals / count).tolist()
+        return {name: float(val) for name, val in zip(self.experts, shares)}, count
+
+    def specialization_matrix(self) -> Dict[str, Dict[str, float]]:
+        """
+        For each unique domain label, computes the mean expert routing share across all
+        tokens and layers of prompts in that domain: ``{domain: {expert: share}}``.
+        """
+        grouped: Dict[str, List[int]] = {}
+        for idx, label in enumerate(self.labels):
+            grouped.setdefault(label, []).append(idx)
+        return {
+            domain: self._aggregate_share(indices)[0]
+            for domain, indices in grouped.items()
+        }
+
+    def domain_purity(self) -> float:
+        """
+        Measures how cleanly domains separate onto distinct experts: average over domains
+        of ``max_e share(domain, e)`` normalized against uniform ``1 / E`` and scaled to
+        ``[0.0, 1.0]`` (0.0 = uniform random, 1.0 = 100% single-expert specialization).
+        """
+        n_experts = len(self.experts)
+        if n_experts <= 1:
+            return 0.0
+        spec = self.specialization_matrix()
+        if not spec:
+            return 0.0
+        uniform = 1.0 / n_experts
+        denom = 1.0 - uniform
+        purities = []
+        for shares in spec.values():
+            if not shares:
+                purities.append(0.0)
+                continue
+            max_share = max(shares.values())
+            normalized = (max_share - uniform) / denom
+            purities.append(max(0.0, min(1.0, float(normalized))))
+        return float(sum(purities) / len(purities))
+
+    def mean_entropy(self) -> float:
+        """Mean normalized Shannon entropy across all traced prompts, in ``[0.0, 1.0]``."""
+        if not self.traces:
+            return 0.0
+        return float(sum(trace.mean_entropy() for trace in self.traces) / len(self.traces))
+
+    def expert_share(self) -> Dict[str, float]:
+        """Corpus-wide mean routing share for each expert across all tokens and layers."""
+        shares, _ = self._aggregate_share(range(len(self.traces)))
+        return shares
+
+    def dead_experts(self, threshold: float = 0.01) -> List[str]:
+        """Experts whose corpus-wide mean routing share is below ``threshold``."""
+        shares, count = self._aggregate_share(range(len(self.traces)))
+        if count == 0:
+            return []
+        return [name for name, share in shares.items() if share < threshold]
+
+    def coactivation_matrix(self, threshold: float = 0.0) -> List[List[float]]:
+        """
+        (E, E) symmetric matrix where entry ``[i][j]`` is the fraction of all
+        ``(prompt, layer, token)`` positions where both expert ``i`` and expert ``j``
+        had routing weight ``> threshold``.
+        """
+        n_experts = len(self.experts)
+        if n_experts == 0:
+            return []
+        counts = torch.zeros((n_experts, n_experts), dtype=torch.float64)
+        total = 0
+        for trace in self.traces:
+            for weights in _aligned_layer_weights(trace, self.experts):
+                active = (weights > threshold).to(torch.float64)
+                counts += active.T @ active
+                total += int(weights.shape[0])
+        if total == 0:
+            return [[0.0] * n_experts for _ in range(n_experts)]
+        return [[float(val) for val in row] for row in (counts / total).tolist()]
+
+    def summary(self) -> Dict[str, Any]:
+        """Returns a complete JSON-serializable corpus routing analytics dictionary."""
+        spec = self.specialization_matrix()
+        coact = [[round(val, 4) for val in row] for row in self.coactivation_matrix()]
+        per_prompt = []
+        for idx, (trace, label, prompt) in enumerate(
+            zip(self.traces, self.labels, self.prompts)
+        ):
+            prompt_share, count = self._aggregate_share([idx])
+            dominant = (
+                max(prompt_share.items(), key=lambda item: item[1])[0]
+                if prompt_share and count > 0
+                else ""
+            )
+            per_prompt.append(
+                {
+                    "index": idx,
+                    "label": label,
+                    "prompt": prompt,
+                    "num_tokens": len(trace.tokens),
+                    "mean_entropy": float(trace.mean_entropy()),
+                    "dominant_expert": dominant,
+                    "expert_share": prompt_share,
+                }
+            )
+        return {
+            "method": self.method,
+            "num_prompts": len(self.traces),
+            "total_tokens": sum(len(t.tokens) for t in self.traces),
+            "experts": list(self.experts),
+            "expert_share": self.expert_share(),
+            "mean_entropy": self.mean_entropy(),
+            "domain_purity": self.domain_purity(),
+            "dead_experts": self.dead_experts(),
+            "specialization_matrix": spec,
+            "coactivation_matrix": coact,
+            "per_prompt": per_prompt,
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        """Serializes the corpus routing summary to formatted JSON."""
+        return json.dumps(self.summary(), indent=indent, ensure_ascii=False)
+
+    def to_csv(self) -> str:
+        """Serializes per-prompt metrics and per-domain specialization summary rows as CSV."""
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "row_type",
+                "index",
+                "domain",
+                "prompt",
+                "num_tokens",
+                "mean_entropy",
+                "dominant_expert",
+                *self.experts,
+            ]
+        )
+        data = self.summary()
+        for row in data["per_prompt"]:
+            writer.writerow(
+                [
+                    "prompt",
+                    row["index"],
+                    row["label"],
+                    row["prompt"],
+                    row["num_tokens"],
+                    f"{row['mean_entropy']:.6f}",
+                    row["dominant_expert"],
+                    *(f"{row['expert_share'].get(e, 0.0):.6f}" for e in self.experts),
+                ]
+            )
+        grouped: Dict[str, List[int]] = {}
+        for idx, label in enumerate(self.labels):
+            grouped.setdefault(label, []).append(idx)
+        spec = data["specialization_matrix"]
+        for domain, indices in grouped.items():
+            shares = spec.get(domain, {})
+            dom_tokens = sum(len(self.traces[i].tokens) for i in indices)
+            dom_entropy = (
+                sum(self.traces[i].mean_entropy() for i in indices) / len(indices)
+                if indices
+                else 0.0
+            )
+            dom_expert = (
+                max(shares.items(), key=lambda item: item[1])[0]
+                if shares and any(v > 0 for v in shares.values())
+                else ""
+            )
+            writer.writerow(
+                [
+                    "domain_summary",
+                    "",
+                    domain,
+                    "",
+                    dom_tokens,
+                    f"{dom_entropy:.6f}",
+                    dom_expert,
+                    *(f"{shares.get(e, 0.0):.6f}" for e in self.experts),
+                ]
+            )
+        return buf.getvalue()
+
+    def to_report_html(self, title: str = "MixtureKit Corpus Routing Report") -> str:
+        """
+        Generates a standalone, zero-dependency, XSS-escaped HTML Routing Gallery report
+        with top KPIs, a Domain x Expert Specialization Heatmap, and interactive clickable
+        prompt tabs showing full color-coded per-token traces.
+        """
+        data = self.summary()
+        spec = data["specialization_matrix"]
+        overall_share = data["expert_share"]
+        dead = data["dead_experts"]
+        domains = list(spec.keys())
+        domain_to_idx = {dom: i for i, dom in enumerate(domains)}
+        color_map = {
+            name: PALETTE[i % len(PALETTE)] for i, name in enumerate(self.experts)
+        }
+
+        esc_title = html.escape(title, quote=True)
+        esc_method = html.escape(self.method.upper(), quote=True)
+
+        grouped: Dict[str, List[int]] = {}
+        for idx, label in enumerate(self.labels):
+            grouped.setdefault(label, []).append(idx)
+
+        avg_tokens = (
+            data["total_tokens"] / data["num_prompts"] if data["num_prompts"] > 0 else 0.0
+        )
+        dead_sub = (
+            html.escape(", ".join(dead), quote=True) if dead else "none (&lt;1% load)"
+        )
+
+        # 1. KPI cards
+        kpi_html = (
+            "<section class='mk-kpis' aria-label='Corpus metrics'>"
+            "<div class='mk-kpi'>"
+            "<div class='mk-kpi-label'>Prompts</div>"
+            f"<div class='mk-kpi-val'>{data['num_prompts']}</div>"
+            f"<div class='mk-kpi-sub'>{len(domains)} domain{'s' if len(domains) != 1 else ''}</div>"
+            "</div>"
+            "<div class='mk-kpi'>"
+            "<div class='mk-kpi-label'>Total Tokens</div>"
+            f"<div class='mk-kpi-val'>{data['total_tokens']}</div>"
+            f"<div class='mk-kpi-sub'>avg {avg_tokens:.1f} / prompt</div>"
+            "</div>"
+            "<div class='mk-kpi'>"
+            "<div class='mk-kpi-label'>Mean Entropy</div>"
+            f"<div class='mk-kpi-val'>{data['mean_entropy']:.3f}</div>"
+            "<div class='mk-kpi-sub'>0 = collapsed · 1 = uniform</div>"
+            "</div>"
+            "<div class='mk-kpi'>"
+            "<div class='mk-kpi-label'>Domain Purity</div>"
+            f"<div class='mk-kpi-val'>{data['domain_purity']:.3f}</div>"
+            "<div class='mk-kpi-sub'>0 = uniform · 1 = pure</div>"
+            "</div>"
+            "<div class='mk-kpi'>"
+            "<div class='mk-kpi-label'>Dead Experts</div>"
+            f"<div class='mk-kpi-val'>{len(dead)}</div>"
+            f"<div class='mk-kpi-sub'>{dead_sub}</div>"
+            "</div>"
+            "</section>"
+        )
+
+        # 2. Domain x Expert Specialization Heatmap
+        if domains and self.experts:
+            header_cells = [
+                "<th class='mk-th-left'>Domain</th>",
+                "<th class='mk-th-num'>Prompts</th>",
+                "<th class='mk-th-num'>Tokens</th>",
+            ]
+            for name in self.experts:
+                colour = color_map[name]
+                esc_name = html.escape(name, quote=True)
+                header_cells.append(
+                    "<th>"
+                    f"<span class='mk-dot' style='background:{colour}'></span>"
+                    f"{esc_name}</th>"
+                )
+            header_cells.append("<th class='mk-th-left'>Primary Expert</th>")
+
+            body_rows = []
+            for domain in domains:
+                shares = spec[domain]
+                indices = grouped.get(domain, [])
+                dom_tokens = sum(len(self.traces[i].tokens) for i in indices)
+                max_val = max(shares.values()) if shares else 0.0
+                top_expert = (
+                    max(shares.items(), key=lambda item: item[1])[0]
+                    if shares and max_val > 0
+                    else ""
+                )
+                esc_domain = html.escape(domain, quote=True)
+                row_cells = [
+                    f"<td class='mk-td-domain'><span class='mk-badge'>{esc_domain}</span></td>",
+                    f"<td class='mk-td-num'>{len(indices)}</td>",
+                    f"<td class='mk-td-num'>{dom_tokens}</td>",
+                ]
+                for name in self.experts:
+                    val = float(shares.get(name, 0.0))
+                    colour = color_map[name]
+                    alpha = 0.06 + 0.80 * max(0.0, min(1.0, val))
+                    fg = "#ffffff" if val >= 0.58 else "#1f2328"
+                    is_owner = name == top_expert and max_val > 0
+                    cell_cls = "mk-heat-cell mk-heat-owner" if is_owner else "mk-heat-cell"
+                    tip = html.escape(f"{domain} -> {name}: {val:.1%}", quote=True)
+                    row_cells.append(
+                        f"<td class='{cell_cls}' title='{tip}' "
+                        f"style='background:{_rgba(colour, alpha)};color:{fg}'>"
+                        f"{val:.1%}</td>"
+                    )
+                if top_expert:
+                    owner_col = color_map[top_expert]
+                    owner_html = (
+                        f"<span class='mk-dot' style='background:{owner_col}'></span>"
+                        f"<strong>{html.escape(top_expert, quote=True)}</strong>"
+                    )
+                else:
+                    owner_html = "<span class='mk-muted'>—</span>"
+                row_cells.append(f"<td class='mk-td-owner'>{owner_html}</td>")
+                body_rows.append(f"<tr>{''.join(row_cells)}</tr>")
+
+            # Corpus Overall footer row
+            overall_top = (
+                max(overall_share.items(), key=lambda item: item[1])[0]
+                if overall_share and any(v > 0 for v in overall_share.values())
+                else ""
+            )
+            foot_cells = [
+                "<td class='mk-td-domain'><strong>Corpus Overall</strong></td>",
+                f"<td class='mk-td-num'><strong>{data['num_prompts']}</strong></td>",
+                f"<td class='mk-td-num'><strong>{data['total_tokens']}</strong></td>",
+            ]
+            for name in self.experts:
+                val = float(overall_share.get(name, 0.0))
+                colour = color_map[name]
+                alpha = 0.06 + 0.72 * max(0.0, min(1.0, val))
+                fg = "#ffffff" if val >= 0.58 else "#1f2328"
+                foot_cells.append(
+                    f"<td class='mk-heat-cell' style='background:{_rgba(colour, alpha)};color:{fg}'>"
+                    f"<strong>{val:.1%}</strong></td>"
+                )
+            if overall_top:
+                foot_owner = (
+                    f"<span class='mk-dot' style='background:{color_map[overall_top]}'></span>"
+                    f"<strong>{html.escape(overall_top, quote=True)}</strong>"
+                )
+            else:
+                foot_owner = "<span class='mk-muted'>—</span>"
+            foot_cells.append(f"<td class='mk-td-owner'>{foot_owner}</td>")
+
+            heatmap_html = (
+                "<section class='mk-card'>"
+                "<div class='mk-section-head'>"
+                "<h2>Domain &times; Expert Specialization Heatmap</h2>"
+                "<p>Mean routing weight across all tokens and layers per domain. "
+                "Outlined cells mark each domain&#39;s primary expert.</p>"
+                "</div>"
+                "<div class='mk-table-wrap'>"
+                "<table class='mk-heatmap'>"
+                f"<thead><tr>{''.join(header_cells)}</tr></thead>"
+                f"<tbody>{''.join(body_rows)}</tbody>"
+                f"<tfoot><tr>{''.join(foot_cells)}</tr></tfoot>"
+                "</table>"
+                "</div>"
+                "</section>"
+            )
+        else:
+            heatmap_html = (
+                "<section class='mk-card'>"
+                "<div class='mk-section-head'><h2>Domain &times; Expert Specialization Heatmap</h2></div>"
+                "<p class='mk-muted'>No prompts or experts traced.</p>"
+                "</section>"
+            )
+
+        # 3. Interactive Clickable Prompt Gallery
+        filter_buttons = []
+        if len(domains) > 1:
+            filter_buttons.append(
+                "<button type='button' class='mk-filter active' data-filter='all'>"
+                f"All ({data['num_prompts']})</button>"
+            )
+            for domain in domains:
+                d_idx = domain_to_idx[domain]
+                d_count = len(grouped.get(domain, []))
+                filter_buttons.append(
+                    f"<button type='button' class='mk-filter' data-filter='{d_idx}'>"
+                    f"{html.escape(domain, quote=True)} ({d_count})</button>"
+                )
+        filter_bar = (
+            f"<div class='mk-filters' role='group' aria-label='Filter prompts by domain'>"
+            f"{''.join(filter_buttons)}</div>"
+            if filter_buttons
+            else ""
+        )
+
+        tab_buttons = []
+        tab_panels = []
+        for idx, (trace, label, prompt, prompt_meta) in enumerate(
+            zip(self.traces, self.labels, self.prompts, data["per_prompt"])
+        ):
+            d_idx = domain_to_idx.get(label, 0)
+            esc_label = html.escape(label, quote=True)
+            preview_raw = " ".join(prompt.split())
+            if len(preview_raw) > 44:
+                preview_raw = preview_raw[:41].rstrip() + "..."
+            esc_preview = html.escape(preview_raw or "(empty)", quote=True)
+            is_first = idx == 0
+            tab_cls = "mk-tab active" if is_first else "mk-tab"
+            aria_sel = "true" if is_first else "false"
+            tab_buttons.append(
+                f"<button type='button' role='tab' class='{tab_cls}' "
+                f"aria-selected='{aria_sel}' data-tab-idx='{idx}' data-domain-idx='{d_idx}'>"
+                f"<span class='mk-tab-top'><span class='mk-tab-num'>#{idx + 1}</span>"
+                f"<span class='mk-badge mk-badge-sm'>{esc_label}</span></span>"
+                f"<span class='mk-tab-preview'>{esc_preview}</span>"
+                "</button>"
+            )
+
+            # Build per-prompt legend and colored token spans
+            p_shares = prompt_meta["expert_share"]
+            legend_items = []
+            for e_name in self.experts:
+                colour = color_map[e_name]
+                share_val = float(p_shares.get(e_name, 0.0))
+                legend_items.append(
+                    "<span class='mk-legend-item'>"
+                    f"<span class='mk-dot' style='background:{colour}'></span>"
+                    f"{html.escape(e_name, quote=True)} "
+                    f"<span class='mk-muted'>({share_val:.0%})</span>"
+                    "</span>"
+                )
+
+            weights = trace.mean_weights().tolist()
+            dominant = trace.dominant_experts()
+            token_spans = []
+            for tok_idx, token in enumerate(trace.tokens):
+                if trace.experts and tok_idx < len(dominant):
+                    exp_idx = dominant[tok_idx]
+                    exp_name = trace.experts[exp_idx]
+                    colour = color_map.get(exp_name, PALETTE[exp_idx % len(PALETTE)])
+                    row = weights[tok_idx]
+                    alpha = 0.24 + 0.66 * row[exp_idx]
+                    tip = " | ".join(
+                        f"{trace.experts[e]}: {w:.0%}"
+                        for e, w in enumerate(row)
+                        if w > 0.005
+                    )
+                else:
+                    colour = "#d0d7de"
+                    alpha = 0.30
+                    tip = ""
+                tok_html = html.escape(token, quote=True).replace("\n", "&#8629;<br>") or "&nbsp;"
+                token_spans.append(
+                    f"<span class='mk-tok' title='{html.escape(tip, quote=True)}' "
+                    f"style='background:{_rgba(colour, alpha)}'>{tok_html}</span>"
+                )
+
+            panel_hidden = "" if is_first else " hidden"
+            esc_prompt_full = html.escape(prompt, quote=True)
+            tab_panels.append(
+                f"<div class='mk-panel' role='tabpanel' data-panel-idx='{idx}'{panel_hidden}>"
+                "<div class='mk-panel-meta'>"
+                f"<span class='mk-badge'>{esc_label}</span>"
+                f"<span class='mk-meta-pill'>Prompt #{idx + 1}</span>"
+                f"<span class='mk-meta-pill'>{len(trace.tokens)} tokens</span>"
+                f"<span class='mk-meta-pill'>{len(trace.layers)} layers</span>"
+                f"<span class='mk-meta-pill'>entropy {trace.mean_entropy():.3f}</span>"
+                "</div>"
+                f"<div class='mk-prompt-quote' dir='auto'>{esc_prompt_full}</div>"
+                f"<div class='mk-legend'>{''.join(legend_items)}</div>"
+                f"<div class='mk-tokens' dir='auto'>{''.join(token_spans)}</div>"
+                "</div>"
+            )
+
+        if tab_buttons:
+            gallery_body = (
+                f"{filter_bar}"
+                "<div class='mk-gallery'>"
+                f"<div class='mk-tabs' role='tablist' aria-label='Traced prompts'>"
+                f"{''.join(tab_buttons)}</div>"
+                f"<div class='mk-panels'>{''.join(tab_panels)}</div>"
+                "</div>"
+            )
+        else:
+            gallery_body = "<p class='mk-muted'>No prompts in this corpus.</p>"
+
+        gallery_html = (
+            "<section class='mk-card'>"
+            "<div class='mk-section-head'>"
+            "<h2>Interactive Prompt Routing Gallery</h2>"
+            "<p>Click any prompt to inspect its color-coded per-token expert trace. "
+            "Hover any token for exact per-expert weights.</p>"
+            "</div>"
+            f"{gallery_body}"
+            "</section>"
+        )
+
+        css = (
+            ":root{--bg:#f6f8fa;--card:#ffffff;--border:#d0d7de;--ink:#1f2328;"
+            "--muted:#57606a;--accent:#0969da;--accent-soft:#ddf4ff}"
+            "*{box-sizing:border-box}"
+            "body{margin:0;background:var(--bg);color:var(--ink);"
+            "font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+            "line-height:1.5;-webkit-font-smoothing:antialiased}"
+            ".mk-wrap{max-width:1160px;margin:0 auto;padding:24px 20px 44px}"
+            ".mk-header{display:flex;flex-wrap:wrap;justify-content:space-between;"
+            "align-items:flex-end;gap:12px;margin-bottom:18px}"
+            ".mk-header h1{margin:0;font-size:22px;font-weight:700;letter-spacing:-.01em}"
+            ".mk-sub{font-size:13px;color:var(--muted);margin-top:4px}"
+            ".mk-method{display:inline-block;padding:3px 9px;border-radius:999px;"
+            "background:#eaeef2;color:var(--ink);font-size:11px;font-weight:700;"
+            "letter-spacing:.04em;vertical-align:middle;margin-left:8px}"
+            ".mk-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));"
+            "gap:10px;margin-bottom:18px}"
+            ".mk-kpi{background:var(--card);border:1px solid var(--border);border-radius:10px;"
+            "padding:12px 14px;box-shadow:0 1px 2px rgba(31,35,40,.04)}"
+            ".mk-kpi-label{font-size:11px;font-weight:600;color:var(--muted);"
+            "text-transform:uppercase;letter-spacing:.04em}"
+            ".mk-kpi-val{font-size:22px;font-weight:700;margin-top:3px;color:var(--ink)}"
+            ".mk-kpi-sub{font-size:11px;color:var(--muted);margin-top:2px;"
+            "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+            ".mk-card{background:var(--card);border:1px solid var(--border);border-radius:10px;"
+            "padding:18px 20px;margin-bottom:18px;box-shadow:0 1px 2px rgba(31,35,40,.04)}"
+            ".mk-section-head{margin-bottom:12px}"
+            ".mk-section-head h2{margin:0;font-size:16px;font-weight:700}"
+            ".mk-section-head p{margin:3px 0 0;font-size:12.5px;color:var(--muted)}"
+            ".mk-table-wrap{overflow-x:auto}"
+            ".mk-heatmap{width:100%;border-collapse:separate;border-spacing:4px;font-size:13px}"
+            ".mk-heatmap th{padding:6px 10px;font-size:12px;font-weight:600;color:var(--muted);"
+            "text-align:center;white-space:nowrap}"
+            ".mk-heatmap th.mk-th-left{text-align:left}"
+            ".mk-heatmap th.mk-th-num{text-align:right}"
+            ".mk-heatmap td{padding:7px 10px;border-radius:6px;white-space:nowrap}"
+            ".mk-td-domain{text-align:left}"
+            ".mk-td-num{text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}"
+            ".mk-td-owner{text-align:left;font-size:12.5px}"
+            ".mk-heat-cell{text-align:center;font-weight:600;font-variant-numeric:tabular-nums;"
+            "min-width:78px;border:1px solid rgba(31,35,40,.08)}"
+            ".mk-heat-owner{box-shadow:inset 0 0 0 2px rgba(31,35,40,.65)}"
+            ".mk-heatmap tfoot td{border-top:2px solid var(--border);padding-top:9px}"
+            ".mk-dot{display:inline-block;width:10px;height:10px;border-radius:3px;"
+            "vertical-align:middle;margin-right:6px}"
+            ".mk-badge{display:inline-block;padding:2px 8px;border-radius:999px;"
+            "background:var(--accent-soft);color:var(--accent);font-size:11.5px;font-weight:600}"
+            ".mk-badge-sm{font-size:10.5px;padding:1px 6px}"
+            ".mk-muted{color:var(--muted)}"
+            ".mk-filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}"
+            ".mk-filter{appearance:none;border:1px solid var(--border);background:var(--bg);"
+            "color:var(--ink);border-radius:999px;padding:4px 11px;font-size:12px;"
+            "font-weight:600;cursor:pointer}"
+            ".mk-filter:hover{border-color:var(--accent)}"
+            ".mk-filter.active{background:var(--ink);color:#ffffff;border-color:var(--ink)}"
+            ".mk-gallery{display:grid;grid-template-columns:270px 1fr;gap:14px;align-items:start}"
+            "@media(max-width:780px){.mk-gallery{grid-template-columns:1fr}}"
+            ".mk-tabs{display:flex;flex-direction:column;gap:6px;max-height:480px;"
+            "overflow-y:auto;padding-right:2px}"
+            ".mk-tab{appearance:none;text-align:left;width:100%;border:1px solid var(--border);"
+            "background:var(--bg);border-radius:8px;padding:8px 10px;cursor:pointer;"
+            "transition:border-color .12s,background .12s}"
+            ".mk-tab:hover{border-color:var(--accent);background:#ffffff}"
+            ".mk-tab.active{background:#ffffff;border-color:var(--accent);"
+            "box-shadow:0 0 0 2px rgba(9,105,218,.15)}"
+            ".mk-tab[hidden]{display:none}"
+            ".mk-tab-top{display:flex;align-items:center;justify-content:space-between;"
+            "gap:6px;margin-bottom:4px}"
+            ".mk-tab-num{font-size:11px;font-weight:700;color:var(--muted)}"
+            ".mk-tab-preview{display:block;font-size:12.5px;color:var(--ink);"
+            "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+            ".mk-panels{min-width:0}"
+            ".mk-panel{border:1px solid var(--border);border-radius:8px;padding:14px 16px;"
+            "background:#ffffff}"
+            ".mk-panel-meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px;"
+            "margin-bottom:10px}"
+            ".mk-meta-pill{font-size:11.5px;color:var(--muted);background:var(--bg);"
+            "border:1px solid var(--border);border-radius:999px;padding:2px 8px}"
+            ".mk-prompt-quote{font-size:12.5px;color:var(--muted);background:var(--bg);"
+            "border-left:3px solid var(--border);padding:6px 10px;border-radius:0 6px 6px 0;"
+            "margin-bottom:10px;white-space:pre-wrap;word-break:break-word}"
+            ".mk-legend{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:12.5px;"
+            "margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #eaeef2}"
+            ".mk-legend-item{display:inline-flex;align-items:center}"
+            ".mk-tokens{font-size:15px;line-height:2.15;word-break:break-word}"
+            ".mk-tok{border-radius:4px;padding:1px 3px;margin:1px 0;white-space:pre-wrap}"
+        )
+
+        # Pure DOM-index JS with zero user strings interpolated
+        script = (
+            "(function(){"
+            "var tabs=Array.prototype.slice.call(document.querySelectorAll('.mk-tab'));"
+            "var panels=Array.prototype.slice.call(document.querySelectorAll('.mk-panel'));"
+            "var filters=Array.prototype.slice.call(document.querySelectorAll('.mk-filter'));"
+            "function selectTab(idx){"
+            "tabs.forEach(function(t){"
+            "var on=t.getAttribute('data-tab-idx')===String(idx);"
+            "t.classList.toggle('active',on);"
+            "t.setAttribute('aria-selected',on?'true':'false');"
+            "});"
+            "panels.forEach(function(p){"
+            "var on=p.getAttribute('data-panel-idx')===String(idx);"
+            "if(on){p.removeAttribute('hidden');}else{p.setAttribute('hidden','');}"
+            "});"
+            "}"
+            "tabs.forEach(function(t){"
+            "t.addEventListener('click',function(){"
+            "selectTab(t.getAttribute('data-tab-idx'));"
+            "});"
+            "});"
+            "filters.forEach(function(btn){"
+            "btn.addEventListener('click',function(){"
+            "var f=btn.getAttribute('data-filter');"
+            "filters.forEach(function(b){b.classList.toggle('active',b===btn);});"
+            "var firstVisible=null;"
+            "tabs.forEach(function(t){"
+            "var show=(f==='all')||(t.getAttribute('data-domain-idx')===f);"
+            "if(show){t.removeAttribute('hidden');if(firstVisible===null){firstVisible=t;}}"
+            "else{t.setAttribute('hidden','');}"
+            "});"
+            "if(firstVisible){selectTab(firstVisible.getAttribute('data-tab-idx'));}"
+            "});"
+            "});"
+            "})();"
+        )
+
+        return (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{esc_title}</title>"
+            f"<style>{css}</style>"
+            "</head><body><main class='mk-wrap'>"
+            "<header class='mk-header'><div>"
+            f"<h1>{esc_title}<span class='mk-method'>{esc_method}</span></h1>"
+            f"<div class='mk-sub'>{len(self.experts)} experts &middot; "
+            f"{len(domains)} domain{'s' if len(domains) != 1 else ''} &middot; "
+            f"{data['num_prompts']} traced prompt{'s' if data['num_prompts'] != 1 else ''}</div>"
+            "</div></header>"
+            f"{kpi_html}"
+            f"{heatmap_html}"
+            f"{gallery_html}"
+            "</main>"
+            f"<script>{script}</script>"
+            "</body></html>"
+        )
+
+    def _repr_html_(self) -> str:
+        return self.to_report_html()
+
+
+def trace_corpus(
+    model,
+    tokenizer,
+    prompts: Union[Sequence[str], Mapping[str, Sequence[str]]],
+    *,
+    labels: Optional[Sequence[str]] = None,
+    max_length: Optional[int] = None,
+) -> RoutingCorpus:
+    """
+    Runs the model on a corpus of prompts in ``eval()`` mode under ``torch.no_grad()``
+    and returns a :class:`RoutingCorpus` with per-domain specialization analytics.
+
+    Parameters
+    ----------
+    model: PreTrainedModel
+        A model merged with MixtureKit (loaded with ``trust_remote_code=True``).
+    tokenizer: PreTrainedTokenizer
+        Its tokenizer.
+    prompts: Sequence[str] or Mapping[str, Sequence[str]]
+        Either a sequence of prompt strings (paired with optional ``labels``) or a
+        mapping ``{domain: [prompt, ...]}``.
+    labels: Sequence[str], optional
+        Domain label for each prompt when ``prompts`` is a sequence of strings.
+        Defaults to ``"default"`` for every prompt.
+    max_length: int, optional
+        Maximum token sequence length passed through to :func:`trace_routing`.
+    """
+    flat_prompts: List[str] = []
+    flat_labels: List[str] = []
+
+    if isinstance(prompts, Mapping):
+        if labels is not None:
+            raise ValueError(
+                "labels cannot be passed when prompts is a mapping of {domain: prompts}"
+            )
+        for domain, domain_prompts in prompts.items():
+            if isinstance(domain_prompts, (str, bytes)) or not isinstance(
+                domain_prompts, Iterable
+            ):
+                raise TypeError(
+                    f"Prompts for domain {domain!r} must be a sequence of strings"
+                )
+            domain_label = str(domain)
+            for item in domain_prompts:
+                if not isinstance(item, str):
+                    raise TypeError("Every prompt must be a string")
+                flat_prompts.append(item)
+                flat_labels.append(domain_label)
+    else:
+        if isinstance(prompts, (str, bytes)) or not isinstance(prompts, Iterable):
+            raise TypeError(
+                "prompts must be a sequence of strings or a mapping of {domain: prompts}"
+            )
+        flat_prompts = list(prompts)
+        for item in flat_prompts:
+            if not isinstance(item, str):
+                raise TypeError("Every prompt must be a string")
+        if labels is None:
+            flat_labels = ["default"] * len(flat_prompts)
+        else:
+            if isinstance(labels, (str, bytes)) or not isinstance(labels, Iterable):
+                raise TypeError("labels must be a sequence of strings")
+            flat_labels = [str(lbl) for lbl in labels]
+            if len(flat_labels) != len(flat_prompts):
+                raise ValueError(
+                    f"labels length ({len(flat_labels)}) must match prompts length ({len(flat_prompts)})"
+                )
+
+    if not flat_prompts:
+        raise ValueError("prompts must contain at least one prompt")
+
+    was_training = model.training
+    traces: List[RoutingTrace] = []
+    try:
+        model.eval()
+        with torch.no_grad():
+            for prompt in flat_prompts:
+                traces.append(
+                    trace_routing(model, tokenizer, prompt, max_length=max_length)
+                )
+    finally:
+        model.train(was_training)
+
+    first = traces[0]
+    return RoutingCorpus(
+        traces=traces,
+        labels=flat_labels,
+        prompts=flat_prompts,
+        experts=list(first.experts),
+        method=first.method,
+    )

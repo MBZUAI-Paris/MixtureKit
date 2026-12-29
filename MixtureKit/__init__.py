@@ -17,6 +17,8 @@ __all__ = [
     "generate_serving_bundle",
     "gguf_quantization_plan",
     "RouterHealthCallback",
+    "RoutingCorpus",
+    "trace_corpus",
 ]
 
 _LAZY_EXPORTS = {
@@ -31,6 +33,8 @@ _LAZY_EXPORTS = {
     "generate_serving_bundle": (".serve", "generate_serving_bundle"),
     "gguf_quantization_plan": (".export", "gguf_quantization_plan"),
     "RouterHealthCallback": (".training", "RouterHealthCallback"),
+    "RoutingCorpus": (".routing", "RoutingCorpus"),
+    "trace_corpus": (".routing", "trace_corpus"),
 }
 
 

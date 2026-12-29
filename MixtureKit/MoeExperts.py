@@ -18,13 +18,20 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
 )
+from transformers.models.auto import modeling_auto as _modeling_auto
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING
 
+from ._activation import (
+    collect_activation_energies,
+    collect_activation_energies_from_model,
+    merge_activation_weighted,
+)
 from ._lora import LoraAdapter
 from ._streaming import (
     ExpertCheckpoint,
     NotStreamable,
+    _find_decoder_and_layers,
     _has_quantization_config,
     clean_safetensors_shards,
     dtype_kwargs,
@@ -33,7 +40,16 @@ from ._streaming import (
 )
 
 _VALID_METHODS = ("btx", "traditional", "bts")
-_VALID_SHARED_WEIGHTS = ("average", "base", "slerp", "task_arithmetic", "ties", "dare_ties")
+_VALID_SHARED_WEIGHTS = (
+    "average",
+    "base",
+    "slerp",
+    "task_arithmetic",
+    "ties",
+    "dare_ties",
+    "activation",
+)
+VALID_SHARED_WEIGHTS = _VALID_SHARED_WEIGHTS
 _VALID_ROUTER_INITS = ("none", "uniform", "random", "cheap_embed", "hidden")
 _BUILD_DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
@@ -361,6 +377,34 @@ def _make_random_gate(
     )
 
 
+def _resolve_multimodal_model_cls(config: Any) -> Optional[Type[Any]]:
+    """
+    Resolves the concrete outer multimodal model class (e.g., `Gemma3ForConditionalGeneration`)
+    for a multimodal config across Transformers 4.51, 4.52, and 5.x.
+    """
+    cfg_type = type(config)
+    for mapping_name in (
+        "MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING",
+        "MODEL_FOR_MULTIMODAL_LM_MAPPING",
+        "MODEL_FOR_VISION_2_SEQ_MAPPING",
+    ):
+        mapping = getattr(_modeling_auto, mapping_name, None)
+        if mapping is not None and cfg_type in mapping:
+            resolved = mapping[cfg_type]
+            if isinstance(resolved, (tuple, list)):
+                resolved = resolved[0]
+            if resolved is not None:
+                return resolved
+
+    architectures = getattr(config, "architectures", None) or []
+    for arch in architectures:
+        cls = getattr(transformers, arch, None)
+        if cls is not None:
+            return cls
+
+    return getattr(transformers, "AutoModelForImageTextToText", None)
+
+
 class MoeExperts:
     def __init__(
         self,
@@ -371,6 +415,7 @@ class MoeExperts:
         max_shard_size: Union[int, str] = "9GB",
         model_cls: Type[Any] = AutoModelForCausalLM,
         streaming: bool = True,
+        preserve_vision: Optional[bool] = None,
     ):
         """
         This class prepares the unified checkpoint with the provided experts.
@@ -392,6 +437,11 @@ class MoeExperts:
             Read the experts and write the merged checkpoint tensor by tensor from the
             safetensors files, instead of loading every expert as a full model.
             It falls back to full loading when the files do not match the model.
+        preserve_vision: bool, optional
+            When True on multimodal checkpoints (e.g. Gemma3ForConditionalGeneration),
+            preserves the full multimodal model class, vision tower, multimodal projector,
+            and full multimodal config instead of stripping down to the text-only backbone.
+            Defaults to `config.get("preserve_vision", False)`.
         """
         if not isinstance(config, dict):
             raise ValueError("config must be a dict")
@@ -413,7 +463,17 @@ class MoeExperts:
         self.config.setdefault("router_init", "none")
         self.config.setdefault("router_seed", 42)
         self.config.setdefault("router_z_loss_coef", 0.0)
+        if preserve_vision is not None:
+            if not isinstance(preserve_vision, bool):
+                raise ValueError(f"preserve_vision must be a bool, got {preserve_vision!r}")
+            self.config["preserve_vision"] = preserve_vision
+        else:
+            self.config.setdefault("preserve_vision", False)
 
+        self.preserve_vision: bool = False
+        self._is_multimodal_preserved: bool = False
+        self._calibration_prompts: List[str] = []
+        self._activation_energies: List[Dict[str, torch.Tensor]] = []
         self._base_expert_idx = 0
         self._base_model_id: Optional[str] = None
         self._expert_weights: List[float] = []
@@ -459,6 +519,16 @@ class MoeExperts:
         if moe_method not in _VALID_METHODS:
             raise ValueError(
                 f"Invalid moe_method {moe_method!r}: must be one of {', '.join(_VALID_METHODS)}"
+            )
+
+        preserve_vision = self.config.get("preserve_vision", False)
+        if not isinstance(preserve_vision, bool):
+            raise ValueError(f"preserve_vision must be a bool, got {preserve_vision!r}")
+        self.preserve_vision = preserve_vision
+        if self.preserve_vision and moe_method == "bts":
+            raise ValueError(
+                "preserve_vision=True is not supported with moe_method='bts'; "
+                "use 'traditional' or 'btx'."
             )
 
         base_model = self.config.get("base_model")
@@ -651,6 +721,52 @@ class MoeExperts:
             if scale_key in self.config and self.config[scale_key] is not None:
                 if not _is_number(self.config[scale_key]):
                     raise ValueError(f"{scale_key} must be a finite number")
+
+        if "activation_max_length" in self.config and self.config["activation_max_length"] is not None:
+            act_max_len = self.config["activation_max_length"]
+            if isinstance(act_max_len, bool) or not isinstance(act_max_len, int) or act_max_len <= 0:
+                raise ValueError(
+                    f"activation_max_length must be a positive integer, got {act_max_len!r}"
+                )
+
+        if "activation_eps" in self.config and self.config["activation_eps"] is not None:
+            act_eps = self.config["activation_eps"]
+            if not _is_number(act_eps) or act_eps <= 0.0:
+                raise ValueError(
+                    f"activation_eps must be a positive finite number, got {act_eps!r}"
+                )
+
+        if shared_weights == "activation" and moe_method != "bts":
+            cal_prompts = self.config.get("calibration_prompts")
+            if cal_prompts is not None:
+                if (
+                    not isinstance(cal_prompts, (list, tuple))
+                    or not cal_prompts
+                    or not all(isinstance(p, str) and p.strip() for p in cal_prompts)
+                ):
+                    raise ValueError(
+                        "calibration_prompts must be a non-empty list of non-empty strings"
+                    )
+                self._calibration_prompts = list(cal_prompts)
+            else:
+                collected: List[str] = []
+                for idx, entry in enumerate(experts):
+                    pos = entry.get("positive_prompts")
+                    if pos is None:
+                        continue
+                    if not isinstance(pos, (list, tuple)) or not all(isinstance(p, str) for p in pos):
+                        raise ValueError(
+                            f"experts[{idx}]['positive_prompts'] must be a list of strings"
+                        )
+                    for p in pos:
+                        if p.strip():
+                            collected.append(p)
+                self._calibration_prompts = list(dict.fromkeys(collected))
+                if not self._calibration_prompts:
+                    raise ValueError(
+                        "shared_weights='activation' requires non-empty 'calibration_prompts' "
+                        "(list of strings) or per-expert 'positive_prompts'."
+                    )
 
         # Router initialization options (IMM-02)
         router_init = self.config.get("router_init", "none")
@@ -1276,6 +1392,22 @@ class MoeExperts:
                     per_expert[0], per_expert[1], t_val, target_shape, self.torch_dtype
                 )
                 self.state_dict[name] = out.to(self.device)
+        elif strategy == "activation":
+            eps = float(self.config.get("activation_eps", 1e-6))
+            for name, per_expert in self._shared_inputs.items():
+                holders = sorted(per_expert)
+                tensors = [per_expert[i] for i in holders]
+                weights = [self._expert_weights[i] for i in holders]
+                energies = [
+                    self._activation_energies[i].get(name)
+                    if i < len(self._activation_energies)
+                    else None
+                    for i in holders
+                ]
+                out = merge_activation_weighted(tensors, energies, weights, eps=eps).to(
+                    self.torch_dtype
+                )
+                self.state_dict[name] = out.to(self.device)
         elif strategy in ("task_arithmetic", "ties", "dare_ties"):
             has_base_model = base_weights is not None
             scale = self._merge_scale()
@@ -1481,6 +1613,24 @@ class MoeExperts:
 
             return (out_name, shape, dtype, compute_slerp)
 
+        if strategy == "activation":
+            weights = [self._expert_weights[i] for i in holders]
+            eps = float(self.config.get("activation_eps", 1e-6))
+            energies = [
+                self._activation_energies[i].get(name)
+                if i < len(self._activation_energies)
+                else None
+                for i in holders
+            ]
+
+            def compute_activation():
+                tensors = [experts[i].tensor(name) for i in holders]
+                return merge_activation_weighted(tensors, energies, weights, eps=eps).to(
+                    self.torch_dtype
+                )
+
+            return (out_name, shape, dtype, compute_activation)
+
         # task_arithmetic / ties / dare_ties
         has_base_model = base_ckpt is not None
         anchor_ckpt = base_ckpt if has_base_model else experts[self._base_expert_idx]
@@ -1663,8 +1813,11 @@ class MoeExperts:
         neg_weight = float(self.config.get("negative_prompt_weight", 0.5))
         num_experts = len(self.config["experts"])
 
-        decoder = ref_model.get_decoder()
-        layers = decoder.layers
+        _, layers = _find_decoder_and_layers(ref_model)
+        if layers is None:
+            raise ValueError(
+                f"Cannot locate decoder layers on {type(ref_model).__name__} for router_init='hidden'"
+            )
         captured: Dict[str, List[torch.Tensor]] = {gate_key: [] for gate_key, _, _, _ in targets}
         hooks = []
         try:
@@ -2025,6 +2178,30 @@ class MoeExperts:
                 )
         return plan + self._stitch_entries()
 
+    def _collect_all_activation_energies(self) -> None:
+        """
+        Collects diagonal input-activation energies one expert at a time (freeing each
+        expert before loading the next so peak memory stays at one expert).
+        """
+        max_length = int(self.config.get("activation_max_length", 256))
+        self._activation_energies = []
+        for expert in self.config["experts"]:
+            adapter_id = expert.get("adapter_id")
+            if adapter_id:
+                print(f"collecting activations : {expert['model_id']} + adapter {adapter_id}")
+            else:
+                print(f"collecting activations : {expert['model_id']}")
+            energies = collect_activation_energies(
+                expert["model_id"],
+                self._calibration_prompts,
+                adapter_id=adapter_id,
+                max_length=max_length,
+                device=self.device,
+                torch_dtype=self.torch_dtype,
+                model_cls=self.model_cls,
+            )
+            self._activation_energies.append(energies)
+
     def _compose_streaming(self, router_layers: Sequence[str]) -> None:
         """
         This function maps the experts lazily and plans the merged tensors.
@@ -2048,6 +2225,7 @@ class MoeExperts:
                     self.model_cls,
                     self.torch_dtype,
                     adapter_id=adapter_id,
+                    keep_multimodal=self._is_multimodal_preserved,
                 )
                 if ckpt.lora_unties_embeddings:
                     self._lora_untied_embeddings = True
@@ -2060,7 +2238,12 @@ class MoeExperts:
                 and self._base_model_id is not None
             ):
                 print(f"mapping base model : {self._base_model_id}")
-                base_ckpt = ExpertCheckpoint(self._base_model_id, self.model_cls, self.torch_dtype)
+                base_ckpt = ExpertCheckpoint(
+                    self._base_model_id,
+                    self.model_cls,
+                    self.torch_dtype,
+                    keep_multimodal=self._is_multimodal_preserved,
+                )
                 self._open_checkpoints.append(base_ckpt)
 
             for ckpt in experts:
@@ -2090,6 +2273,8 @@ class MoeExperts:
                 self._plan = self._plan_bts(experts)
             else:
                 self._validate_router_layers_against_structure(router_layers)
+                if self.config["shared_weights"] == "activation":
+                    self._collect_all_activation_energies()
                 self._plan = self._plan_btx(experts, router_layers, base_ckpt=base_ckpt)
         except Exception:
             self._close_checkpoints()
@@ -2097,16 +2282,44 @@ class MoeExperts:
 
     def _use_text_model_for_multimodal(self) -> None:
         """
-        Multimodal experts (e.g. Gemma3 checkpoints with a vision tower) are merged
-        through their language model, using the text-only causal LM class.
+        Handles multimodal checkpoints (e.g. Gemma3 checkpoints with a vision tower):
+        - When `preserve_vision=False` (default): strips to the text-only causal LM class.
+        - When `preserve_vision=True`: preserves the full multimodal outer model class
+          (e.g. `Gemma3ForConditionalGeneration`) so vision tower, multimodal projector,
+          and full multimodal config remain intact while the inner language decoder becomes MoE.
         """
-        if self.model_cls is not AutoModelForCausalLM:
-            return
+        self._is_multimodal_preserved = False
         configs = [
             AutoConfig.from_pretrained(expert["model_id"], trust_remote_code=True)
             for expert in self.config["experts"]
         ]
         if all(config.get_text_config() is config for config in configs):
+            return
+
+        if self.preserve_vision:
+            if self.config["moe_method"] == "bts":
+                raise ValueError(
+                    "preserve_vision=True is not supported with moe_method='bts'; "
+                    "use 'traditional' or 'btx'."
+                )
+            cfg_types = {type(c) for c in configs}
+            if len(cfg_types) > 1:
+                raise ValueError(
+                    "All experts must share the same multimodal model architecture when "
+                    f"preserve_vision=True, found: {sorted(t.__name__ for t in cfg_types)}"
+                )
+            self._is_multimodal_preserved = True
+            if self.model_cls is AutoModelForCausalLM:
+                multimodal_cls = _resolve_multimodal_model_cls(configs[0])
+                if multimodal_cls is not None:
+                    print(
+                        "Multimodal experts (preserve_vision=True): preserving full multimodal "
+                        f"architecture with {multimodal_cls.__name__}."
+                    )
+                    self.model_cls = multimodal_cls
+            return
+
+        if self.model_cls is not AutoModelForCausalLM:
             return
         text_types = {type(config.get_text_config()) for config in configs}
         if len(text_types) > 1:
@@ -2138,6 +2351,7 @@ class MoeExperts:
             self._base_expert_idx if self.config["shared_weights"] == "base" else 0
         )
         self._matched_router_layers = set()
+        self._activation_energies = []
         self._avg_accum = {}
         self._avg_weight_sum = {}
         self._shared_inputs = {}
@@ -2216,6 +2430,19 @@ class MoeExperts:
             if self.config.get("router_init") == "cheap_embed" and moe_method != "bts":
                 embed_key = self._embed_weight_key(list(weights))
                 self._ref_embed_weights[expert_idx] = weights[embed_key].detach().cpu().clone()
+
+            if moe_method != "bts" and self.config["shared_weights"] == "activation":
+                tokenizer = AutoTokenizer.from_pretrained(
+                    expert["model_id"], trust_remote_code=True
+                )
+                energies = collect_activation_energies_from_model(
+                    model,
+                    tokenizer,
+                    self._calibration_prompts,
+                    max_length=int(self.config.get("activation_max_length", 256)),
+                )
+                self._activation_energies.append(energies)
+                del tokenizer
 
             if moe_method == "bts":
                 self._check_bts_vocabularies()
@@ -2313,14 +2540,20 @@ class MoeExperts:
             if isinstance(config.get("text_config"), dict):
                 config["text_config"]["tie_word_embeddings"] = False
 
+        auto_map = {
+            "AutoConfig": f"configuration_{self.config['model_type']}.MixtureKitConfig",
+            "AutoModelForCausalLM": f"modeling_{self.config['model_type']}.MixtureKitForCausalLM",
+        }
+        if self._is_multimodal_preserved:
+            auto_map["AutoModelForImageTextToText"] = (
+                f"modeling_{self.config['model_type']}.MixtureKitForCausalLM"
+            )
+
         config.update(
             {
                 "model_type": self.config["model_type"],
                 "architectures": ["MixtureKitForCausalLM"],
-                "auto_map": {
-                    "AutoConfig": f"configuration_{self.config['model_type']}.MixtureKitConfig",
-                    "AutoModelForCausalLM": f"modeling_{self.config['model_type']}.MixtureKitForCausalLM",
-                },
+                "auto_map": auto_map,
                 "base_model_class": self.model_classes[self.select_moe_model_config_idx][0],
                 "moe_method": moe_method,
                 "num_experts": len(self.config["experts"]),
@@ -2342,6 +2575,8 @@ class MoeExperts:
                 "_name_or_path": "",
             }
         )
+        if self._is_multimodal_preserved:
+            config["preserve_vision"] = True
         adapter_ids = [expert.get("adapter_id") for expert in self.config["experts"]]
         if any(adapter_ids):
             config["expert_adapter_ids"] = adapter_ids
@@ -2410,8 +2645,17 @@ class MoeExperts:
             self._close_checkpoints()
             self._plan = None
 
-        ##### Tokenizer file #####
+        ##### Tokenizer & optional multimodal processor files #####
         source_id = self.config["experts"][self.select_moe_model_config_idx]["model_id"]
+        if self._is_multimodal_preserved:
+            try:
+                from transformers import AutoProcessor
+
+                AutoProcessor.from_pretrained(source_id, trust_remote_code=True).save_pretrained(
+                    checkpoint_path
+                )
+            except Exception:
+                pass
         AutoTokenizer.from_pretrained(source_id, trust_remote_code=True).save_pretrained(
             checkpoint_path
         )
@@ -2586,6 +2830,7 @@ def build_moe(
     model_cls: Type[Any] = AutoModelForCausalLM,
     streaming: Optional[bool] = None,
     output_dir: Optional[str] = None,
+    preserve_vision: Optional[bool] = None,
 ) -> str:
     """
     This function merges the experts into a Mixture-of-Experts model and writes it,
@@ -2612,6 +2857,10 @@ def build_moe(
     output_dir: str, optional
         Where to write the merged model (defaults to `config["output_dir"]` or
         `models_merge/<model_type>`).
+    preserve_vision: bool, optional
+        When True on multimodal checkpoints (e.g. Gemma3ForConditionalGeneration),
+        preserves the vision tower, multimodal projector, and full multimodal config.
+        Defaults to `config.get("preserve_vision", False)`.
 
     Returns
     -------
@@ -2626,6 +2875,10 @@ def build_moe(
     cfg_dtype = working_config.pop("dtype", None)
     cfg_output_dir = working_config.pop("output_dir", None)
     cfg_streaming = working_config.pop("streaming", None)
+    if preserve_vision is not None:
+        if not isinstance(preserve_vision, bool):
+            raise ValueError(f"preserve_vision must be a bool, got {preserve_vision!r}")
+        working_config["preserve_vision"] = preserve_vision
 
     resolved_dtype = (
         torch_dtype

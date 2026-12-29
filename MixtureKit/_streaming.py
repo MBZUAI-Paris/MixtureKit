@@ -107,34 +107,114 @@ def _has_quantization_config(config):
     return False
 
 
+def _find_layers_on(module):
+    """Returns the transformer block ModuleList (`layers`, `h`, or `blocks`) directly on `module`."""
+    if module is None:
+        return None
+    for attr in ("layers", "h", "blocks"):
+        candidate = getattr(module, attr, None)
+        if isinstance(candidate, torch.nn.ModuleList):
+            return candidate
+    return None
+
+
+def _find_decoder_and_layers(model):
+    """
+    Dynamically locates `(decoder_module, layers_module_list)` for both text-only
+    causal LMs (`LlamaForCausalLM`, `GPT2LMHeadModel`, etc.) and multimodal VLMs
+    (`Gemma3ForConditionalGeneration` in both transformers 4.51 `language_model.model`
+    and 4.52+/5.x `model.language_model`, `Idefics*`, `Qwen2VL*`, `Mistral3*`, etc.)
+    without ever picking a vision encoder's layers.
+    """
+    visited = set()
+
+    def _try_candidate(mod):
+        if mod is None or id(mod) in visited:
+            return None
+        visited.add(id(mod))
+        layers = _find_layers_on(mod)
+        if layers is not None:
+            return mod, layers
+        if hasattr(mod, "get_decoder"):
+            try:
+                dec = mod.get_decoder()
+            except Exception:
+                dec = None
+            if dec is not None and id(dec) != id(mod):
+                res = _try_candidate(dec)
+                if res is not None:
+                    return res
+        for attr in ("language_model", "text_model", "decoder", "model"):
+            sub = getattr(mod, attr, None)
+            if sub is not None and id(sub) != id(mod):
+                res = _try_candidate(sub)
+                if res is not None:
+                    return res
+        return None
+
+    # 1. Explicit get_decoder() on the outer model (works for Llama, Qwen, Gemma3 4.51 & 4.52+/5.x)
+    if hasattr(model, "get_decoder"):
+        try:
+            dec = model.get_decoder()
+        except Exception:
+            dec = None
+        res = _try_candidate(dec)
+        if res is not None:
+            return res
+
+    # 2. Explicit language/text backbones on multimodal models
+    for attr in ("language_model", "text_model"):
+        res = _try_candidate(getattr(model, attr, None))
+        if res is not None:
+            return res
+
+    outer_model = getattr(model, "model", None)
+    if outer_model is not None:
+        for attr in ("language_model", "text_model"):
+            res = _try_candidate(getattr(outer_model, attr, None))
+            if res is not None:
+                return res
+        res = _try_candidate(outer_model)
+        if res is not None:
+            return res
+
+    # 3. Fallback to base_model_prefix (e.g. GPT-2's `transformer.h`)
+    base_prefix = getattr(model, "base_model_prefix", "")
+    base = getattr(model, base_prefix, None) if base_prefix else None
+    res = _try_candidate(base)
+    if res is not None:
+        return res
+
+    # Fallback when no block ModuleList is present
+    fallback_decoder = None
+    if hasattr(model, "get_decoder"):
+        try:
+            fallback_decoder = model.get_decoder()
+        except Exception:
+            fallback_decoder = None
+    if fallback_decoder is None:
+        fallback_decoder = base
+    return fallback_decoder, None
+
+
 def inspect_model_structure(model):
     """
-    Extracts structural metadata from a causal LM (meta or materialized):
+    Extracts structural metadata from a causal LM or multimodal VLM (meta or materialized):
     decoder prefix, layers prefix, embedding prefix, per-block projection
     modules (with 2D `.weight` and feature dims), per-block submodules,
     MLP presence, and vocabulary-indexed parameter names.
     """
     module_names = {id(mod): name for name, mod in model.named_modules()}
 
-    decoder = model.get_decoder() if hasattr(model, "get_decoder") else None
-    if decoder is not None:
-        decoder_prefix = module_names.get(id(decoder), "")
-        layers = getattr(decoder, "layers", None)
-    else:
-        base_prefix = getattr(model, "base_model_prefix", "")
-        base = getattr(model, base_prefix, None) if base_prefix else None
-        decoder = base
-        decoder_prefix = module_names.get(id(base), base_prefix) if base is not None else base_prefix
-        layers = None
-        if base is not None:
-            for attr in ("layers", "h", "blocks"):
-                candidate = getattr(base, attr, None)
-                if isinstance(candidate, torch.nn.ModuleList):
-                    layers = candidate
-                    break
-
+    decoder, layers = _find_decoder_and_layers(model)
+    base_prefix = getattr(model, "base_model_prefix", "")
+    decoder_prefix = (
+        module_names.get(id(decoder), base_prefix) if decoder is not None else base_prefix
+    )
     layers_prefix = module_names.get(id(layers), "") if layers is not None else ""
     embed_mod = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    if embed_mod is None and decoder is not None:
+        embed_mod = getattr(decoder, "embed_tokens", None)
     out_embed_mod = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
     embed_prefix = module_names.get(id(embed_mod), "") if embed_mod is not None else ""
 
@@ -192,7 +272,14 @@ def inspect_model_structure(model):
 class ExpertCheckpoint:
     MAX_OPEN_HANDLES = 4
 
-    def __init__(self, model_id, model_cls, torch_dtype, adapter_id: Optional[str] = None):
+    def __init__(
+        self,
+        model_id,
+        model_cls,
+        torch_dtype,
+        adapter_id: Optional[str] = None,
+        keep_multimodal: bool = False,
+    ):
         """
         A lazy, read-only view of the weights of an expert, keyed by the
         parameter names of the model (as in `model.state_dict()`).
@@ -208,6 +295,10 @@ class ExpertCheckpoint:
         adapter_id: str, optional
             Optional PEFT LoRA adapter (local directory or HF Hub ID) whose
             deltas are applied lazily on every `tensor()` read.
+        keep_multimodal: bool, default=False
+            When True, preserves full multimodal checkpoints (vision tower,
+            multimodal projector, and `language_model.` prefixes) instead of
+            stripping them down to a text-only causal LM.
 
         Raises
         ------
@@ -217,6 +308,7 @@ class ExpertCheckpoint:
         self.model_id = model_id
         self.adapter_id = adapter_id
         self.torch_dtype = torch_dtype
+        self.keep_multimodal = bool(keep_multimodal)
         self._handles = OrderedDict()
         self._shapes = {}
         self._stored_dtypes = {}
@@ -272,10 +364,11 @@ class ExpertCheckpoint:
 
         try:
             stored = self._stored_tensors(model, expected_names)
-            language_model = self._language_model_tensors(model)
-            # A text-only causal LM read from a multimodal checkpoint
-            if sum(n in language_model for n in expected) > sum(n in stored for n in expected):
-                stored = language_model
+            if not self.keep_multimodal:
+                language_model = self._language_model_tensors(model)
+                # A text-only causal LM read from a multimodal checkpoint
+                if sum(n in language_model for n in expected) > sum(n in stored for n in expected):
+                    stored = language_model
             del model
 
             # Tied parameters share the same object, e.g. lm_head and embed_tokens
@@ -415,14 +508,15 @@ class ExpertCheckpoint:
 
         stored = {}
         for name, file, key in transformed:
-            if expects_prefix and not has_prefix:
-                # Preserve top-level keys (e.g. lm_head.weight) that are already expected unprefixed
-                if name not in expected_names:
-                    name = f"{prefix_dot}{name}"
-            elif has_prefix and not expects_prefix:
-                if not name.startswith(prefix_dot):
-                    continue
-                name = name[len(prefix_dot) :]
+            if not self.keep_multimodal:
+                if expects_prefix and not has_prefix:
+                    # Preserve top-level keys (e.g. lm_head.weight) that are already expected unprefixed
+                    if name not in expected_names:
+                        name = f"{prefix_dot}{name}"
+                elif has_prefix and not expects_prefix:
+                    if not name.startswith(prefix_dot):
+                        continue
+                    name = name[len(prefix_dot) :]
             stored[name] = (file, key)
         return stored
 

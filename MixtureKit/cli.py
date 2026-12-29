@@ -8,10 +8,10 @@ The `mixturekit` command.
     mixturekit train config_training.yaml
     mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--output DIR]
     mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE] [--dry-run]
-    mixturekit visualize MODEL [--compare OTHER] [--text "..." --html routing.html --json out.json --csv out.csv]
+    mixturekit visualize MODEL [--compare OTHER] [--text "..." | --prompts-file FILE] [--html routing.html --json out.json --csv out.csv]
     mixturekit card MODEL [--repo-id ORG/NAME]
     mixturekit push MODEL ORG/NAME [--private]
-    mixturekit export MODEL OUTPUT [--verify] [--fused-experts] [--gguf-script]
+    mixturekit export MODEL OUTPUT [--target TARGET] [--verify] [--verify-logits] [--fused-experts] [--gguf-script]
     mixturekit upcycle MODEL MODEL_TYPE [--num-splits 4] [--top-k 2] [--strategy importance|contiguous]
     mixturekit ablate config.yaml [--output DIR] [--device DEV] [--json]
     mixturekit serve-config MODEL OUTPUT [--quant Q4_K_M] [--port 8000] [--tp 1] [--json]
@@ -32,7 +32,7 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 DEFAULT_TEXT = "Bonjour ! The integral of x^2 is x^3 / 3. صباح الخير يا صاحبي"
 DTYPES = ("bfloat16", "float16", "float32")
@@ -163,8 +163,267 @@ def _print_trace_summary(trace: Any) -> None:
         print(f"  WARNING: dead experts (unused): {', '.join(names)}")
 
 
+def _load_corpus_prompts_file(path: str) -> Union[Dict[str, List[str]], List[str]]:
+    if not os.path.isfile(path):
+        sys.exit(f"{path}: no such file")
+    _, ext = os.path.splitext(path.lower())
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw_text = f.read()
+    except OSError as error:
+        sys.exit(f"{path}: {error}")
+
+    if ext in (".json", ".yaml", ".yml"):
+        try:
+            if ext == ".json":
+                parsed = json.loads(raw_text)
+            else:
+                import yaml
+
+                parsed = yaml.safe_load(raw_text)
+        except Exception as error:
+            sys.exit(f"{path}: {error}")
+
+        if isinstance(parsed, dict):
+            domain_map: Dict[str, List[str]] = {}
+            for domain, items in parsed.items():
+                if isinstance(items, str):
+                    cleaned = [items.strip()] if items.strip() else []
+                elif isinstance(items, list) and all(isinstance(item, str) for item in items):
+                    cleaned = [item.strip() for item in items if item.strip()]
+                else:
+                    sys.exit(
+                        f"{path}: domain {domain!r} must map to a list of prompt strings"
+                    )
+                if cleaned:
+                    domain_map[str(domain)] = cleaned
+            if not domain_map:
+                sys.exit(f"{path}: no prompts found")
+            return domain_map
+
+        if isinstance(parsed, list):
+            if all(isinstance(item, str) for item in parsed):
+                prompts = [item.strip() for item in parsed if item.strip()]
+                if not prompts:
+                    sys.exit(f"{path}: no prompts found")
+                return prompts
+            if all(isinstance(item, dict) for item in parsed):
+                domain_map = {}
+                for idx, item in enumerate(parsed):
+                    text = item.get("prompt") if "prompt" in item else item.get("text")
+                    if not isinstance(text, str) or not text.strip():
+                        sys.exit(f"{path}: entry {idx} must include a non-empty 'prompt' or 'text' string")
+                    domain = str(item.get("domain") or "default")
+                    domain_map.setdefault(domain, []).append(text.strip())
+                if not domain_map:
+                    sys.exit(f"{path}: no prompts found")
+                return domain_map
+            sys.exit(f"{path}: expected a mapping {{domain: [prompts...]}} or list of prompt strings")
+
+        sys.exit(f"{path}: expected a mapping {{domain: [prompts...]}} or list of prompt strings")
+
+    prompts = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if not prompts:
+        sys.exit(f"{path}: no prompts found")
+    return prompts
+
+
+def _corpus_summary_dict(corpus: Any) -> Dict[str, Any]:
+    if isinstance(corpus, dict):
+        return corpus
+    if hasattr(corpus, "summary") and callable(corpus.summary):
+        try:
+            res = corpus.summary()
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+    return {}
+
+
+def _extract_domain_expert_matrix(
+    corpus: Any, summary: Dict[str, Any], experts: List[str]
+) -> Dict[str, Dict[str, float]]:
+    raw = None
+    for attr in ("domain_expert_matrix", "domain_matrix", "domain_specialization"):
+        fn = getattr(corpus, attr, None)
+        if callable(fn):
+            try:
+                raw = fn()
+                break
+            except Exception:
+                pass
+    if raw is None:
+        for key in (
+            "domain_expert_matrix",
+            "domain_matrix",
+            "domain_specialization",
+            "domain_expert_load",
+            "domain_loads",
+            "per_domain_load",
+        ):
+            if summary.get(key) is not None:
+                raw = summary[key]
+                break
+
+    if raw is None:
+        return {}
+
+    if isinstance(raw, dict):
+        out: Dict[str, Dict[str, float]] = {}
+        for domain, row in raw.items():
+            if isinstance(row, dict):
+                out[str(domain)] = {str(k): float(v) for k, v in row.items()}
+            else:
+                vals = row.tolist() if hasattr(row, "tolist") else list(row)
+                labels = experts if len(experts) == len(vals) else [f"expert {i}" for i in range(len(vals))]
+                out[str(domain)] = {name: float(v) for name, v in zip(labels, vals)}
+        return out
+
+    rows = raw.tolist() if hasattr(raw, "tolist") else list(raw)
+    domains = list(
+        summary.get("domains")
+        or getattr(corpus, "domains", None)
+        or getattr(corpus, "domain_names", None)
+        or [f"domain_{i}" for i in range(len(rows))]
+    )
+    out = {}
+    for domain, row in zip(domains, rows):
+        vals = row.tolist() if hasattr(row, "tolist") else list(row)
+        labels = experts if len(experts) == len(vals) else [f"expert {i}" for i in range(len(vals))]
+        out[str(domain)] = {name: float(v) for name, v in zip(labels, vals)}
+    return out
+
+
+def _print_corpus_summary(corpus: Any) -> None:
+    summary = _corpus_summary_dict(corpus)
+    method = str(getattr(corpus, "method", None) or summary.get("method") or "moe").upper()
+    experts = list(getattr(corpus, "experts", None) or summary.get("experts") or [])
+    num_prompts = summary.get("num_prompts")
+    if num_prompts is None and hasattr(corpus, "traces"):
+        try:
+            num_prompts = len(corpus.traces)
+        except Exception:
+            num_prompts = None
+    num_tokens = summary.get("num_tokens", summary.get("total_tokens"))
+    header_parts = [f"{method} corpus"]
+    if num_prompts is not None:
+        header_parts.append(f"{num_prompts} prompts")
+    if num_tokens is not None:
+        header_parts.append(f"{num_tokens} tokens")
+    print(" · ".join(header_parts))
+
+    matrix = _extract_domain_expert_matrix(corpus, summary, experts)
+    if matrix:
+        print("  Domain x Expert specialization:")
+        width = max(len(d) for d in matrix) + 1
+        for domain, row in matrix.items():
+            if not row:
+                continue
+            parts = "  ".join(f"{name}={val:.1%}" for name, val in row.items())
+            dom_expert = max(row, key=row.__getitem__)
+            print(f"    {domain:<{width}} {parts}  [dominant: {dom_expert}]")
+
+    purity = summary.get("domain_purity")
+    if purity is None:
+        purity = summary.get("mean_domain_purity")
+    if purity is None and hasattr(corpus, "domain_purity") and callable(corpus.domain_purity):
+        try:
+            purity = corpus.domain_purity()
+        except Exception:
+            purity = None
+    if isinstance(purity, (int, float)) and not isinstance(purity, bool):
+        print(f"  Domain purity:      {float(purity):.3f} ({float(purity):.1%})")
+    elif isinstance(purity, dict) and purity:
+        overall = purity.get("overall", purity.get("mean", purity.get("score")))
+        if isinstance(overall, (int, float)) and not isinstance(overall, bool):
+            print(f"  Domain purity:      {float(overall):.3f} ({float(overall):.1%})")
+        else:
+            numeric = {k: float(v) for k, v in purity.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            if numeric:
+                mean_p = sum(numeric.values()) / len(numeric)
+                detail = ", ".join(f"{k}={v:.1%}" for k, v in numeric.items())
+                print(f"  Domain purity:      {mean_p:.3f} ({detail})")
+
+    entropy = summary.get("mean_entropy")
+    if entropy is None:
+        entropy = summary.get("normalized_entropy", summary.get("entropy"))
+    if entropy is None and hasattr(corpus, "mean_entropy") and callable(corpus.mean_entropy):
+        try:
+            entropy = corpus.mean_entropy()
+        except Exception:
+            entropy = None
+    cv = summary.get("load_imbalance_cv")
+    if isinstance(entropy, (int, float)) and not isinstance(entropy, bool):
+        if isinstance(cv, (int, float)) and not isinstance(cv, bool):
+            print(f"  Mean entropy:       {float(entropy):.3f} · load imbalance CV: {float(cv):.3f}")
+        else:
+            print(f"  Mean entropy:       {float(entropy):.3f}")
+
+    dead = summary.get("dead_experts")
+    if dead is None and hasattr(corpus, "dead_experts") and callable(corpus.dead_experts):
+        try:
+            dead = corpus.dead_experts()
+        except Exception:
+            dead = None
+    if dead:
+        names = [
+            experts[e] if isinstance(e, int) and 0 <= e < len(experts) else str(e)
+            for e in dead
+        ]
+        print(f"  Dead experts:       {', '.join(names)}")
+    else:
+        print("  Dead experts:       none")
+
+
+def _format_corpus_html(corpus: Any, title: str) -> str:
+    for method_name in ("to_report_html", "to_html"):
+        fn = getattr(corpus, method_name, None)
+        if callable(fn):
+            try:
+                sig = py_inspect.signature(fn)
+                params = sig.parameters
+                has_var_kw = any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if "title" in params or has_var_kw:
+                    return str(fn(title=title))
+                return str(fn())
+            except (TypeError, ValueError):
+                return str(fn())
+    raise ValueError("RoutingCorpus does not implement to_report_html()")
+
+
+def _format_corpus_json(corpus: Any) -> str:
+    if hasattr(corpus, "to_json") and callable(corpus.to_json):
+        payload = corpus.to_json()
+        return payload if isinstance(payload, str) else json.dumps(payload, indent=2, ensure_ascii=False)
+    summary = _corpus_summary_dict(corpus)
+    return json.dumps(summary, indent=2, ensure_ascii=False, default=str)
+
+
+def _format_corpus_csv(corpus: Any) -> str:
+    if hasattr(corpus, "to_csv") and callable(corpus.to_csv):
+        return str(corpus.to_csv())
+    summary = _corpus_summary_dict(corpus)
+    experts = list(getattr(corpus, "experts", None) or summary.get("experts") or [])
+    matrix = _extract_domain_expert_matrix(corpus, summary, experts)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    if matrix:
+        cols = experts or list(next(iter(matrix.values())).keys())
+        writer.writerow(["domain", *cols])
+        for domain, row in matrix.items():
+            writer.writerow([domain, *(f"{row.get(c, 0.0):.6f}" for c in cols)])
+    else:
+        writer.writerow(["domain"])
+    return buf.getvalue()
+
+
 def _visualize(args: argparse.Namespace) -> int:
-    cli_mode = any(getattr(args, flag, None) is not None for flag in ("text", "html", "json", "csv"))
+    prompts_file = getattr(args, "prompts_file", None)
+    cli_mode = any(
+        getattr(args, flag, None) is not None
+        for flag in ("text", "prompts_file", "html", "json", "csv")
+    )
     compare_model = getattr(args, "compare", None)
     if not cli_mode:
         missing = [pkg for pkg in ("streamlit", "pandas") if importlib.util.find_spec(pkg) is None]
@@ -185,6 +444,69 @@ def _visualize(args: argparse.Namespace) -> int:
             return subprocess.call(command, **call_kwargs)
         except KeyboardInterrupt:
             return 0
+
+    if prompts_file is not None:
+        prompts = _load_corpus_prompts_file(prompts_file)
+        try:
+            with _json_stdout_guard(bool(args.json)):
+                from .routing import load_model, trace_corpus
+
+                sig = py_inspect.signature(trace_corpus)
+                param_names = list(sig.parameters)
+                first_is_varargs = bool(
+                    param_names
+                    and sig.parameters[param_names[0]].kind == py_inspect.Parameter.VAR_POSITIONAL
+                )
+                expects_model_and_tok = first_is_varargs or "tokenizer" in param_names or (
+                    len(param_names) >= 3
+                )
+                if expects_model_and_tok:
+                    model, tokenizer = load_model(args.model, device=args.device)
+                    try:
+                        corpus = trace_corpus(model, tokenizer, prompts)
+                    finally:
+                        del model, tokenizer
+                        _free_loaded_model()
+                else:
+                    tc_kwargs: Dict[str, Any] = {}
+                    if "device" in param_names and args.device is not None:
+                        tc_kwargs["device"] = args.device
+                    corpus = trace_corpus(args.model, prompts, **tc_kwargs)
+
+                _print_corpus_summary(corpus)
+
+                if args.html is not None or (args.json is None and args.csv is None):
+                    html_path = args.html or "routing_report.html"
+                    _ensure_parent_dir(html_path)
+                    report_html = _format_corpus_html(
+                        corpus, title=f"Routing report · {args.model}"
+                    )
+                    with open(html_path, "w", encoding="utf-8") as f:
+                        if not report_html.lstrip().lower().startswith(("<!doctype", "<html")):
+                            f.write("<!doctype html><meta charset='utf-8'><title>Routing report</title>")
+                        f.write(report_html)
+                    print(f"written to {html_path}")
+                if args.csv is not None:
+                    _ensure_parent_dir(args.csv)
+                    with open(args.csv, "w", encoding="utf-8") as f:
+                        f.write(_format_corpus_csv(corpus))
+                    print(f"written to {args.csv}")
+        except (ValueError, TypeError, OSError) as error:
+            sys.exit(str(error))
+
+        if args.json is not None:
+            try:
+                json_text = _format_corpus_json(corpus)
+                if args.json == "-":
+                    sys.stdout.write(json_text + ("\n" if not json_text.endswith("\n") else ""))
+                else:
+                    _ensure_parent_dir(args.json)
+                    with open(args.json, "w", encoding="utf-8") as f:
+                        f.write(json_text)
+                    print(f"written to {args.json}", file=sys.stderr)
+            except OSError as error:
+                sys.exit(str(error))
+        return 0
 
     from .routing import load_model, trace_routing
 
@@ -544,6 +866,7 @@ def _export(args: argparse.Namespace) -> int:
         kwargs: Dict[str, Any] = {}
         for flag_name, arg_val, param_name in (
             ("--verify", args.verify, "verify"),
+            ("--verify-logits", args.verify_logits, "verify_logits"),
             ("--fused-experts", args.fused_experts, "fused_experts"),
             ("--gguf-script", args.gguf_script, "write_gguf_script"),
         ):
@@ -553,6 +876,12 @@ def _export(args: argparse.Namespace) -> int:
                 kwargs[param_name] = True
             elif param_name in params or has_var_kw:
                 kwargs[param_name] = False
+        if args.target is not None:
+            if "target" not in params and not has_var_kw:
+                raise ValueError("This version of export_native does not support --target")
+            kwargs["target"] = args.target
+        elif "target" in params or has_var_kw:
+            kwargs["target"] = None
         path = export_native(args.model, args.output, **kwargs)
     except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
@@ -1081,9 +1410,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="optional second model (local directory or Hub id) for Before-vs-After routing diff",
     )
     visualize.add_argument("--text", help="route this text and write an HTML view instead of opening the app")
-    visualize.add_argument("--html", help="where to write the HTML view (default: routing.html or routing_diff.html)")
-    visualize.add_argument("--json", help="write the routing trace (or comparison diff) as JSON to this path")
-    visualize.add_argument("--csv", help="write the routing trace as CSV to this path")
+    visualize.add_argument(
+        "--prompts-file",
+        metavar="FILE",
+        help="YAML/JSON dict {domain: [prompts...]} or list/text file of prompts for multi-prompt corpus routing analysis",
+    )
+    visualize.add_argument(
+        "--html",
+        help="where to write the HTML view (default: routing.html, routing_diff.html, or routing_report.html)",
+    )
+    visualize.add_argument(
+        "--json",
+        help="write the routing trace (or comparison diff / corpus report) as JSON to this path",
+    )
+    visualize.add_argument(
+        "--csv",
+        help="write the routing trace (or domain x expert matrix) as CSV to this path",
+    )
     visualize.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
     visualize.add_argument("--port", type=int, default=8501, help="port of the app (default: 8501)")
     visualize.set_defaults(handler=_visualize)
@@ -1101,14 +1444,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     export = commands.add_parser(
         "export",
-        help="write a traditional MoE as a native Mixtral, Qwen2-MoE, Qwen3-MoE, or Granite-MoE model (GGUF, vLLM, ...)",
+        help="write a traditional MoE as a native Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE, or OLMoE model (GGUF, vLLM, ...)",
     )
     export.add_argument("model", help="the directory of the merged model")
     export.add_argument("output", help="the directory of the native model")
     export.add_argument(
+        "--target",
+        choices=("mixtral", "qwen2_moe", "qwen3_moe", "granite_moe", "olmoe"),
+        default=None,
+        help="target native MoE architecture (default: auto-detect from base_model_class)",
+    )
+    export.add_argument(
         "--verify",
         action="store_true",
         help="validate exported config and safetensors keys against the native target architecture",
+    )
+    export.add_argument(
+        "--verify-logits",
+        action="store_true",
+        help="verify numerical logit parity between the MixtureKit checkpoint and the exported native checkpoint",
     )
     export.add_argument(
         "--fused-experts",
