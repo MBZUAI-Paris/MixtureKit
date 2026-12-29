@@ -11,6 +11,11 @@ mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--ridge-alp
 mixturekit train CONFIG.yaml
 mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE]
                        [--threshold 0.01] [--device cuda|mps|cpu] [--dry-run] [--json]
+mixturekit merge-experts MODEL [--output DIR] [--pairs A,B ...] [--prompts FILE]
+                               [--num-merges 1] [--method average|slerp]
+                               [--device cuda|mps|cpu] [--dry-run] [--json]
+mixturekit audit-quant MODEL (--text TEXT | --prompts FILE) [--bits 2|3|4|8]
+                             [--group-size 64] [--device cuda|mps|cpu] [--json]
 mixturekit visualize MODEL [--compare MODEL_B] [--text TEXT] [--prompts-file FILE]
                            [--html FILE] [--json FILE] [--csv FILE]
                            [--device cuda|mps|cpu] [--port 8501]
@@ -28,10 +33,11 @@ mixturekit benchmark CONFIG.yaml
 
 `build`
 : Merges the experts described in the YAML file (see {doc}`configuration`) — including
-  multimodal VLM MoE configs (`preserve_vision: true`), zero-disk streaming LoRA-to-MoE
-  configs (`base_model` + per-expert `adapter_id`), activation-aware RegMean merging
-  (`shared_weights: activation` + `calibration_prompts`), `shared_weights: dare_ties`, and
-  batched expert execution (`use_batched_experts: true`) — and saves the configuration it
+  heterogeneous-width Traditional MoE configs (`expert_intermediate_sizes` auto-detected per
+  expert), multimodal VLM MoE configs (`preserve_vision: true`), zero-disk streaming
+  LoRA-to-MoE configs (`base_model` + per-expert `adapter_id`), activation-aware RegMean
+  merging (`shared_weights: activation` + `calibration_prompts`), `shared_weights: dare_ties`,
+  and batched expert execution (`use_batched_experts: true`) — and saves the configuration it
   was built from, with the datatype used, as `mixturekit_config.json`. `--dry-run` validates
   the configuration and prints estimated parameter counts, disk size, shard count, peak
   streaming RAM, and export eligibility without downloading or loading weights.
@@ -71,6 +77,27 @@ mixturekit benchmark CONFIG.yaml
   Streams compacted safetensors shards with contiguously re-indexed experts and sliced
   router rows to `--output`. Pass `--dry-run` to preview the plan without writing files, or
   `--json` for machine-readable output.
+
+`merge-experts`
+: Consolidates redundant expert pairs in a `traditional` or `btx` checkpoint without
+  discarding their weights (backed by `MixtureKit.prune.merge_redundant_experts`). Specify
+  explicit disjoint comma-separated pairs with `--pairs A,B ...` (e.g. `--pairs 0,1`) or
+  pass `--prompts FILE` to compute the average expert co-activation matrix via
+  `trace_routing` and greedily merge the top `--num-merges` highest co-activating disjoint
+  pairs. Merges expert tensors in FP32 via `average` (`0.5 * (A + B)`) or `slerp` (`t=0.5`),
+  averages corresponding router gate rows, updates `expert_intermediate_sizes` (refusing
+  mismatched-width pairs), and atomically streams compacted safetensors shards to `--output`.
+  Supports `--dry-run` and `--json`.
+
+`audit-quant`
+: Audits router quantization sensitivity on a MixtureKit or native MoE checkpoint (backed by
+  `MixtureKit.quant_audit.audit_quantization`). Pass `--text TEXT` or `--prompts FILE` (text,
+  JSON, or YAML), plus `--bits` (`2`, `3`, `4`, or `8`, default `4`) and `--group-size`
+  (default `64`). Applies symmetric per-group fake quantization and compares **Baseline (FP)**,
+  **Router-Safe (`ffn_gate_inp=f32`)**, and **Naive (quantized routers)**, reporting
+  `logit_mse`, `logit_kl`, `top1_token_agreement`, `routing_flip_rate`, `mean_entropy`,
+  `entropy_delta`, and an actionable `llama-quantize --tensor-type ffn_gate_inp=f32`
+  recommendation (see {doc}`export`). Supports `--device` and `--json`.
 
 `visualize`
 : Opens the routing app (optionally pre-loaded with `--compare MODEL_B` for side-by-side
@@ -130,11 +157,13 @@ mixturekit benchmark CONFIG.yaml
 
 `serve-config`
 : Inspects a MixtureKit or native exported MoE checkpoint and generates a ready-to-run
-  serving bundle in `OUTPUT`: `serve_vllm.sh`, `serve_sglang.sh`, OpenAI-compatible
-  `serve_fastapi.py` (with `/v1/chat/completions`, `/v1/routing`, and `/health` working
-  for Traditional, BTX, and BTS), router-safe `convert_gguf.sh` + Ollama `Modelfile`
-  (for native or export-eligible traditional MoEs), and `README.md`. Configure GGUF
-  quantization (`--quant`, default `Q4_K_M`), HTTP port (`--port`, default `8000`),
+  serving bundle in `OUTPUT`: `serve_vllm.sh` (automatically enabling MixtureKit's out-of-tree
+  vLLM general plugin `VLLM_PLUGINS=mixturekit` / `MixtureKit.vllm_plugin:register` for
+  unexported or heterogeneous Traditional, BTX, BTS, and VLM checkpoints), `serve_sglang.sh`,
+  OpenAI-compatible `serve_fastapi.py` (with `/v1/chat/completions`, `/v1/routing`, and
+  `/health` working for Traditional, BTX, and BTS), router-safe `convert_gguf.sh` + Ollama
+  `Modelfile` (for native or export-eligible traditional MoEs), and `README.md`. Configure
+  GGUF quantization (`--quant`, default `Q4_K_M`), HTTP port (`--port`, default `8000`),
   tensor parallel size (`--tp`, default `1`), and `--json`.
 
 `benchmark`

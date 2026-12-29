@@ -12,11 +12,13 @@
 .. autofunction:: MixtureKit.upcycle.upcycle_dense_to_moe
 ```
 
-`build_moe` supports multimodal VLM composition (`preserve_vision: true` to preserve vision
-towers and multimodal projectors for `AutoModelForImageTextToText`), activation-aware RegMean
-shared merging (`shared_weights: "activation"` with `calibration_prompts`), and vectorized
-batched expert dispatch (`use_batched_experts: true`). See {doc}`configuration` for the full
-schema and flagship recipes.
+`build_moe` supports heterogeneous expert widths (`expert_intermediate_sizes`, automatically
+detected from each expert's `intermediate_size` when composing Traditional MoEs with differing
+MLP widths), multimodal VLM composition (`preserve_vision: true` to preserve vision towers and
+multimodal projectors for `AutoModelForImageTextToText`), activation-aware RegMean shared
+merging (`shared_weights: "activation"` with `calibration_prompts`), and vectorized batched
+expert dispatch (`use_batched_experts: true`). See {doc}`configuration` for the full schema
+and flagship recipes.
 
 ## Inspection and diagnostics
 
@@ -83,7 +85,25 @@ See {doc}`export`.
    :param port: HTTP serving port for vLLM, SGLang, and FastAPI (default ``8000``).
    :param tensor_parallel_size: Tensor parallel degree for vLLM / SGLang (default ``1``).
    :returns: Dictionary with ``output_dir``, ``model_kind``, ``export_target``, and ``files_written``.
+
+.. automodule:: MixtureKit.vllm_plugin
+   :members: PLUGIN_NAME, PLUGIN_ARCHITECTURE, PLUGIN_ENTRYPOINT, PLUGIN_MODEL_CLASS, is_vllm_available, get_supported_architectures, register, MixtureKitVllmForCausalLM, vllm_serve_command
 ```
+
+`MixtureKit.vllm_plugin` is also registered automatically via the
+`[project.entry-points."vllm.general_plugins"]` entry point
+(`mixturekit = "MixtureKit.vllm_plugin:register"`), and `register` is re-exported at top level
+as `MixtureKit.register_vllm_plugin`. See {doc}`export`.
+
+## Quantization sensitivity auditing
+
+```{eval-rst}
+.. automodule:: MixtureKit.quant_audit
+   :members: audit_quantization, fake_quantize_tensor, format_quant_audit_markdown
+```
+
+`audit_quantization` is also exported at top level as `MixtureKit.audit_quantization` and
+powers `mixturekit audit-quant`. See {doc}`export` and {doc}`cli`.
 
 ## Ablations and benchmarks
 
@@ -116,9 +136,12 @@ See {doc}`export`.
    :members: calibrate_routers
 ```
 
-## Expert analysis and pruning
+## Expert analysis, pruning, and consolidation
 
 ```{eval-rst}
 .. automodule:: MixtureKit.prune
-   :members: analyze_experts, prune_experts
+   :members: analyze_experts, prune_experts, merge_redundant_experts
 ```
+
+`analyze_experts`, `prune_experts`, and `merge_redundant_experts` are also exported at top
+level from `MixtureKit` and power `mixturekit prune` and `mixturekit merge-experts`.

@@ -14,10 +14,17 @@ mixturekit build examples/configs/lora_to_moe_qwen3.yaml            # zero-disk 
 mixturekit calibrate models_merge/qwen3_lora_moe --method ridge --output qwen3_lora_moe-cal
 # or full gradient router training: mixturekit train my_training.yaml
 mixturekit visualize qwen3_lora_moe-cal --prompts-file examples/corpus_prompts.yaml --html report.html
+mixturekit audit-quant qwen3_lora_moe-cal --bits 4 --prompts examples/corpus_prompts.yaml
+# consolidate redundant co-activating experts: mixturekit merge-experts qwen3_lora_moe-cal --prompts examples/corpus_prompts.yaml --output qwen3_lora_moe-merged
 mixturekit export qwen3_lora_moe-cal qwen3_lora_moe-native --verify --verify-logits --gguf-script
-mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve  # vLLM, SGLang, FastAPI & Ollama
+mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve  # vLLM (+ out-of-tree plugin), SGLang, FastAPI & Ollama
 ```
 
+- **Heterogeneous expert widths (`expert_intermediate_sizes`)**: compose Traditional MoE
+  experts of the same model family and `hidden_size` with **different MLP widths** (such as a
+  full-width generalist alongside width-pruned/compact specialists); MixtureKit auto-detects
+  each expert's `intermediate_size` and instantiates every routed expert at its own width. See
+  {doc}`configuration` and `examples/configs/heterogeneous_qwen3.yaml`.
 - **True multimodal VLM MoE composition (`preserve_vision: true`)**: compose multimodal
   Vision-Language checkpoints (such as Gemma 3 VLM experts) while keeping the vision tower
   and multimodal projector intact alongside MoE language layers, loading natively with
@@ -45,20 +52,26 @@ mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve  # vLLM, SGLa
   balancing (`router_bias_update_speed`), optional ST-MoE router z-loss
   (`router_z_loss_coef`), live `RouterHealthCallback` training telemetry, and optional LoRA on
   the experts.
-- **Routing visualizer, interactive corpus reports, diff, pruning & ablations**: an app,
-  single-prompt HTML/JSON/CSV exports, multi-prompt **interactive HTML Routing Reports**
+- **Routing visualizer, interactive corpus reports, diff, pruning, consolidation & quant auditing**:
+  an app, single-prompt HTML/JSON/CSV exports, multi-prompt **interactive HTML Routing Reports**
   (`--prompts-file`, `trace_corpus()`, `RoutingCorpus`) with domain-by-expert heatmaps,
   entropy/CV/dead-expert/co-activation metrics, before-vs-after diffs (`--compare`,
-  `RoutingTrace.compare()`, `compare_html()`), `mixturekit prune` to drop dead or underused
-  experts, `mixturekit ablate` for multi-variant comparison matrices, plus
-  `mixturekit inspect`, `doctor`, and `upgrade`.
+  `RoutingTrace.compare()`, `compare_html()`), `mixturekit prune` to drop dead experts,
+  `mixturekit merge-experts` (`merge_redundant_experts`) to consolidate redundant co-activating
+  expert pairs via FP32 `average` or `slerp`, `mixturekit audit-quant` (`audit_quantization`)
+  to audit INT2/INT3/INT4/INT8 router quantization sensitivity (`ffn_gate_inp=f32`),
+  `mixturekit ablate` for multi-variant comparison matrices, plus `mixturekit inspect`,
+  `doctor`, and `upgrade`.
 - **Hub ready**: `mixturekit push` uploads the model with a generated model card.
-- **Native export & serving bundles**: a traditional MoE of Llama, Mistral, Qwen2, Qwen3 or
-  Granite experts becomes a native Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE or **OLMoE**
-  (`OlmoeForCausalLM`, via `--target olmoe` for Llama/Qwen3) model (`--target`, `--verify`,
-  `--verify-logits`, `--fused-experts`, and `--gguf-script` supported), and
-  `mixturekit serve-config` generates ready-to-run vLLM, SGLang, FastAPI (`/v1/routing`), and
-  Ollama / GGUF bundles. See {doc}`export`.
+- **Native export, out-of-tree vLLM plugin & serving bundles**: a traditional MoE of
+  uniform-width Llama, Mistral, Qwen2, Qwen3 or Granite experts becomes a native Mixtral,
+  Qwen2-MoE, Qwen3-MoE, Granite-MoE or **OLMoE** (`OlmoeForCausalLM`, via `--target olmoe`
+  for Llama/Qwen3) model (`--target`, `--verify`, `--verify-logits`, `--fused-experts`, and
+  `--gguf-script` supported). Non-exportable checkpoints (**BTX**, **BTS**,
+  **heterogeneous-width Traditional MoEs**, and **VLM** MoEs) plug directly into vLLM via
+  MixtureKit's built-in `vllm.general_plugins` entry point (`MixtureKit.vllm_plugin`,
+  `VLLM_PLUGINS=mixturekit`), and `mixturekit serve-config` generates ready-to-run vLLM,
+  SGLang, FastAPI (`/v1/routing`), and Ollama / GGUF bundles. See {doc}`export`.
 
 [Try it in Colab](https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/build_your_own_moe.ipynb):
 merge two Qwen3-0.6B models, train the routers and look at the routing in about 15 minutes on a free GPU
@@ -68,6 +81,7 @@ Ridge calibration → native `Qwen3MoeForCausalLM` → GGUF & Ollama), open the
 [Unsloth → MixtureKit → GGUF notebook](https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/unsloth_to_mixturekit_gguf.ipynb)
 or the [Hugging Face Cookbook (MixtureKit & TRL) notebook](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/huggingface_cookbook_mixturekit_trl.ipynb),
 or start from the flagship configs
+[`heterogeneous_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/heterogeneous_qwen3.yaml),
 [`vlm_gemma3_moe.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/vlm_gemma3_moe.yaml),
 [`lora_to_moe_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/lora_to_moe_qwen3.yaml),
 [`qwen3_3x_coder_math_chat.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen3_3x_coder_math_chat.yaml),

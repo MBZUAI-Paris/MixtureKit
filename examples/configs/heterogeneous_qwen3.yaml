@@ -1,0 +1,64 @@
+# Flagship Heterogeneous-Width Traditional MoE Recipe (Qwen3)
+#
+# Composes experts of the same model family and hidden_size that have DIFFERENT MLP
+# widths (`intermediate_size`), combining a full-width generalist expert with compact /
+# width-pruned specialist experts (for example, 50% MLP-pruned coder and math fine-tunes):
+#   - MixtureKit automatically detects each expert's `intermediate_size` from its
+#     `config.json` and records `expert_intermediate_sizes` in the merged `config.json`
+#     (e.g., `[9728, 4864, 4864]` for full-width Qwen3-4B + compact 50%-width specialists).
+#   - Each routed expert MLP `mlp.experts.{i}` is instantiated with its own width
+#     (`expert_intermediate_sizes[i]`), saving total & active parameters when tokens route
+#     to compact specialists while keeping full capacity for the generalist.
+#   - Shared attention, embedding, and normalization tensors have identical shapes across
+#     all experts and merge cleanly in FP32 (`average`, `ties`, `dare_ties`, `activation`).
+#   - Note: `use_batched_experts` requires uniform expert widths (heterogeneous MoEs use
+#     per-expert dispatch automatically), and native `mixturekit export` targets require
+#     uniform widths. Serve heterogeneous checkpoints directly with `trust_remote_code=True`,
+#     `mixturekit serve-config`, or MixtureKit's out-of-tree vLLM plugin
+#     (`VLLM_PLUGINS=mixturekit vllm serve ... --trust-remote-code`).
+#
+# Replace the local compact specialist paths below with your own width-pruned or distilled
+# Qwen3 checkpoints (same `hidden_size` and `num_hidden_layers`, smaller `intermediate_size`).
+#
+# Recommended workflow:
+#   mixturekit build examples/configs/heterogeneous_qwen3.yaml --dry-run
+#   mixturekit build examples/configs/heterogeneous_qwen3.yaml
+#   mixturekit calibrate models_merge/qwen3_hetero_moe --method ridge --output models_merge/qwen3_hetero_cal
+#   mixturekit audit-quant models_merge/qwen3_hetero_cal --bits 4 --prompts examples/corpus_prompts.yaml
+#   mixturekit visualize models_merge/qwen3_hetero_cal --prompts-file examples/corpus_prompts.yaml --html report.html
+#   mixturekit serve-config models_merge/qwen3_hetero_cal deploy/qwen3_hetero
+
+moe_method: traditional
+model_type: qwen3_hetero_moe
+num_experts_per_tok: 2             # top-2 over 3 experts keeps load-balancing gradients active
+
+shared_weights: average            # FP32 average of shared attention, norm, and embedding weights
+router_init: cheap_embed           # zero-shot semantic router init from prompt embeddings
+alpha: 0.01                        # auxiliary load-balancing loss weight
+router_z_loss_coef: 0.001          # ST-MoE router z-loss for stable router logits
+dtype: bfloat16
+
+experts:
+  - expert_name: generalist_full
+    model_id: Qwen/Qwen3-4B                        # full-width generalist (e.g. intermediate_size: 9728)
+    positive_prompts:
+      - "Summarize the main takeaways from a team meeting in three concise bullet points."
+      - "Write a friendly email explaining a two-day delay on a project deliverable."
+      - "Explain how photosynthesis works in plain, everyday language."
+      - "Plan a three-day cultural itinerary for a first-time visitor to Kyoto."
+
+  - expert_name: coder_compact
+    model_id: ./experts/qwen3-4b-coder-pruned      # width-pruned specialist (e.g. intermediate_size: 4864)
+    positive_prompts:
+      - "Write a Python async worker pool with bounded concurrency and graceful shutdown."
+      - "Debug a Rust borrow-checker lifetime error in a zero-copy JSON parser."
+      - "Implement an LRU cache in TypeScript with O(1) get and put operations."
+      - "Optimize a PostgreSQL query using composite indexes and EXPLAIN ANALYZE."
+
+  - expert_name: math_compact
+    model_id: ./experts/qwen3-4b-math-pruned       # width-pruned specialist (e.g. intermediate_size: 4864)
+    positive_prompts:
+      - "Prove by induction that the sum of the first n odd integers equals n squared."
+      - "Compute the definite integral of x^2 * exp(-x) from 0 to infinity step by step."
+      - "Find all eigenvalues and eigenvectors of a 3x3 real symmetric matrix."
+      - "Solve a constrained optimization problem using Lagrange multipliers."

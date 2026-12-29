@@ -5,6 +5,45 @@ All notable changes to MixtureKit are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - Unreleased
+
+### Added
+
+- **Heterogeneous expert widths (`expert_intermediate_sizes`)**:
+  Traditional MoE composition now supports combining experts of the same model family and
+  `hidden_size` with **different MLP widths (`intermediate_size`)**—for example, pairing a
+  full-width generalist with width-pruned or compact specialists. MixtureKit automatically
+  detects each expert's `intermediate_size`, persists `expert_intermediate_sizes` in
+  `config.json`, instantiates each routed expert at its own width, automatically falls back
+  to per-expert dispatch when widths differ, slices widths cleanly in `prune_experts`, and
+  refuses mismatched-width native export or expert merges. Added flagship recipe
+  `examples/configs/heterogeneous_qwen3.yaml`.
+- **Out-of-tree vLLM plugin (`vllm.general_plugins` / `MixtureKit.vllm_plugin`)**:
+  Registered `mixturekit = "MixtureKit.vllm_plugin:register"` under
+  `[project.entry-points."vllm.general_plugins"]` (re-exported as
+  `MixtureKit.register_vllm_plugin`), providing `MixtureKitVllmForCausalLM`
+  (`MixtureKitForCausalLM`), `register()`, `vllm_serve_command()`, `is_vllm_available()`, and
+  `get_supported_architectures()` with zero hard dependency on `vllm`. Enables serving
+  non-exportable MixtureKit checkpoints (**BTX**, **BTS**, **heterogeneous-width Traditional
+  MoEs**, and **VLM** MoEs) via `VLLM_PLUGINS=mixturekit vllm serve ... --trust-remote-code`,
+  integrated automatically into `mixturekit serve-config`.
+- **Redundant expert consolidation (`mixturekit merge-experts` / `MixtureKit.prune.merge_redundant_experts`)**:
+  Consolidates redundant expert pairs in `traditional` and `btx` checkpoints without
+  discarding weights, selecting either explicit disjoint pairs or the highest co-activating
+  disjoint pairs computed via `trace_routing` across evaluation prompts (`num_merges`).
+  Merges expert weights in FP32 using `average` (`0.5 * (A + B)`) or `slerp` (`t=0.5`),
+  averages the corresponding router gate rows, updates `expert_intermediate_sizes` (rejecting
+  mismatched-width pairs), and atomically streams compacted safetensors shards (`--dry-run`
+  and `--json` supported). Re-exported as `MixtureKit.merge_redundant_experts`.
+- **Router quantization sensitivity auditing (`mixturekit audit-quant` / `MixtureKit.quant_audit`)**:
+  Added `audit_quantization`, `fake_quantize_tensor`, and `format_quant_audit_markdown`
+  (re-exported as `MixtureKit.audit_quantization`) to quantify INT2/INT3/INT4/INT8 symmetric
+  per-group (or per-row) fake-quantization impact across **Baseline (FP)**, **Router-Safe
+  (`ffn_gate_inp=f32`)**, and **Naive (quantized routers)** configurations while restoring
+  original weights safely. Reports `logit_mse`, `logit_kl`, `top1_token_agreement`,
+  `routing_flip_rate`, `mean_entropy`, `entropy_delta`, `router_protection_benefit`, and an
+  actionable `llama-quantize --tensor-type ffn_gate_inp=f32` recommendation.
+
 ## [1.2.0] - Unreleased
 
 ### Added

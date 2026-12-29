@@ -18,10 +18,59 @@
 | `expert_capacity_factor` | BTX, traditional: optional Switch-style per-expert token capacity multiplier (`> 0.0`, `null` by default for unlimited capacity); caps each expert at `ceil(factor * n_tokens * top_k / num_experts)` using deterministic stable sorting, dropping overflow assignments cleanly; adjustable at runtime via `model.set_expert_capacity_factor(...)` |
 | `norm_topk_prob` | BTX, traditional: renormalize top-k probabilities (`true` for `top_k > 1`, `false` for `top_k = 1` by default) |
 | `shared_expert` | Traditional only: add an always-active shared MLP (`int` expert index, `expert_name`, `model_id`, or `"average"`), gated by a zero-initialized `shared_expert_gate` |
+| `expert_intermediate_sizes` | Traditional only: per-expert MLP widths (list of positive `intermediate_size` ints, auto-detected from each expert's `config.json` when combining full-width and width-pruned/compact experts of the same family and `hidden_size`, and persisted in `config.json`) |
 | `preserve_vision` | BTX, traditional (multimodal VLM checkpoints such as Gemma 3): `false` by default (merges the text language model only); set `true` (or pass `preserve_vision=True` to `build_moe`) to keep and merge the vision tower and multimodal projector so the resulting MoE loads with `AutoModelForImageTextToText` + `AutoProcessor` for image + text inference |
-| `use_batched_experts` | BTX, traditional: execute routed experts via batched matrix operations during inference instead of a Python per-expert loop (`false` by default; `true` lowers dispatch overhead on GPU/MPS while preserving numerical parity; toggleable at runtime via `model.set_use_batched_experts(...)`) |
+| `use_batched_experts` | BTX, traditional: execute routed experts via batched matrix operations during inference instead of a Python per-expert loop (`false` by default; `true` lowers dispatch overhead on GPU/MPS while preserving numerical parity for uniform-width experts; heterogeneous-width MoEs automatically fall back to per-expert dispatch; toggleable at runtime via `model.set_use_batched_experts(...)`) |
 | `stitch_freq` | BTS: a stitch layer every `stitch_freq` blocks (and on the last block), 5 by default |
 | `stitch_layers_index` | BTS: the blocks followed by a stitch layer, instead of `stitch_freq` |
+
+## Heterogeneous expert widths (`expert_intermediate_sizes`)
+
+Traditional MoEs (`moe_method: traditional`) can compose experts of the same model family and
+`hidden_size` that have **different MLP widths (`intermediate_size`)**—for example, pairing a
+full-width generalist checkpoint with compact, width-pruned specialist fine-tunes:
+
+```yaml
+moe_method: traditional
+model_type: qwen3_hetero_moe
+num_experts_per_tok: 2
+shared_weights: average
+router_init: cheap_embed
+experts:
+  - expert_name: generalist_full
+    model_id: Qwen/Qwen3-4B                       # full-width MLP (e.g. intermediate_size: 9728)
+    positive_prompts: ["Summarize the main takeaways from a team meeting..."]
+  - expert_name: coder_compact
+    model_id: ./experts/qwen3-4b-coder-pruned     # compact MLP (e.g. intermediate_size: 4864)
+    positive_prompts: ["Write a Python async worker pool..."]
+  - expert_name: math_compact
+    model_id: ./experts/qwen3-4b-math-pruned      # compact MLP (e.g. intermediate_size: 4864)
+    positive_prompts: ["Prove by induction that..."]
+```
+
+During composition, MixtureKit inspects each expert's `intermediate_size` and persists
+`expert_intermediate_sizes` (e.g. `[9728, 4864, 4864]`) into `config.json`. Each routed expert
+`mlp.experts.{i}` instantiates with its own `intermediate_size = expert_intermediate_sizes[i]`,
+while shared attention, embedding, and normalization tensors retain identical shapes and merge
+in FP32 as usual.
+
+Notes for heterogeneous-width checkpoints:
+
+- **Batched execution**: `use_batched_experts: true` requires uniform expert widths; when
+  `expert_intermediate_sizes` contains differing widths, MixtureKit automatically uses
+  per-expert dispatch.
+- **Pruning & consolidation**: `mixturekit prune` slices `expert_intermediate_sizes` cleanly
+  for surviving experts, and `mixturekit merge-experts` merges pairs that share the same width
+  while refusing mismatched-width pairs.
+- **Serving & export**: native transformers MoE architectures (`MixtralForCausalLM`,
+  `Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM`, `GraniteMoeForCausalLM`, `OlmoeForCausalLM`)
+  require a single uniform `intermediate_size`, so heterogeneous checkpoints load directly via
+  `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)` and serve through
+  `mixturekit serve-config` or MixtureKit's out-of-tree vLLM plugin
+  (`VLLM_PLUGINS=mixturekit`, see {doc}`export`).
+
+See the full flagship recipe in
+[`examples/configs/heterogeneous_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/heterogeneous_qwen3.yaml).
 
 ## Multimodal VLM MoE composition (`preserve_vision: true`)
 
@@ -148,7 +197,9 @@ runtime via `model.set_use_batched_experts(True)` — to replace the sequential 
 Python dispatch loop during inference with vectorized batched expert execution (`torch.bmm` /
 padded batched dispatch). This reduces kernel-launch and Python loop overhead on CUDA and
 Apple Silicon (MPS) as `num_experts` and batch sizes grow, while maintaining numerical parity
-with sequential dispatch.
+with sequential dispatch. Batched execution applies to uniform-width experts; heterogeneous
+checkpoints (`expert_intermediate_sizes` with differing widths) automatically fall back to
+per-expert dispatch.
 
 ## Router initialization (`router_init`)
 
@@ -208,6 +259,10 @@ path = build_moe(config, torch_dtype=torch.bfloat16)
 
 ## Flagship recipes
 
+- [`examples/configs/heterogeneous_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/heterogeneous_qwen3.yaml):
+  heterogeneous-width Qwen3 Traditional MoE combining a full-width generalist (`Qwen/Qwen3-4B`)
+  with width-pruned/compact coder and math specialists (`expert_intermediate_sizes`), FP32
+  shared merging, `cheap_embed` routers, and ST-MoE z-loss.
 - [`examples/configs/vlm_gemma3_moe.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/vlm_gemma3_moe.yaml):
   flagship multimodal Gemma 3 4B VLM MoE (`general`, `medical`, `french`) demonstrating
   `preserve_vision: true` (SigLIP vision tower + multimodal projector preserved for

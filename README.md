@@ -35,8 +35,10 @@ mixturekit calibrate models_merge/qwen3_lora_moe --method ridge --output qwen3_l
 mixturekit visualize qwen3_lora_moe-cal --prompts-file examples/corpus_prompts.yaml --html report.html
 # or compare before vs. after on a single prompt:
 # mixturekit visualize models_merge/qwen3_lora_moe --compare qwen3_lora_moe-cal --text "Prove O(log n) binary search."
+mixturekit audit-quant qwen3_lora_moe-cal --bits 4 --prompts examples/corpus_prompts.yaml
+# or consolidate redundant co-activating experts: mixturekit merge-experts qwen3_lora_moe-cal --prompts examples/corpus_prompts.yaml --output qwen3_lora_moe-merged
 mixturekit export qwen3_lora_moe-cal qwen3_lora_moe-native --verify --verify-logits --gguf-script
-mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve   # vLLM, SGLang, FastAPI & Ollama bundle
+mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve   # vLLM (+ out-of-tree plugin), SGLang, FastAPI & Ollama
 mixturekit push qwen3_lora_moe-cal my-org/my-moe                     # share it, with a model card
 ```
 
@@ -61,6 +63,11 @@ verified native export → vLLM / Ollama / GGUF serving bundle).
 
 ## Why MixtureKit
 
+* **Heterogeneous expert widths (`expert_intermediate_sizes`)**: compose Traditional MoE
+  experts of the same model family and `hidden_size` with **different MLP widths** (such as a
+  full-width generalist combined with width-pruned/compact specialists); MixtureKit
+  auto-detects each expert's `intermediate_size`, persists `expert_intermediate_sizes`, and
+  instantiates each routed expert at its own width.
 * **True multimodal VLM MoE composition (`preserve_vision: true`)**: merge multimodal
   Vision-Language checkpoints (such as Gemma 3 VLM fine-tunes) while keeping their vision
   tower and multimodal projector intact alongside MoE language layers—loading natively with
@@ -95,26 +102,33 @@ verified native export → vLLM / Ollama / GGUF serving bundle).
   `mixturekit train`, supporting auxiliary load balancing (`alpha`), DeepSeek-V3
   auxiliary-loss-free balancing (`router_bias_update_speed`), ST-MoE router z-loss
   (`router_z_loss_coef`), live `RouterHealthCallback` telemetry, and optional LoRA on one GPU or many.
-* **Routing visualizer, interactive corpus reports, before-vs-after diff, pruning & automated ablations**:
+* **Routing visualizer, interactive corpus reports, diff, pruning, consolidation & quant auditing**:
   an app, single-prompt HTML/JSON/CSV exports, multi-prompt **interactive HTML Routing Reports**
   (`mixturekit visualize MODEL --prompts-file examples/corpus_prompts.yaml --html report.html`,
   `trace_corpus()`, `RoutingCorpus`) with domain-by-expert specialization heatmaps, routing
   health metrics (normalized entropy, load imbalance CV, dead-expert warnings,
   `coactivation_matrix()`), before-vs-after diffs (`--compare MODEL_B`, `RoutingTrace.compare()`,
-  `compare_html()`), `mixturekit prune` to drop dead or underused experts, and
+  `compare_html()`), `mixturekit prune` to drop dead experts, `mixturekit merge-experts`
+  (`merge_redundant_experts`) to consolidate redundant co-activating expert pairs via FP32
+  `average` or `slerp`, `mixturekit audit-quant` (`audit_quantization`) to quantify INT2–INT8
+  router quantization sensitivity and verify `ffn_gate_inp=f32` protection, and
   `mixturekit ablate` to sweep Traditional, BTX, and BTS variants into Markdown/CSV/JSON tables.
 * **Pre-flight inspection & diagnostics**: `mixturekit build --dry-run`, `mixturekit inspect`,
   `mixturekit doctor`, and `mixturekit upgrade` check footprint, portability, and environment
   without downloading or loading weights.
 * **Benchmarks & Hub ready**: `mixturekit benchmark` scores the merged model next to its
   experts with lm-evaluation-harness; `mixturekit push` uploads with an auto-generated card.
-* **Runs everywhere**: `mixturekit export` (with `--target` architecture override, `--verify`
-  key/shape checks, `--verify-logits` forward-pass logit parity verification, `--fused-experts`
-  for transformers 5.x fused 3D tensors, and `--gguf-script` for router-safe FP32-gate
-  quantization) turns a traditional MoE of Llama, Mistral, Qwen2, Qwen3 or Granite experts into
-  a native Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE or **OLMoE** (`OlmoeForCausalLM`, via
-  `--target olmoe` for Llama/Qwen3) model, and `mixturekit serve-config` generates ready-to-run
-  vLLM, SGLang, FastAPI (`/v1/routing`), and Ollama / llama.cpp serving bundles.
+* **Runs everywhere (native export + out-of-tree vLLM plugin)**: `mixturekit export` (with
+  `--target` architecture override, `--verify` key/shape checks, `--verify-logits` forward-pass
+  logit parity verification, `--fused-experts` for transformers 5.x fused 3D tensors, and
+  `--gguf-script` for router-safe FP32-gate quantization) turns a uniform traditional MoE of
+  Llama, Mistral, Qwen2, Qwen3 or Granite experts into a native Mixtral, Qwen2-MoE, Qwen3-MoE,
+  Granite-MoE or **OLMoE** (`OlmoeForCausalLM`, via `--target olmoe` for Llama/Qwen3) model.
+  Non-exportable checkpoints (**BTX**, **BTS**, **heterogeneous-width Traditional MoEs**, and
+  **VLM** MoEs) register cleanly in vLLM via MixtureKit's out-of-tree `vllm.general_plugins`
+  plugin (`MixtureKit.vllm_plugin`, `VLLM_PLUGINS=mixturekit`), and `mixturekit serve-config`
+  generates ready-to-run vLLM, SGLang, FastAPI (`/v1/routing`), and Ollama / llama.cpp serving
+  bundles.
 
 Tested with Llama 3, Qwen 2 / 2.5, Qwen 3, Qwen 3.5, Granite, Gemma 3 and Gemma 4 experts
 (multimodal checkpoints merge through their language model by default, or preserve their
@@ -127,13 +141,13 @@ Both tools help build MoE models from Hugging Face checkpoints, with different f
 | | MixtureKit | MergeKit (`mergekit-moe`) |
 | --- | --- | --- |
 | Primary focus | End-to-end MoE composition, router training, routing analysis & export | Dense model merging (SLERP, TIES, DARE, etc.) + MoE upcycling |
-| MoE architectures | Traditional MoE (+ shared expert), BTX (per-projection routing), BTS (parallel streams + stitches), dense-to-MoE upcycling (`upcycle`), true VLM MoE (`preserve_vision: true`) | Mixtral / Qwen2-MoE / DeepSeek-style MoE |
+| MoE architectures | Traditional MoE (+ shared expert & **heterogeneous expert widths**), BTX (per-projection routing), BTS (parallel streams + stitches), dense-to-MoE upcycling (`upcycle`), true VLM MoE (`preserve_vision: true`) | Mixtral / Qwen2-MoE / DeepSeek-style MoE |
 | LoRA-to-MoE composition | **Zero-disk streaming** (`base_model` + `adapter_id`, no `peft`, O(single tensor) RAM) | Requires pre-merging LoRAs to disk first |
 | Router initialization & execution | `none`, `uniform`, `random`, `cheap_embed`, `hidden`, plus `router_top_p`, `expert_capacity_factor`, and `use_batched_experts` | `random`, `cheap_embed`, `hidden`, `pseudo_gate` |
 | Shared-weight merging | `average` (FP32 weighted), `base`, `slerp`, `task_arithmetic`, `ties`, `dare_ties`, and **`activation` (RegMean)** | Full dense merge library (two-step or inline) |
 | Built-in router calibration & training | Yes (`mixturekit calibrate` + `mixturekit train`: SFT, aux-loss-free balancing, z-loss, `RouterHealthCallback`, LoRA) | Bring your own trainer |
-| Routing visualizer, corpus reports, diff & pruning | Yes (Streamlit app, `--prompts-file` interactive HTML Routing Reports / `RoutingCorpus`, `--compare` diff, `coactivation_matrix()`, HTML/JSON/CSV, `prune`, `ablate`) | No |
-| Native export & serving bundles | `mixturekit export --target --verify --verify-logits --fused-experts --gguf-script` (Mixtral, Qwen2/3-MoE, Granite-MoE, **OLMoE**) + `mixturekit serve-config` | Writes native Mixtral/MoE directly |
+| Routing visualizer, corpus reports, pruning, consolidation & quant audit | Yes (Streamlit app, `--prompts-file` interactive HTML Routing Reports / `RoutingCorpus`, `--compare` diff, `coactivation_matrix()`, HTML/JSON/CSV, `prune`, **`merge-experts`**, **`audit-quant`**, `ablate`) | No |
+| Native export, vLLM plugin & serving bundles | `mixturekit export --target --verify --verify-logits --fused-experts --gguf-script` (Mixtral, Qwen2/3-MoE, Granite-MoE, **OLMoE**) + **out-of-tree `vllm.general_plugins` plugin** + `mixturekit serve-config` | Writes native Mixtral/MoE directly |
 
 Use **MergeKit** when you primarily want dense weight-space merges across many algorithms; use
 **MixtureKit** when you want BTX/BTS/traditional MoE composition, built-in router training,
@@ -181,6 +195,9 @@ path = build_moe(config, torch_dtype=torch.bfloat16)   # models_merge/qwen3moe2x
 
 More configurations in [`examples/configs/`](https://github.com/MBZUAI-Paris/MixtureKit/tree/main/examples/configs),
 including flagship recipes:
+[`heterogeneous_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/heterogeneous_qwen3.yaml)
+(heterogeneous-width Qwen3 Traditional MoE combining a full-width generalist with compact
+width-pruned specialists via `expert_intermediate_sizes`),
 [`vlm_gemma3_moe.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/vlm_gemma3_moe.yaml)
 (multimodal Gemma 3 VLM MoE with `preserve_vision: true`, `shared_weights: activation`
 RegMean merging + `calibration_prompts`, and `use_batched_experts: true`),
