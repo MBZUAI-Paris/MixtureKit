@@ -17,7 +17,7 @@ import functools
 import inspect
 import math
 import warnings
-from typing import List, Optional, Sequence
+from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -136,6 +136,19 @@ class RoutedModule(nn.Module):
     use_batched_experts: bool = False
     # True when experts differ in intermediate width (disables stacked-weight batched fast path)
     is_heterogeneous: bool = False
+    # True when experts use Delta-SVD low-rank residual factors (disables stacked-weight batched fast path)
+    is_delta_svd: bool = False
+    # Routing probability normalization order: "topk_softmax" (default) or "softmax_topk"
+    routing_strategy: str = "topk_softmax"
+    # Test-time expert steering (SteerMoE): additive logit bias of shape (num_experts,), float32
+    _steering_bias: Optional[torch.Tensor] = None
+    # Test-time disabled expert indices (masked to -inf before routing)
+    _disabled_experts: Optional[FrozenSet[int]] = None
+    # Transformer block index assigned during convert_to_moe (for per-layer steering)
+    _layer_idx: Optional[int] = None
+    # Active forward hook handle on self.gate when steering is enabled (so tracing hooks see steered logits)
+    _steering_gate_hook = None
+    _steering_applied_in_gate: bool = False
     # Set by MixtureKitForCausalLM during its forward pass so bias updates exclude padding
     _active_token_mask = None
     _cache_bias_for_recompute: bool = False
@@ -145,6 +158,46 @@ class RoutedModule(nn.Module):
 
     def _invalidate_batched_cache(self) -> None:
         pass
+
+    def _apply_steering(self, logits: torch.Tensor) -> torch.Tensor:
+        """Applies optional test-time SteerMoE logit biases and disabled-expert masks."""
+        if self._steering_bias is None and not self._disabled_experts:
+            return logits
+        steered = logits.float()
+        if self._steering_bias is not None:
+            steered = steered + self._steering_bias.to(
+                device=steered.device, dtype=steered.dtype
+            )
+        if self._disabled_experts:
+            if self._steering_bias is None:
+                steered = steered.clone()
+            steered[..., list(self._disabled_experts)] = float("-inf")
+        return steered.to(dtype=logits.dtype)
+
+    def _steering_gate_hook_fn(self, gate, inputs, output):
+        if self._steering_bias is None and not self._disabled_experts:
+            return output
+        self._steering_applied_in_gate = True
+        return self._apply_steering(output)
+
+    def _set_steering_state(
+        self,
+        bias: Optional[torch.Tensor],
+        disabled: Optional[FrozenSet[int]],
+    ) -> None:
+        self._steering_bias = bias
+        self._disabled_experts = disabled if disabled else None
+        is_active = self._steering_bias is not None or bool(self._disabled_experts)
+        if is_active:
+            if self._steering_gate_hook is None and hasattr(self, "gate"):
+                self._steering_gate_hook = self.gate.register_forward_hook(
+                    self._steering_gate_hook_fn
+                )
+        else:
+            if self._steering_gate_hook is not None:
+                self._steering_gate_hook.remove()
+                self._steering_gate_hook = None
+            self._steering_applied_in_gate = False
 
     def train(self, mode: bool = True):
         if mode:
@@ -267,6 +320,7 @@ class RoutedModule(nn.Module):
                 experts,
                 out_features=out_features,
                 norm_topk_prob=self.norm_topk_prob,
+                routing_strategy=self.routing_strategy,
             )
             if not is_recomputing:
                 self.last_overflow_rate = 0.0
@@ -301,6 +355,7 @@ class RoutedModule(nn.Module):
             expert_capacity_factor=cap_factor,
             return_overflow_rate=need_overflow,
             return_dispatched_mask=need_dispatched_mask,
+            routing_strategy=self.routing_strategy,
         )
         if need_overflow and need_dispatched_mask:
             output, top_ids, overflow_rate, dispatched_mask = dispatched
@@ -346,6 +401,16 @@ def has_grouped_gemm() -> bool:
     return _get_grouped_mm_fn() is not None
 
 
+def _validate_routing_strategy(strategy: Optional[str]) -> str:
+    if strategy is None:
+        return "topk_softmax"
+    if strategy not in ("topk_softmax", "softmax_topk"):
+        raise ValueError(
+            f"routing_strategy must be 'topk_softmax' or 'softmax_topk', got {strategy!r}"
+        )
+    return strategy
+
+
 def _compute_topk_routing(
     logits: torch.Tensor,
     top_k: int,
@@ -353,9 +418,33 @@ def _compute_topk_routing(
     norm_topk_prob: bool,
     e_score_correction_bias: Optional[torch.Tensor] = None,
     router_top_p: Optional[float] = None,
+    routing_strategy: str = "topk_softmax",
 ):
     """Computes `(top_ids, top_weights, keep_mask)` identically for loop and batched dispatch."""
     keep_mask = None
+    if routing_strategy == "softmax_topk":
+        probs = F.softmax(logits.float(), dim=-1)
+        if e_score_correction_bias is None:
+            top_weights, top_ids = torch.topk(probs, top_k, dim=-1)
+        else:
+            selection_scores = probs + e_score_correction_bias.to(
+                device=probs.device, dtype=probs.dtype
+            )
+            neg_inf = torch.isneginf(logits)
+            if neg_inf.any():
+                selection_scores = selection_scores.masked_fill(neg_inf, float("-inf"))
+            top_ids = torch.topk(selection_scores, top_k, dim=-1).indices
+            top_weights = probs.gather(-1, top_ids)
+        if router_top_p is not None and top_k > 1:
+            cumsum = top_weights.cumsum(dim=-1)
+            keep_mask = torch.ones_like(top_weights, dtype=torch.bool)
+            keep_mask[:, 1:] = cumsum[:, :-1] < router_top_p
+            top_weights = top_weights.masked_fill(~keep_mask, 0.0)
+        if norm_topk_prob:
+            top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+        top_weights = top_weights.to(out_dtype)
+        return top_ids, top_weights, keep_mask
+
     if e_score_correction_bias is None:
         top_logits, top_ids = logits.topk(top_k, dim=-1)
         if router_top_p is None:
@@ -380,6 +469,9 @@ def _compute_topk_routing(
         selection_scores = probs + e_score_correction_bias.to(
             device=probs.device, dtype=probs.dtype
         )
+        neg_inf = torch.isneginf(logits)
+        if neg_inf.any():
+            selection_scores = selection_scores.masked_fill(neg_inf, float("-inf"))
         top_ids = torch.topk(selection_scores, top_k, dim=-1).indices
         top_weights = probs.gather(-1, top_ids)
         if router_top_p is not None and top_k > 1:
@@ -574,12 +666,18 @@ def _dispatch(
     expert_capacity_factor: Optional[float] = None,
     return_overflow_rate: bool = False,
     return_dispatched_mask: bool = False,
+    routing_strategy: str = "topk_softmax",
 ):
     """Sends every token to its top-k experts and sums their weighted outputs."""
+    if routing_strategy != "topk_softmax":
+        routing_strategy = _validate_routing_strategy(routing_strategy)
     if norm_topk_prob is None:
-        # Top-1 uses Switch Transformer probabilities over all experts so LM loss yields
-        # non-zero gradients to routers; top-k > 1 renormalizes over the selected top-k.
-        norm_topk_prob = top_k > 1
+        if routing_strategy == "softmax_topk":
+            norm_topk_prob = False
+        else:
+            # Top-1 uses Switch Transformer probabilities over all experts so LM loss yields
+            # non-zero gradients to routers; top-k > 1 renormalizes over the selected top-k.
+            norm_topk_prob = top_k > 1
     if logits.device != inputs.device:
         logits = logits.to(inputs.device)
 
@@ -597,6 +695,7 @@ def _dispatch(
         norm_topk_prob,
         e_score_correction_bias=e_score_correction_bias,
         router_top_p=router_top_p,
+        routing_strategy=routing_strategy,
     )
 
     expert_list = (
@@ -748,6 +847,7 @@ class RoutedExperts(RoutedModule):
         router_top_p: Optional[float] = None,
         expert_capacity_factor: Optional[float] = None,
         use_batched_experts: bool = False,
+        routing_strategy: str = "topk_softmax",
     ):
         super().__init__()
         weight = projection.weight
@@ -757,7 +857,13 @@ class RoutedExperts(RoutedModule):
             self.in_features, self.out_features = weight.shape
         self.num_experts = num_experts
         self.num_experts_per_tok = top_k
-        self.norm_topk_prob = (top_k > 1) if norm_topk_prob is None else bool(norm_topk_prob)
+        self.routing_strategy = _validate_routing_strategy(routing_strategy)
+        if norm_topk_prob is None:
+            self.norm_topk_prob = (
+                False if self.routing_strategy == "softmax_topk" else (top_k > 1)
+            )
+        else:
+            self.norm_topk_prob = bool(norm_topk_prob)
         self.router_top_p = _validate_router_top_p(router_top_p)
         self.expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
         self.last_overflow_rate = 0.0
@@ -871,6 +977,7 @@ class RoutedExperts(RoutedModule):
             self.norm_topk_prob,
             e_score_correction_bias=bias,
             router_top_p=router_top_p,
+            routing_strategy=self.routing_strategy,
         )
 
         n_tokens = flat.shape[0]
@@ -974,7 +1081,11 @@ class RoutedExperts(RoutedModule):
             if (flat.device == gate_w.device and flat.dtype == gate_w.dtype)
             else flat.to(device=gate_w.device, dtype=gate_w.dtype)
         )
+        self._steering_applied_in_gate = False
         logits = self.gate(gate_in)
+        if not self._steering_applied_in_gate:
+            logits = self._apply_steering(logits)
+        self._steering_applied_in_gate = False
         batched = (
             self._run_batched_dispatch(flat, logits)
             if (not self.training and self.use_batched_experts)
@@ -1041,6 +1152,105 @@ def _build_mlp_with_width(
     return module
 
 
+class DeltaSVDLinear(nn.Module):
+    """Low-rank Delta-SVD linear factor computing F.linear(F.linear(x, v), u)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+            raise ValueError(f"DeltaSVDLinear rank must be a positive integer, got {rank!r}")
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.rank = int(rank)
+        factory_kwargs = {"device": device, "dtype": dtype}
+        self.u = nn.Parameter(torch.zeros((self.out_features, self.rank), **factory_kwargs))
+        self.v = nn.Parameter(torch.zeros((self.rank, self.in_features), **factory_kwargs))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device != self.v.device or x.dtype != self.v.dtype:
+            x = x.to(device=self.v.device, dtype=self.v.dtype)
+        mid = F.linear(x, self.v)
+        if mid.device != self.u.device or mid.dtype != self.u.dtype:
+            mid = mid.to(device=self.u.device, dtype=self.u.dtype)
+        return F.linear(mid, self.u)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"rank={self.rank}"
+        )
+
+
+class DeltaSVDMLP(nn.Module):
+    """
+    SwiGLU expert parameterized as low-rank Delta-SVD factors (`gate_proj`, `up_proj`,
+    `down_proj`) added on top of a shared `base_mlp`. The shared `base_mlp` is stored in
+    `self.__dict__["_base_mlp"]` so it is not double-registered in `state_dict()`.
+    """
+
+    def __init__(
+        self,
+        base_mlp: nn.Module,
+        rank: int,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+            raise ValueError(f"DeltaSVDMLP rank must be a positive integer, got {rank!r}")
+        for attr in ("gate_proj", "up_proj", "down_proj"):
+            if not hasattr(base_mlp, attr):
+                raise ValueError(
+                    f"Delta-SVD expert compression requires base MLP to have {attr!r}."
+                )
+        if not callable(getattr(base_mlp, "act_fn", None)):
+            raise ValueError("Delta-SVD expert compression requires base MLP to have a callable 'act_fn'.")
+        # Keep non-submodule reference so state_dict() stores base_mlp weights once on TraditionalMoE
+        self.__dict__["_base_mlp"] = base_mlp
+        self.rank = int(rank)
+
+        def _make_factor(proj: nn.Module) -> DeltaSVDLinear:
+            if isinstance(proj, nn.Linear):
+                in_f, out_f = proj.in_features, proj.out_features
+            else:
+                out_f, in_f = proj.weight.shape
+            eff_rank = min(self.rank, in_f, out_f)
+            return DeltaSVDLinear(in_f, out_f, eff_rank, device=device, dtype=dtype)
+
+        self.gate_proj = _make_factor(base_mlp.gate_proj)
+        self.up_proj = _make_factor(base_mlp.up_proj)
+        self.down_proj = _make_factor(base_mlp.down_proj)
+
+    def forward(self, x: torch.Tensor, base_mlp: Optional[nn.Module] = None) -> torch.Tensor:
+        base = self.__dict__["_base_mlp"] if base_mlp is None else base_mlp
+        base_gate = base.gate_proj(x)
+        delta_gate = self.gate_proj(x)
+        if delta_gate.device != base_gate.device or delta_gate.dtype != base_gate.dtype:
+            delta_gate = delta_gate.to(device=base_gate.device, dtype=base_gate.dtype)
+        gate = base_gate + delta_gate
+
+        base_up = base.up_proj(x)
+        delta_up = self.up_proj(x)
+        if delta_up.device != base_up.device or delta_up.dtype != base_up.dtype:
+            delta_up = delta_up.to(device=base_up.device, dtype=base_up.dtype)
+        up = base_up + delta_up
+
+        act = base.act_fn(gate) * up
+
+        base_down = base.down_proj(act)
+        delta_down = self.down_proj(act)
+        if delta_down.device != base_down.device or delta_down.dtype != base_down.dtype:
+            delta_down = delta_down.to(device=base_down.device, dtype=base_down.dtype)
+        return base_down + delta_down
+
+
 class TraditionalMoE(RoutedModule):
     """The feed-forward block replicated across experts, with one top-k router."""
 
@@ -1060,13 +1270,22 @@ class TraditionalMoE(RoutedModule):
         expert_intermediate_sizes: Optional[Sequence[int]] = None,
         shared_expert_intermediate_size: Optional[int] = None,
         mlp_config=None,
+        routing_strategy: str = "topk_softmax",
+        expert_compression: Optional[str] = None,
+        expert_compression_rank: int = 0,
     ):
         super().__init__()
         weight = next(mlp.parameters())
         self.hidden_size = hidden_size
         self.num_experts = num_experts
         self.num_experts_per_tok = top_k
-        self.norm_topk_prob = (top_k > 1) if norm_topk_prob is None else bool(norm_topk_prob)
+        self.routing_strategy = _validate_routing_strategy(routing_strategy)
+        if norm_topk_prob is None:
+            self.norm_topk_prob = (
+                False if self.routing_strategy == "softmax_topk" else (top_k > 1)
+            )
+        else:
+            self.norm_topk_prob = bool(norm_topk_prob)
         self.router_top_p = _validate_router_top_p(router_top_p)
         self.expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
         self.last_overflow_rate = 0.0
@@ -1089,17 +1308,43 @@ class TraditionalMoE(RoutedModule):
                 )
             shared_expert_intermediate_size = int(shared_expert_intermediate_size)
         self.shared_expert_intermediate_size = shared_expert_intermediate_size
-        # Batched stacked-weight execution requires homogeneous intermediate widths across experts
-        self.use_batched_experts = False if self.is_heterogeneous else bool(use_batched_experts)
+        base_cfg = getattr(mlp, "config", None)
+        if base_cfg is None:
+            base_cfg = mlp_config
+        if expert_compression is None and mlp_config is not None:
+            expert_compression = getattr(mlp_config, "expert_compression", None)
+        if not expert_compression_rank and mlp_config is not None:
+            expert_compression_rank = int(getattr(mlp_config, "expert_compression_rank", 0) or 0)
+        self.expert_compression = expert_compression
+        self.expert_compression_rank = int(expert_compression_rank or 0)
+        self.is_delta_svd = (
+            self.expert_compression == "delta_svd" and self.expert_compression_rank > 0
+        )
+        if self.is_delta_svd and self.is_heterogeneous:
+            raise ValueError(
+                "Delta-SVD expert compression cannot be combined with heterogeneous expert_intermediate_sizes."
+            )
+        # Batched stacked-weight execution requires homogeneous dense SwiGLU experts
+        self.use_batched_experts = (
+            False if (self.is_heterogeneous or self.is_delta_svd) else bool(use_batched_experts)
+        )
         self._stacked_gate_up: Optional[torch.Tensor] = None
         self._stacked_down: Optional[torch.Tensor] = None
         self.gate = nn.Linear(
             hidden_size, num_experts, bias=False, device=weight.device, dtype=weight.dtype
         )
-        base_cfg = getattr(mlp, "config", None)
-        if base_cfg is None:
-            base_cfg = mlp_config
-        if self.is_heterogeneous:
+        if self.is_delta_svd:
+            self.base_mlp = copy.deepcopy(mlp)
+            self.experts = nn.ModuleList(
+                DeltaSVDMLP(
+                    self.base_mlp,
+                    self.expert_compression_rank,
+                    device=weight.device,
+                    dtype=weight.dtype,
+                )
+                for _ in range(num_experts)
+            )
+        elif self.is_heterogeneous:
             self.experts = nn.ModuleList(
                 _build_mlp_with_width(mlp, size, base_cfg, weight.device, weight.dtype)
                 for size in validated_sizes
@@ -1129,7 +1374,7 @@ class TraditionalMoE(RoutedModule):
         self._stacked_down = None
 
     def _get_stacked_swiglu_weights(self):
-        if self.is_heterogeneous:
+        if self.is_heterogeneous or self.is_delta_svd:
             return None, None, None
         experts = self.experts
         if not experts:
@@ -1265,6 +1510,7 @@ class TraditionalMoE(RoutedModule):
             self.norm_topk_prob,
             e_score_correction_bias=bias,
             router_top_p=router_top_p,
+            routing_strategy=self.routing_strategy,
         )
 
         n_tokens = flat.shape[0]
@@ -1370,10 +1616,19 @@ class TraditionalMoE(RoutedModule):
             if (flat.device == gate_w.device and flat.dtype == gate_w.dtype)
             else flat.to(device=gate_w.device, dtype=gate_w.dtype)
         )
+        self._steering_applied_in_gate = False
         logits = self.gate(gate_in)
+        if not self._steering_applied_in_gate:
+            logits = self._apply_steering(logits)
+        self._steering_applied_in_gate = False
         batched = (
             self._run_batched_dispatch(flat, logits)
-            if (not self.training and self.use_batched_experts and not self.is_heterogeneous)
+            if (
+                not self.training
+                and self.use_batched_experts
+                and not self.is_heterogeneous
+                and not self.is_delta_svd
+            )
             else None
         )
         if batched is not None:
@@ -1981,6 +2236,9 @@ def convert_to_moe(model, config):
         getattr(config, "expert_capacity_factor", None)
     )
     use_batched_experts = bool(getattr(config, "use_batched_experts", False))
+    routing_strategy = _validate_routing_strategy(
+        getattr(config, "routing_strategy", "topk_softmax") or "topk_softmax"
+    )
 
     if config.moe_method == "btx":
         for block_id in config.router_layers_index:
@@ -2002,7 +2260,9 @@ def convert_to_moe(model, config):
                     router_top_p=router_top_p,
                     expert_capacity_factor=expert_capacity_factor,
                     use_batched_experts=use_batched_experts,
+                    routing_strategy=routing_strategy,
                 )
+                experts._layer_idx = block_id
                 setattr(parent, attribute, experts)
                 routed.append(experts)
     elif config.moe_method == "traditional":
@@ -2011,7 +2271,9 @@ def convert_to_moe(model, config):
         shared_expert_intermediate_size = getattr(
             config, "shared_expert_intermediate_size", None
         )
-        for layer in layers:
+        expert_compression = getattr(config, "expert_compression", None)
+        expert_compression_rank = int(getattr(config, "expert_compression_rank", 0) or 0)
+        for block_id, layer in enumerate(layers):
             layer.mlp = TraditionalMoE(
                 layer.mlp,
                 text_cfg.hidden_size,
@@ -2027,7 +2289,11 @@ def convert_to_moe(model, config):
                 expert_intermediate_sizes=expert_intermediate_sizes,
                 shared_expert_intermediate_size=shared_expert_intermediate_size,
                 mlp_config=text_cfg,
+                routing_strategy=routing_strategy,
+                expert_compression=expert_compression,
+                expert_compression_rank=expert_compression_rank,
             )
+            layer.mlp._layer_idx = block_id
             routed.append(layer.mlp)
     elif config.moe_method == "bts":
         convert_to_bts(decoder, config)
@@ -2261,13 +2527,153 @@ class MixtureKitForCausalLM(_Base):
             raise ValueError(f"use_batched_experts must be a bool, got {enabled!r}")
         self.config.use_batched_experts = enabled
         for module in self._routed_modules:
-            if getattr(module, "is_heterogeneous", False):
+            if getattr(module, "is_heterogeneous", False) or getattr(module, "is_delta_svd", False):
                 module.use_batched_experts = False
                 module._invalidate_batched_cache()
                 continue
             module.use_batched_experts = enabled
             if not enabled:
                 module._invalidate_batched_cache()
+
+    def set_expert_steering(
+        self,
+        steering: Optional[Mapping[int, float]] = None,
+        *,
+        layer_steering: Optional[Mapping[int, Mapping[int, float]]] = None,
+        disabled_experts: Optional[Sequence[int]] = None,
+    ):
+        """
+        Sets test-time expert steering (SteerMoE) across all routed modules.
+
+        Parameters
+        ----------
+        steering: Mapping[int, float], optional
+            Global additive router-logit bias per expert index `{expert_idx: bias}`.
+        layer_steering: Mapping[int, Mapping[int, float]], optional
+            Per-layer additive logit bias overrides `{layer_idx: {expert_idx: bias}}`.
+            Entries override `steering` for matching `(layer_idx, expert_idx)` pairs.
+        disabled_experts: Sequence[int] or set[int], optional
+            Expert indices masked to `-inf` before routing. At least 1 expert must
+            remain enabled.
+        """
+        routed = self._routed_modules
+        if not routed:
+            if steering or layer_steering or disabled_experts:
+                raise ValueError(
+                    "Expert steering requires a routed MoE model with gate routers (not BTS)."
+                )
+            return
+
+        num_experts = int(getattr(self.config, "num_experts", routed[0].num_experts))
+        if num_experts <= 0:
+            raise ValueError(f"Invalid num_experts={num_experts}")
+
+        def _validate_bias_map(mapping, label: str) -> Dict[int, float]:
+            if mapping is None:
+                return {}
+            if not isinstance(mapping, Mapping):
+                raise TypeError(f"{label} must be a mapping of {{expert_idx: float}}, got {type(mapping).__name__}")
+            validated: Dict[int, float] = {}
+            for raw_idx, raw_val in mapping.items():
+                if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                    raise ValueError(
+                        f"{label} expert index must be an int in [0, {num_experts}), got {raw_idx!r}"
+                    )
+                if not 0 <= raw_idx < num_experts:
+                    raise ValueError(
+                        f"{label} expert index {raw_idx} out of range [0, {num_experts})"
+                    )
+                if (
+                    isinstance(raw_val, bool)
+                    or not isinstance(raw_val, (int, float))
+                    or not math.isfinite(raw_val)
+                ):
+                    raise ValueError(
+                        f"{label}[{raw_idx}] bias must be a finite number, got {raw_val!r}"
+                    )
+                validated[int(raw_idx)] = float(raw_val)
+            return validated
+
+        global_bias = _validate_bias_map(steering, "steering")
+
+        module_layer_indices: List[int] = [
+            m._layer_idx if m._layer_idx is not None else i for i, m in enumerate(routed)
+        ]
+        num_layers = int(
+            getattr(_text_config(self.config), "num_hidden_layers", len(routed))
+        )
+        known_layers = set(module_layer_indices)
+
+        validated_layer_steering: Dict[int, Dict[int, float]] = {}
+        if layer_steering is not None:
+            if not isinstance(layer_steering, Mapping):
+                raise TypeError(
+                    f"layer_steering must be a mapping of {{layer_idx: {{expert_idx: float}}}}, "
+                    f"got {type(layer_steering).__name__}"
+                )
+            for raw_layer, raw_map in layer_steering.items():
+                if isinstance(raw_layer, bool) or not isinstance(raw_layer, int):
+                    raise ValueError(f"layer_steering key must be an int, got {raw_layer!r}")
+                if not (0 <= raw_layer < num_layers or raw_layer in known_layers):
+                    raise ValueError(
+                        f"layer_steering layer index {raw_layer} out of range [0, {num_layers})"
+                    )
+                validated_layer_steering[int(raw_layer)] = _validate_bias_map(
+                    raw_map, f"layer_steering[{raw_layer}]"
+                )
+
+        disabled_set: Optional[FrozenSet[int]] = None
+        if disabled_experts is not None:
+            if isinstance(disabled_experts, (str, bytes)):
+                raise TypeError("disabled_experts must be an iterable of int expert indices")
+            disabled_list: List[int] = []
+            for raw_idx in disabled_experts:
+                if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                    raise ValueError(
+                        f"disabled_experts entry must be an int in [0, {num_experts}), got {raw_idx!r}"
+                    )
+                if not 0 <= raw_idx < num_experts:
+                    raise ValueError(
+                        f"disabled_experts index {raw_idx} out of range [0, {num_experts})"
+                    )
+                disabled_list.append(int(raw_idx))
+            if disabled_list:
+                disabled_set = frozenset(disabled_list)
+                if num_experts - len(disabled_set) < 1:
+                    raise ValueError(
+                        f"Cannot disable all {num_experts} experts; at least 1 expert must remain enabled."
+                    )
+
+        for module, layer_idx in zip(routed, module_layer_indices):
+            merged = dict(global_bias)
+            if layer_idx in validated_layer_steering:
+                merged.update(validated_layer_steering[layer_idx])
+            if merged and any(v != 0.0 for v in merged.values()):
+                bias_tensor = torch.zeros(module.num_experts, dtype=torch.float32)
+                for idx, val in merged.items():
+                    bias_tensor[idx] = val
+            else:
+                bias_tensor = None
+            module._set_steering_state(bias_tensor, disabled_set)
+
+    def clear_expert_steering(self):
+        """Clears all test-time expert steering biases and disabled-expert masks."""
+        for module in self._routed_modules:
+            module._set_steering_state(None, None)
+
+    def _snapshot_expert_steering(self):
+        return [
+            (
+                module,
+                module._steering_bias.clone() if module._steering_bias is not None else None,
+                module._disabled_experts,
+            )
+            for module in self._routed_modules
+        ]
+
+    def _restore_expert_steering(self, snapshot) -> None:
+        for module, bias, disabled in snapshot:
+            module._set_steering_state(bias, disabled)
 
     def _slice_bts_hidden_states(self, outputs):
         """Slices intermediate packed BTS hidden states back to the hub's hidden_size."""

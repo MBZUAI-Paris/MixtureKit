@@ -3,7 +3,7 @@ Quantization sensitivity & router protection auditor for MixtureKit MoE models.
 
 Measures how much protecting MoE router gates in FP32 (``ffn_gate_inp=f32``) preserves
 token routing stability and next-token output quality under symmetric INT2/INT3/INT4/INT8
-fake quantization::
+or OCP Microscaling MXFP4 (E2M1 + block-32 E8M0) fake quantization::
 
     from MixtureKit.quant_audit import audit_quantization
 
@@ -27,11 +27,15 @@ import torch.nn.functional as F
 from .routing import RoutingTrace, load_model, trace_routing
 
 _VALID_BITS = (2, 3, 4, 8)
+_VALID_QUANT_FORMATS = ("int", "mxfp4")
+_MXFP4_E2M1_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_MXFP4_MAX_VAL = 6.0
 _SCALE_EPS = 1e-12
 _LLAMA_QUANTIZE_FLAG = "llama-quantize --tensor-type ffn_gate_inp=f32"
 
 __all__ = [
     "fake_quantize_tensor",
+    "fake_quantize_mxfp4",
     "audit_quantization",
     "format_quant_audit_markdown",
 ]
@@ -42,6 +46,14 @@ def _validate_quant_params(bits: int, group_size: int) -> None:
         raise ValueError(f"bits must be one of {_VALID_BITS}, got {bits!r}")
     if isinstance(group_size, bool) or not isinstance(group_size, int):
         raise ValueError(f"group_size must be an integer, got {group_size!r}")
+
+
+def _validate_quant_format(quant_format: str) -> str:
+    if not isinstance(quant_format, str) or quant_format.strip().lower() not in _VALID_QUANT_FORMATS:
+        raise ValueError(
+            f"quant_format must be one of {_VALID_QUANT_FORMATS}, got {quant_format!r}"
+        )
+    return quant_format.strip().lower()
 
 
 def _normalize_prompts(prompts: Union[str, Sequence[str]]) -> List[str]:
@@ -177,6 +189,80 @@ def fake_quantize_tensor(
     return dequantized.reshape(orig_shape).to(dtype=orig_dtype)
 
 
+def fake_quantize_mxfp4(
+    tensor: torch.Tensor,
+    block_size: int = 32,
+) -> torch.Tensor:
+    """
+    OCP Microscaling MXFP4 (FP4 E2M1 + per-block shared E8M0 power-of-two scale)
+    fake quantization computed in float32, returning the dequantized tensor in ``tensor.dtype``.
+
+    Parameters
+    ----------
+    tensor: torch.Tensor
+        Weight tensor to fake-quantize along its last dimension.
+    block_size: int, default=32
+        Number of elements per microscaling block along the last dimension (OCP default: 32).
+    """
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"tensor must be a torch.Tensor, got {type(tensor).__name__}")
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size <= 0:
+        raise ValueError(f"block_size must be a positive integer, got {block_size!r}")
+
+    if tensor.numel() == 0:
+        return tensor.clone()
+
+    orig_shape = tensor.shape
+    orig_dtype = tensor.dtype
+
+    x = tensor.detach().to(dtype=torch.float32)
+    if x.ndim == 0:
+        x_2d = x.reshape(1, 1)
+    else:
+        x_2d = x.reshape(-1, x.shape[-1])
+
+    rows, in_features = x_2d.shape
+    pad = (block_size - (in_features % block_size)) % block_size
+    padded = F.pad(x_2d, (0, pad)) if pad > 0 else x_2d
+
+    num_blocks = padded.shape[-1] // block_size
+    blocks = padded.reshape(rows, num_blocks, block_size)
+
+    # OCP E8M0 shared power-of-two block scale (keep zero blocks exact zero)
+    max_abs = blocks.abs().amax(dim=-1, keepdim=True)
+    is_zero_block = max_abs == 0.0
+    exp = torch.floor(
+        torch.log2(max_abs.clamp(min=1e-38) / _MXFP4_MAX_VAL)
+    ).clamp(-127.0, 127.0)
+    scale = torch.where(is_zero_block, torch.ones_like(exp), torch.pow(2.0, exp))
+
+    scaled = blocks / scale
+    abs_scaled = scaled.abs()
+
+    # Exact nearest FP4 E2M1 grid value in {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
+    grid = torch.tensor(_MXFP4_E2M1_GRID, dtype=torch.float32, device=blocks.device)
+    idx = (
+        (abs_scaled > 0.25).to(torch.long)
+        + (abs_scaled > 0.75).to(torch.long)
+        + (abs_scaled > 1.25).to(torch.long)
+        + (abs_scaled > 1.75).to(torch.long)
+        + (abs_scaled > 2.50).to(torch.long)
+        + (abs_scaled > 3.50).to(torch.long)
+        + (abs_scaled > 5.00).to(torch.long)
+    )
+    q_mag = grid[idx]
+    q_block = torch.where((blocks < 0) & (q_mag > 0), -q_mag, q_mag)
+    q_block = torch.where(blocks == 0.0, torch.zeros_like(q_block), q_block)
+
+    dequantized = torch.where(is_zero_block, torch.zeros_like(q_block), q_block * scale)
+    dequantized = dequantized.reshape(rows, -1)
+
+    if pad > 0:
+        dequantized = dequantized[:, :in_features]
+
+    return dequantized.reshape(orig_shape).to(dtype=orig_dtype)
+
+
 def _extract_logits(output: Any) -> torch.Tensor:
     if hasattr(output, "logits"):
         return output.logits
@@ -288,6 +374,7 @@ def _evaluate_against_baseline(
 def _build_recommendation(
     *,
     bits: int,
+    quant_format: str = "int",
     num_prompts: int,
     protected_router_tensors: int,
     safe_metrics: Dict[str, Any],
@@ -300,17 +387,18 @@ def _build_recommendation(
     naive_flip = float(naive_metrics["routing_flip_rate"])
     safe_kl = float(safe_metrics["logit_kl"])
     naive_kl = float(naive_metrics["logit_kl"])
+    quant_desc = "OCP MXFP4 (E2M1 + E8M0)" if quant_format == "mxfp4" else f"{bits}-bit"
 
     if protected_router_tensors == 0:
         return (
-            f"No Linear router gate tensors were detected for {bits}-bit protection; "
+            f"No Linear router gate tensors were detected for {quant_desc} protection; "
             f"when exporting native MoE models to GGUF, still pass `{_LLAMA_QUANTIZE_FLAG}` "
             "to keep router projections in FP32."
         )
 
     if flip_red > 1e-6 or kl_red > 1e-6:
         return (
-            f"Protect router gates in FP32 for {bits}-bit quantization: keeping "
+            f"Protect router gates in FP32 for {quant_desc} quantization: keeping "
             f"{protected_router_tensors} router tensor(s) unquantized reduced routing flip rate "
             f"by {flip_red:.1%} ({naive_flip:.1%} -> {safe_flip:.1%}) and logit KL divergence "
             f"by {kl_red:.4f} ({naive_kl:.4f} -> {safe_kl:.4f}). "
@@ -319,7 +407,7 @@ def _build_recommendation(
 
     return (
         f"Router quantization caused minimal drift on the {num_prompts} audited prompt(s) at "
-        f"{bits}-bit (flip rate {safe_flip:.1%} vs {naive_flip:.1%}, KL {safe_kl:.4f} vs "
+        f"{quant_desc} (flip rate {safe_flip:.1%} vs {naive_flip:.1%}, KL {safe_kl:.4f} vs "
         f"{naive_kl:.4f}), but keeping {protected_router_tensors} router tensor(s) in FP32 "
         "adds negligible size overhead and guards against routing collapse on unseen inputs. "
         f"Export GGUF with `{_LLAMA_QUANTIZE_FLAG}`."
@@ -334,8 +422,16 @@ def format_quant_audit_markdown(report: Dict[str, Any]) -> str:
     model_dir = report.get("model_dir", "unknown")
     bits = report.get("bits", 4)
     group_size = report.get("group_size", 64)
+    quant_format = report.get("quant_format", "int")
     num_prompts = report.get("num_prompts", 0)
     group_label = "per-row" if isinstance(group_size, int) and group_size <= 0 else str(group_size)
+    if quant_format == "mxfp4":
+        block_size = group_size if isinstance(group_size, int) and group_size > 0 else 32
+        quant_summary = (
+            f"OCP MXFP4 (E2M1 + E8M0, block size: `{block_size}`, format: `mxfp4`)"
+        )
+    else:
+        quant_summary = f"{bits}-bit symmetric (group size: `{group_label}`)"
 
     baseline = report.get("baseline", {})
     router_safe = report.get("router_safe", {})
@@ -359,7 +455,7 @@ def format_quant_audit_markdown(report: Dict[str, Any]) -> str:
         "### Quantization Sensitivity & Router Protection Audit",
         "",
         f"- **Model:** `{model_dir}`",
-        f"- **Quantization:** {bits}-bit symmetric (group size: `{group_label}`)",
+        f"- **Quantization:** {quant_summary}",
         f"- **Prompts audited:** {num_prompts}",
         "",
         "| Configuration | Logit MSE | Logit KL | Top-1 Agreement | Routing Flip Rate | Mean Entropy | Entropy Delta |",
@@ -384,6 +480,7 @@ def audit_quantization(
     *,
     bits: int = 4,
     group_size: int = 64,
+    quant_format: str = "int",
     device: Optional[str] = None,
     max_length: int = 256,
 ) -> Dict[str, Any]:
@@ -402,9 +499,13 @@ def audit_quantization(
     prompts: str or sequence of str
         One or more prompts to evaluate across all three configurations.
     bits: int, default=4
-        Fake-quantization bit-width; one of ``(2, 3, 4, 8)``.
+        Fake-quantization bit-width for ``quant_format="int"``; one of ``(2, 3, 4, 8)``.
     group_size: int, default=64
-        Symmetric group size along ``in_features`` (``<= 0`` for per-row quantization).
+        Symmetric group size along ``in_features`` (``<= 0`` for per-row quantization in
+        ``"int"`` mode, or default block size ``32`` in ``"mxfp4"`` mode).
+    quant_format: str, default="int"
+        Quantization format: ``"int"`` (symmetric INT2/3/4/8) or ``"mxfp4"`` (OCP
+        Microscaling MXFP4 with FP4 E2M1 values and shared E8M0 block scales).
     device: str, optional
         Device override (``"cuda"``, ``"mps"``, or ``"cpu"``); defaults to ``default_device()``.
     max_length: int, default=256
@@ -414,13 +515,21 @@ def audit_quantization(
     -------
     dict
         Structured audit report with keys ``model_dir``, ``bits``, ``group_size``,
-        ``num_prompts``, ``baseline``, ``router_safe``, ``naive_all``,
+        ``quant_format``, ``num_prompts``, ``baseline``, ``router_safe``, ``naive_all``,
         ``router_protection_benefit``, ``recommendation``, and ``markdown``.
     """
+    quant_format_norm = _validate_quant_format(quant_format)
     _validate_quant_params(bits, group_size)
     if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length <= 0:
         raise ValueError(f"max_length must be a positive integer, got {max_length!r}")
     prompt_list = _normalize_prompts(prompts)
+
+    effective_block_size = group_size if group_size > 0 else 32
+
+    def _quantize_weight(weight: torch.Tensor) -> torch.Tensor:
+        if quant_format_norm == "mxfp4":
+            return fake_quantize_mxfp4(weight, block_size=effective_block_size)
+        return fake_quantize_tensor(weight, bits=bits, group_size=group_size)
 
     model, tokenizer = load_model(model_dir, device=device)
     was_training = model.training
@@ -464,7 +573,7 @@ def audit_quantization(
             for _, param in non_router_weights:
                 if param not in saved_originals:
                     saved_originals[param] = param.detach().clone().cpu()
-                q_weight = fake_quantize_tensor(param.data, bits=bits, group_size=group_size)
+                q_weight = _quantize_weight(param.data)
                 param.data.copy_(q_weight)
 
             safe_logits_list, safe_traces = _collect_logits_and_traces(
@@ -483,7 +592,7 @@ def audit_quantization(
             for _, param in router_weights:
                 if param not in saved_originals:
                     saved_originals[param] = param.detach().clone().cpu()
-                q_weight = fake_quantize_tensor(param.data, bits=bits, group_size=group_size)
+                q_weight = _quantize_weight(param.data)
                 param.data.copy_(q_weight)
 
             naive_logits_list, naive_traces = _collect_logits_and_traces(
@@ -523,7 +632,8 @@ def audit_quantization(
     }
 
     recommendation = _build_recommendation(
-        bits=bits,
+        bits=4 if quant_format_norm == "mxfp4" else bits,
+        quant_format=quant_format_norm,
         num_prompts=len(prompt_list),
         protected_router_tensors=len(router_weights),
         safe_metrics=router_safe_report,
@@ -533,8 +643,9 @@ def audit_quantization(
 
     report: Dict[str, Any] = {
         "model_dir": model_dir,
-        "bits": bits,
-        "group_size": group_size,
+        "bits": 4 if quant_format_norm == "mxfp4" else bits,
+        "group_size": effective_block_size if quant_format_norm == "mxfp4" else group_size,
+        "quant_format": quant_format_norm,
         "num_prompts": len(prompt_list),
         "baseline": baseline_report,
         "router_safe": router_safe_report,

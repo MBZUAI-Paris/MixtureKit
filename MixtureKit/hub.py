@@ -254,12 +254,36 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
     heterogeneous_widths = (
         expert_intermediate_sizes is not None and len(set(expert_intermediate_sizes)) > 1
     )
+    expert_compression = config.get("expert_compression")
+    if expert_compression is None and isinstance(config.get("text_config"), dict):
+        expert_compression = config["text_config"].get("expert_compression")
+    raw_compression_rank = config.get("expert_compression_rank")
+    if raw_compression_rank is None and isinstance(config.get("text_config"), dict):
+        raw_compression_rank = config["text_config"].get("expert_compression_rank")
+    expert_compression_rank = (
+        int(raw_compression_rank)
+        if isinstance(raw_compression_rank, int) and not isinstance(raw_compression_rank, bool)
+        else None
+    )
+    is_delta_svd = expert_compression == "delta_svd"
+    routing_strategy = config.get("routing_strategy")
+    if routing_strategy is None and isinstance(config.get("text_config"), dict):
+        routing_strategy = config["text_config"].get("routing_strategy")
+    if routing_strategy is None and build:
+        routing_strategy = build.get("routing_strategy")
+    align_vocabularies = bool(
+        config.get("align_vocabularies")
+        if "align_vocabularies" in config
+        else (build or {}).get("align_vocabularies", False)
+    )
 
     tags = ["mixturekit", "mixture-of-experts", "moe", method, "merge"]
     if has_adapters:
         tags.append("lora")
     if preserve_vision:
         tags.extend(["multimodal", "vlm"])
+    if is_delta_svd:
+        tags.append("delta-svd")
     front: Dict[str, Any] = {
         "library_name": "transformers",
         "pipeline_tag": "text-generation",
@@ -343,11 +367,29 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         capacity_factor = config.get("expert_capacity_factor")
         if isinstance(capacity_factor, (int, float)) and not isinstance(capacity_factor, bool):
             details.append(f"- Expert capacity factor (expert_capacity_factor): {capacity_factor}")
+        if routing_strategy:
+            if routing_strategy == "softmax_topk":
+                details.append(
+                    "- Routing strategy (`routing_strategy`): `softmax_topk` "
+                    "(softmax over all experts before top-k selection)"
+                )
+            else:
+                details.append(
+                    f"- Routing strategy (`routing_strategy`): `{_cell(routing_strategy)}`"
+                )
     shared_weights = config.get("shared_weights") or (build or {}).get("shared_weights")
     if shared_weights:
         if shared_weights == "dare_ties":
             details.append(
                 "- Shared weights merge: `dare_ties` (Drop-And-REscale + TIES sign-consensus delta merge)"
+            )
+        elif shared_weights == "della":
+            details.append(
+                "- Shared weights merge: `della` (magnitude-adaptive MAGRIME drop-and-rescale + sign-consensus delta merge)"
+            )
+        elif shared_weights == "multi_slerp":
+            details.append(
+                "- Shared weights merge: `multi_slerp` (n-way spherical linear interpolation on the hypersphere)"
             )
         elif shared_weights == "activation":
             details.append(
@@ -355,6 +397,23 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
             )
         else:
             details.append(f"- Shared weights merge: `{_cell(shared_weights)}`")
+    if align_vocabularies:
+        details.append(
+            "- Vocabulary alignment (`align_vocabularies`): enabled "
+            "(shared embeddings and LM head aligned by overlapping token strings)"
+        )
+    if expert_compression:
+        if is_delta_svd:
+            rank_note = f", rank `{expert_compression_rank}`" if expert_compression_rank is not None else ""
+            details.append(
+                f"- Expert compression (`expert_compression`): `delta_svd`{rank_note} "
+                "(shared base weights + low-rank SVD per-expert deltas; requires MixtureKit runtime)"
+            )
+        else:
+            rank_note = f" (rank `{expert_compression_rank}`)" if expert_compression_rank is not None else ""
+            details.append(
+                f"- Expert compression (`expert_compression`): `{_cell(expert_compression)}`{rank_note}"
+            )
     if config.get("router_init"):
         details.append(f"- Router initialization: `{_cell(config['router_init'])}`")
     if config.get("has_shared_expert"):
@@ -408,6 +467,7 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         method == "traditional"
         and not preserve_vision
         and not heterogeneous_widths
+        and not is_delta_svd
         and base_cls in _EXPORT_TARGETS
     )
     if is_native_exportable:

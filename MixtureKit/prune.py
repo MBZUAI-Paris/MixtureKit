@@ -34,7 +34,7 @@ from .MoeExperts import _make_tokenizer_config_portable
 from .routing import load_model, trace_routing
 
 _SUPPORTED_PRUNE_METHODS = ("traditional", "btx")
-_SUPPORTED_MERGE_METHODS = ("average", "slerp")
+_SUPPORTED_MERGE_METHODS = ("average", "slerp", "subspace_svd")
 _TRADITIONAL_EXPERT_RE = re.compile(r"^(.*\.mlp\.experts\.)(\d+)(\..+)$")
 _BTX_EXPERT_RE = re.compile(r"^(.*\.experts\.expert_)(\d+)(\..+)$")
 
@@ -594,6 +594,32 @@ def _merge_pair_tensors(t0: torch.Tensor, t1: torch.Tensor, method: str) -> torc
                 sin_theta_0 = torch.sin(theta_0)
                 s = torch.sin(0.5 * theta_0) / sin_theta_0
                 merged = s * (v0 + v1)
+    elif method == "subspace_svd":
+        if v0.ndim == 2 and v0.shape[0] > 0 and v0.shape[1] > 0:
+            out_dim, in_dim = v0.shape
+            joint = torch.cat([v0, v1], dim=1)  # (out, 2 * in)
+            u, s, _vh = torch.linalg.svd(joint, full_matrices=False)
+            rank = min(out_dim, in_dim)
+            u_r = u[:, :rank]  # (out, r)
+            c_a = u_r.T @ v0  # (r, in)
+            c_b = u_r.T @ v1  # (r, in)
+            c_avg = 0.5 * (c_a + c_b)
+            # Preserve per-mode spectral energy in the shared left subspace:
+            # ||c_a[k]||^2 + ||c_b[k]||^2 == s[k]^2, so target RMS amplitude is s[k] / sqrt(2).
+            # Capping gain at sqrt(2) keeps identical weights exact (gain=1) and avoids
+            # amplifying anti-correlated cancellation noise.
+            sqrt2 = math.sqrt(2.0)
+            target_amp = s[:rank] / sqrt2
+            avg_amp = torch.linalg.norm(c_avg, dim=1)
+            gain = torch.where(
+                avg_amp > 1e-12,
+                (target_amp / avg_amp.clamp(min=1e-12)).clamp(min=1.0, max=sqrt2),
+                torch.ones_like(avg_amp),
+            )
+            c_merged = c_avg * gain.unsqueeze(1)
+            merged = u_r @ c_merged
+        else:
+            merged = 0.5 * (v0 + v1)
     else:
         raise ValueError(
             f"Unsupported merge method {method!r}; expected one of {_SUPPORTED_MERGE_METHODS}"
@@ -702,9 +728,9 @@ def merge_redundant_experts(
 ) -> Dict[str, Any]:
     """
     Consolidates redundant expert pairs in a MixtureKit ``traditional`` or ``btx`` MoE
-    checkpoint by merging expert weights (via FP32 ``"average"`` or ``"slerp"``) and
-    averaging the corresponding router rows, then streaming the compacted checkpoint to
-    ``output_dir``.
+    checkpoint by merging expert weights (via FP32 ``"average"``, ``"slerp"``, or
+    Sub-MoE ``"subspace_svd"``) and averaging the corresponding router rows, then
+    streaming the compacted checkpoint to ``output_dir``.
 
     Parameters
     ----------
@@ -723,9 +749,11 @@ def merge_redundant_experts(
     num_merges: int, default=1
         Number of disjoint pairs to merge when auto-selecting from ``prompts``.
     method: str, default="average"
-        Weight merge method: ``"average"`` (``0.5 * (A + B)`` in FP32) or ``"slerp"``
+        Weight merge method: ``"average"`` (``0.5 * (A + B)`` in FP32), ``"slerp"``
         (spherical linear interpolation at ``t=0.5`` with linear fallback when
-        ``|cos| > 0.9995``).
+        ``|cos| > 0.9995``), or ``"subspace_svd"`` (Sub-MoE joint SVD shared left
+        subspace projection with spectral-energy-preserving subspace averaging for 2D
+        weights and FP32 averaging for 1D biases).
     device: str, optional
         Device for routing traces when ``prompts`` is provided.
     dry_run: bool, default=False

@@ -37,6 +37,7 @@ from ._streaming import (
     dtype_kwargs,
     get_text_hidden_size,
     get_text_intermediate_size,
+    get_text_vocab_size,
     inspect_model_structure,
     validate_traditional_mlp_tensor_shape,
     write_safetensors,
@@ -47,12 +48,16 @@ _VALID_SHARED_WEIGHTS = (
     "average",
     "base",
     "slerp",
+    "multi_slerp",
     "task_arithmetic",
     "ties",
     "dare_ties",
+    "della",
     "activation",
 )
 VALID_SHARED_WEIGHTS = _VALID_SHARED_WEIGHTS
+_VALID_ROUTING_STRATEGIES = ("topk_softmax", "softmax_topk")
+VALID_ROUTING_STRATEGIES = _VALID_ROUTING_STRATEGIES
 _VALID_ROUTER_INITS = ("none", "uniform", "random", "cheap_embed", "hidden")
 _BUILD_DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
@@ -153,6 +158,85 @@ def _slerp_pair_fp32(v0: torch.Tensor, v1: torch.Tensor, t: float) -> torch.Tens
     return s0 * v0 + s1 * v1
 
 
+def _build_vocab_alignment_map(
+    ref_vocab: Dict[str, int],
+    exp_vocab: Dict[str, int],
+    ref_num_rows: int,
+    exp_num_rows: Optional[int] = None,
+    is_ref_expert: bool = False,
+) -> torch.Tensor:
+    """
+    Builds a 1D int64 remapping tensor of length `ref_num_rows` mapping each reference
+    token ID `r_id` -> expert token ID `e_id` whenever `token_str in exp_vocab` (and
+    in bounds for `exp_num_rows`), else `-1` (unmatched).
+    """
+    mapping = torch.full((ref_num_rows,), -1, dtype=torch.long)
+    if is_ref_expert:
+        limit = min(ref_num_rows, exp_num_rows) if exp_num_rows is not None else ref_num_rows
+        mapping[:limit] = torch.arange(limit, dtype=torch.long)
+        return mapping
+
+    for token_str, r_id in ref_vocab.items():
+        if not (0 <= r_id < ref_num_rows):
+            continue
+        e_id = exp_vocab.get(token_str)
+        if e_id is not None and e_id >= 0:
+            if exp_num_rows is None or e_id < exp_num_rows:
+                mapping[r_id] = e_id
+    return mapping
+
+
+def _merge_aligned_average_fp32(
+    tensors_weights_maps: Sequence[Tuple[torch.Tensor, float, torch.Tensor]],
+    target_shape: Tuple[int, ...],
+    target_dtype: torch.dtype,
+) -> torch.Tensor:
+    """
+    Weighted float32 average for vocabulary-indexed tensors aligned by token string.
+    Only matched token IDs (`mapping >= 0`) accumulate into `row_counts` / `row_weights`.
+    """
+    acc = torch.zeros(target_shape, dtype=torch.float32)
+    w_shape = (target_shape[0],) + (1,) * (len(target_shape) - 1)
+    row_weights = torch.zeros(w_shape, dtype=torch.float32)
+    for tensor, weight, mapping in tensors_weights_maps:
+        t_f = tensor.detach().cpu().float()
+        valid = (mapping >= 0) & (mapping < t_f.shape[0])
+        if valid.any():
+            ref_ids = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+            exp_ids = mapping[ref_ids]
+            acc.index_add_(0, ref_ids, t_f.index_select(0, exp_ids), alpha=weight)
+            row_weights[ref_ids] += weight
+    out = torch.where(
+        row_weights > 0, acc / row_weights.clamp(min=1e-12), torch.zeros_like(acc)
+    )
+    return out.to(target_dtype)
+
+
+def _align_vocab_tensor(
+    tensor: torch.Tensor,
+    mapping: torch.Tensor,
+    fallback: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Remaps a vocabulary-indexed tensor into the reference vocabulary's row layout.
+    Unmatched rows (`mapping == -1`) take `fallback` if provided, else zeros.
+    """
+    t_cpu = tensor.detach().cpu()
+    ref_rows = int(mapping.shape[0])
+    if fallback is not None:
+        out = fallback.detach().cpu().to(t_cpu.dtype).clone()
+        if out.shape[0] != ref_rows:
+            out = _pad_rows_to(out[:ref_rows], ref_rows)
+    else:
+        out = torch.zeros((ref_rows, *t_cpu.shape[1:]), dtype=t_cpu.dtype)
+    valid = (mapping >= 0) & (mapping < t_cpu.shape[0])
+    if valid.any():
+        ref_ids = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+        exp_ids = mapping[ref_ids]
+        out[ref_ids] = t_cpu[exp_ids]
+    return out
+
+
 def _merge_slerp_fp32(
     t0: torch.Tensor,
     t1: torch.Tensor,
@@ -169,6 +253,116 @@ def _merge_slerp_fp32(
     out[:common] = _slerp_pair_fp32(v0[:common], v1[:common], t)
     longer = v0 if v0.shape[0] > v1.shape[0] else v1
     out[common : longer.shape[0]] = longer[common:]
+    return out.to(target_dtype)
+
+
+def _merge_multi_slerp(
+    tensors: Sequence[torch.Tensor],
+    weights: Sequence[float],
+) -> torch.Tensor:
+    """
+    N-expert barycentric spherical interpolation (Multi-SLERP) in float32 via
+    Riemannian tangent-space log/exp projection at the normalized barycenter.
+    Works for any N >= 2 experts (and reduces to standard SLERP for N == 2).
+    """
+    if not tensors:
+        raise ValueError("_merge_multi_slerp requires at least 1 tensor")
+    if len(tensors) != len(weights):
+        raise ValueError(
+            f"tensors length ({len(tensors)}) must match weights length ({len(weights)})"
+        )
+    w_list = [float(w) for w in weights]
+    total_w = sum(w_list)
+    if total_w <= 0.0:
+        raise ValueError(f"weights must sum to a positive number, got {weights!r}")
+    norm_w = [w / total_w for w in w_list]
+
+    vecs = [t.detach().cpu().float() for t in tensors]
+    shape = vecs[0].shape
+    if len(vecs) == 1:
+        return vecs[0].clone()
+    if any(v.shape != shape for v in vecs[1:]):
+        raise ValueError(
+            "All tensors in _merge_multi_slerp must have identical shapes, "
+            f"got {[tuple(v.shape) for v in vecs]}"
+        )
+
+    def _linear_fallback() -> torch.Tensor:
+        out = torch.zeros(shape, dtype=torch.float32)
+        for v, w in zip(vecs, norm_w):
+            out.add_(v, alpha=w)
+        return out
+
+    flats = [v.reshape(-1) for v in vecs]
+    norms = [torch.linalg.norm(f) for f in flats]
+    if any(n.item() < 1e-8 for n in norms):
+        return _linear_fallback()
+
+    units = [f / n for f, n in zip(flats, norms)]
+
+    mu = torch.zeros_like(units[0])
+    for u, w in zip(units, norm_w):
+        mu.add_(u, alpha=w)
+    mu_norm = torch.linalg.norm(mu)
+    if mu_norm.item() < 1e-8:
+        return _linear_fallback()
+    mu = mu / mu_norm
+
+    # Riemannian tangent-space log map at mu
+    t_avg = torch.zeros_like(mu)
+    for u, w in zip(units, norm_w):
+        cos_i = torch.clamp(torch.dot(mu, u), -1.0, 1.0)
+        theta_i = torch.acos(cos_i)
+        proj = u - cos_i * mu
+        if theta_i.item() < 1e-5:
+            t_i = proj
+        else:
+            sin_i = torch.sin(theta_i)
+            if sin_i.item() < 1e-7:
+                t_i = proj
+            else:
+                t_i = (theta_i / sin_i) * proj
+        t_avg.add_(t_i, alpha=w)
+
+    # Exponential map at mu (first-order limit u_out = mu when ||t_avg|| < 1e-8)
+    t_norm = torch.linalg.norm(t_avg)
+    if t_norm.item() < 1e-8:
+        u_out = mu
+    else:
+        u_out = torch.cos(t_norm) * mu + torch.sin(t_norm) * (t_avg / t_norm)
+        u_out_norm = torch.linalg.norm(u_out)
+        if u_out_norm.item() < 1e-8:
+            return _linear_fallback()
+        u_out = u_out / u_out_norm
+
+    norm_out = sum(w * n for w, n in zip(norm_w, norms))
+    return (u_out * norm_out).reshape(shape)
+
+
+def _merge_multi_slerp_fp32(
+    tensors: Sequence[torch.Tensor],
+    weights: Sequence[float],
+    target_shape: Tuple[int, ...],
+    target_dtype: torch.dtype,
+) -> torch.Tensor:
+    if all(tuple(t.shape) == tuple(target_shape) for t in tensors):
+        return _merge_multi_slerp(tensors, weights).to(target_dtype)
+    common = min(t.shape[0] for t in tensors)
+    out = torch.zeros(target_shape, dtype=torch.float32)
+    out[:common] = _merge_multi_slerp([t[:common] for t in tensors], weights)
+    extra_rows = target_shape[0] - common
+    if extra_rows > 0:
+        extra_acc = torch.zeros((extra_rows, *target_shape[1:]), dtype=torch.float32)
+        extra_w = torch.zeros((extra_rows,) + (1,) * (len(target_shape) - 1), dtype=torch.float32)
+        for t, w in zip(tensors, weights):
+            if t.shape[0] > common:
+                span = t.shape[0] - common
+                w_eff = float(w) if w > 0 else 1.0
+                extra_acc[:span].add_(t[common:].detach().cpu().float(), alpha=w_eff)
+                extra_w[:span].add_(w_eff)
+        out[common:] = torch.where(
+            extra_w > 0, extra_acc / extra_w.clamp(min=1e-12), torch.zeros_like(extra_acc)
+        )
     return out.to(target_dtype)
 
 
@@ -365,6 +559,119 @@ def _merge_dare_ties_fp32(
     return out.to(target_dtype)
 
 
+def _della_magprune_fp32(
+    delta: torch.Tensor,
+    density: float,
+    epsilon: float,
+    seed: int,
+) -> torch.Tensor:
+    """
+    DELLA-MagPrune: magnitude-adaptive stochastic drop & rescale in float32.
+    Smallest-magnitude entries receive drop prob `p_base + eps`; largest-magnitude
+    entries receive drop prob `p_base - eps`.
+    """
+    if delta.numel() == 0:
+        return delta
+    p_base = 1.0 - float(density)
+    if p_base <= 0.0:
+        return delta
+    eps = min(float(epsilon), p_base, 1.0 - p_base)
+    flat_abs = delta.abs().reshape(-1)
+    n = flat_abs.numel()
+    if n == 1 or eps <= 0.0:
+        p_drop = torch.full(delta.shape, p_base, dtype=torch.float32)
+    else:
+        order = torch.argsort(flat_abs, stable=True)
+        ranks = torch.empty(n, dtype=torch.float32)
+        ranks[order] = torch.arange(n, dtype=torch.float32) / float(n - 1)
+        p_drop = (p_base + eps - 2.0 * eps * ranks).clamp(0.0, 1.0 - 1e-6).reshape(delta.shape)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    keep_mask = torch.rand(delta.shape, generator=gen, dtype=torch.float32) >= p_drop
+    keep_prob = (1.0 - p_drop).clamp(min=1e-6)
+    return torch.where(keep_mask, delta / keep_prob, torch.zeros_like(delta))
+
+
+def _merge_della_fp32(
+    base_tensor: torch.Tensor,
+    contributors: Sequence[Tuple[Any, float, int]],
+    density: float,
+    epsilon: float,
+    scale: float,
+    merge_seed: int,
+    tensor_name: str,
+    target_shape: Tuple[int, ...],
+    target_dtype: torch.dtype,
+) -> torch.Tensor:
+    """
+    DELLA-MagPrune merge in float32: magnitude-adaptive drop + rescale + TIES
+    majority sign election + agreeing-sign weighted mean, using deterministic
+    per-(merge_seed, tensor_name, expert_idx) seeds and O(single tensor) RAM.
+    """
+    base_f = base_tensor.detach().cpu().float()
+    base_rows = base_f.shape[0]
+    out = torch.zeros(target_shape, dtype=torch.float32)
+    out[:base_rows] = base_f
+    if not contributors:
+        return out.to(target_dtype)
+
+    extra_rows = target_shape[0] - base_rows
+    extra_acc = None
+    extra_w = None
+    if extra_rows > 0:
+        extra_acc = torch.zeros((extra_rows, *target_shape[1:]), dtype=torch.float32)
+        extra_w = torch.zeros((extra_rows,) + (1,) * (len(target_shape) - 1), dtype=torch.float32)
+
+    # Pass 1: DELLA magprune each delta and elect majority sign
+    total_signed = torch.zeros_like(base_f)
+    for load_fn, weight, expert_idx in contributors:
+        t_f = load_fn().detach().cpu().float()
+        common = min(base_rows, t_f.shape[0])
+        seed = _dare_tensor_seed(merge_seed, tensor_name, expert_idx)
+        delta = _della_magprune_fp32(t_f[:common] - base_f[:common], density, epsilon, seed)
+        total_signed[:common].add_(delta, alpha=weight)
+        if extra_acc is not None and t_f.shape[0] > base_rows:
+            span = t_f.shape[0] - base_rows
+            w_abs = abs(weight) if weight != 0 else 1.0
+            extra_acc[:span].add_(t_f[base_rows:], alpha=w_abs)
+            extra_w[:span].add_(w_abs)
+    elected_sign = torch.sign(total_signed)
+
+    # Pass 2: replay deterministic DELLA magprune and compute agreeing-sign weighted mean
+    agree_sum = torch.zeros_like(base_f)
+    agree_weight = torch.zeros_like(base_f)
+    for load_fn, weight, expert_idx in contributors:
+        t_f = load_fn().detach().cpu().float()
+        common = min(base_rows, t_f.shape[0])
+        seed = _dare_tensor_seed(merge_seed, tensor_name, expert_idx)
+        pruned = _della_magprune_fp32(t_f[:common] - base_f[:common], density, epsilon, seed)
+        weighted_delta = pruned * weight
+        sign_match = (torch.sign(weighted_delta) == elected_sign[:common]) & (
+            elected_sign[:common] != 0
+        )
+        agree_sum[:common].add_(
+            torch.where(sign_match, weighted_delta, torch.zeros_like(weighted_delta))
+        )
+        agree_weight[:common].add_(
+            torch.where(
+                sign_match,
+                torch.full_like(weighted_delta, abs(weight)),
+                torch.zeros_like(weighted_delta),
+            )
+        )
+
+    merged_delta = torch.where(
+        agree_weight > 0,
+        agree_sum / agree_weight.clamp(min=1e-12),
+        torch.zeros_like(agree_sum),
+    )
+    out[:base_rows] = base_f + scale * merged_delta
+    if extra_acc is not None:
+        out[base_rows:] = torch.where(
+            extra_w > 0, extra_acc / extra_w.clamp(min=1e-12), torch.zeros_like(extra_acc)
+        )
+    return out.to(target_dtype)
+
+
 def _make_random_gate(
     num_experts: int,
     in_features: int,
@@ -465,6 +772,8 @@ class MoeExperts:
         self.config.setdefault("shared_weights", "average")
         self.config.setdefault("router_init", "none")
         self.config.setdefault("router_seed", 42)
+        self.config.setdefault("routing_strategy", "topk_softmax")
+        self.config.setdefault("align_vocabularies", False)
         self.config.setdefault("router_z_loss_coef", 0.0)
         if preserve_vision is not None:
             if not isinstance(preserve_vision, bool):
@@ -513,6 +822,10 @@ class MoeExperts:
         self._routed_shapes: Dict[str, Tuple[int, ...]] = {}
         self._bts_ref_shapes: Dict[str, Tuple[int, ...]] = {}
         self._ref_embed_weights: Dict[int, torch.Tensor] = {}
+        self._vocab_alignments: Dict[int, torch.Tensor] = {}
+        self._base_vocab_alignment: Optional[torch.Tensor] = None
+        self._vocab_align_ref_idx: int = 0
+        self._vocab_align_ref_rows: Optional[int] = None
 
     def _validate_config(self) -> None:
         """Validates core build configuration upfront before loading any weights."""
@@ -532,6 +845,24 @@ class MoeExperts:
             raise ValueError(
                 "preserve_vision=True is not supported with moe_method='bts'; "
                 "use 'traditional' or 'btx'."
+            )
+
+        align_vocabularies = self.config.get("align_vocabularies", False)
+        if not isinstance(align_vocabularies, bool):
+            raise ValueError(
+                f"align_vocabularies must be a bool, got {align_vocabularies!r}"
+            )
+        if align_vocabularies and moe_method == "bts":
+            raise ValueError(
+                "align_vocabularies=True is not supported with moe_method='bts'; "
+                "use 'traditional' or 'btx'."
+            )
+
+        routing_strategy = self.config.get("routing_strategy", "topk_softmax")
+        if routing_strategy not in _VALID_ROUTING_STRATEGIES:
+            raise ValueError(
+                f"Invalid routing_strategy {routing_strategy!r}: must be one of "
+                f"{', '.join(_VALID_ROUTING_STRATEGIES)}"
             )
 
         base_model = self.config.get("base_model")
@@ -653,6 +984,10 @@ class MoeExperts:
             raise ValueError(
                 f"shared_weights='slerp' requires exactly 2 experts, got {len(experts)}"
             )
+        if shared_weights == "multi_slerp" and moe_method != "bts" and len(experts) < 2:
+            raise ValueError(
+                f"shared_weights='multi_slerp' requires at least 2 experts, got {len(experts)}"
+            )
 
         if "base_expert" in self.config and self.config["base_expert"] is not None:
             self._base_expert_idx = _resolve_expert_ref(
@@ -714,6 +1049,16 @@ class MoeExperts:
             drop_rate = self.config["dare_drop_rate"]
             if not _is_number(drop_rate) or not (0.0 <= drop_rate < 1.0):
                 raise ValueError(f"dare_drop_rate must be in [0.0, 1.0), got {drop_rate!r}")
+
+        if "della_density" in self.config and self.config["della_density"] is not None:
+            della_density = self.config["della_density"]
+            if not _is_number(della_density) or not (0.0 < della_density <= 1.0):
+                raise ValueError(f"della_density must be in (0.0, 1.0], got {della_density!r}")
+
+        if "della_epsilon" in self.config and self.config["della_epsilon"] is not None:
+            della_epsilon = self.config["della_epsilon"]
+            if not _is_number(della_epsilon) or not (0.0 <= della_epsilon < 0.5):
+                raise ValueError(f"della_epsilon must be in [0.0, 0.5), got {della_epsilon!r}")
 
         if "merge_seed" in self.config and self.config["merge_seed"] is not None:
             merge_seed = self.config["merge_seed"]
@@ -1236,6 +1581,95 @@ class MoeExperts:
             return w1 / (w0 + w1)
         return 0.5
 
+    def _multi_slerp_weights(self, holders: Sequence[int]) -> List[float]:
+        if self._has_explicit_weights:
+            return [self._expert_weights[i] for i in holders]
+        if len(holders) == 2 and "slerp_t" in self.config and self.config["slerp_t"] is not None:
+            t = float(self.config["slerp_t"])
+            return [1.0 - t, t]
+        return [self._expert_weights[i] for i in holders]
+
+    def _prepare_vocab_alignment(
+        self,
+        vocab_sizes: Optional[Sequence[Optional[int]]] = None,
+    ) -> None:
+        """
+        Loads each expert's tokenizer when `align_vocabularies=True` and builds a
+        token-string-indexed remapping table `ref_id -> exp_id` (or `-1` if unmatched)
+        for every expert so embedding and lm_head rows are never scrambled across
+        misaligned token IDs.
+        """
+        self._vocab_alignments = {}
+        self._base_vocab_alignment = None
+        self._vocab_align_ref_rows = None
+        if not self.config.get("align_vocabularies", False) or self.config["moe_method"] == "bts":
+            return
+
+        experts_cfg = self.config["experts"]
+        if vocab_sizes is not None:
+            resolved_vocab_sizes = list(vocab_sizes)
+        else:
+            resolved_vocab_sizes = []
+            for entry in experts_cfg:
+                cfg = AutoConfig.from_pretrained(entry["model_id"], trust_remote_code=True)
+                resolved_vocab_sizes.append(get_text_vocab_size(cfg))
+
+        ref_idx = self._base_expert_idx if self.config["shared_weights"] == "base" else 0
+        ref_v = resolved_vocab_sizes[ref_idx] or 0
+        for idx, v in enumerate(resolved_vocab_sizes):
+            if v is not None and v > ref_v:
+                ref_idx = idx
+                ref_v = v
+        self.select_moe_model_config_idx = ref_idx
+        self._vocab_align_ref_idx = ref_idx
+
+        vocab_cache: Dict[str, Dict[str, int]] = {}
+        vocabs: List[Dict[str, int]] = []
+        for entry in experts_cfg:
+            model_id = entry["model_id"]
+            if model_id not in vocab_cache:
+                tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+                vocab_cache[model_id] = tok.get_vocab()
+            vocabs.append(vocab_cache[model_id])
+
+        ref_vocab = vocabs[ref_idx]
+        ref_rows = resolved_vocab_sizes[ref_idx] or (
+            max(ref_vocab.values()) + 1 if ref_vocab else 0
+        )
+        self._vocab_align_ref_rows = ref_rows
+
+        for idx, exp_vocab in enumerate(vocabs):
+            self._vocab_alignments[idx] = _build_vocab_alignment_map(
+                ref_vocab=ref_vocab,
+                exp_vocab=exp_vocab,
+                ref_num_rows=ref_rows,
+                exp_num_rows=resolved_vocab_sizes[idx],
+                is_ref_expert=(idx == ref_idx),
+            )
+
+        if (
+            self._base_model_id is not None
+            and self.config["shared_weights"] in ("task_arithmetic", "ties", "dare_ties", "della")
+        ):
+            try:
+                if self._base_model_id not in vocab_cache:
+                    base_tok = AutoTokenizer.from_pretrained(
+                        self._base_model_id, trust_remote_code=True
+                    )
+                    vocab_cache[self._base_model_id] = base_tok.get_vocab()
+                base_cfg = AutoConfig.from_pretrained(
+                    self._base_model_id, trust_remote_code=True
+                )
+                self._base_vocab_alignment = _build_vocab_alignment_map(
+                    ref_vocab=ref_vocab,
+                    exp_vocab=vocab_cache[self._base_model_id],
+                    ref_num_rows=ref_rows,
+                    exp_num_rows=get_text_vocab_size(base_cfg),
+                    is_ref_expert=False,
+                )
+            except Exception:
+                self._base_vocab_alignment = None
+
     def _delta_weights(self, holders: Sequence[int], has_base_model: bool) -> List[Tuple[int, float]]:
         contributor_ids = (
             list(holders) if has_base_model else [i for i in holders if i != self._base_expert_idx]
@@ -1267,6 +1701,39 @@ class MoeExperts:
     ) -> None:
         """Accumulates a floating-point tensor into float32 average buffers (non-streaming)."""
         t_f = tensor.detach().cpu().float()
+        if (
+            bool(self._vocab_alignments)
+            and key == orig_name
+            and expert_idx in self._vocab_alignments
+            and self._is_vocab_tensor(orig_name, tuple(tensor.shape), expert_idx)
+        ):
+            mapping = self._vocab_alignments[expert_idx]
+            ref_rows = int(mapping.shape[0])
+            target_shape = (ref_rows, *t_f.shape[1:])
+            if key not in self._avg_accum:
+                acc = torch.zeros(target_shape, dtype=torch.float32)
+                w_shape = (ref_rows,) + (1,) * (t_f.ndim - 1)
+                wsum = torch.zeros(w_shape, dtype=torch.float32)
+                self._avg_accum[key] = acc
+                self._avg_weight_sum[key] = wsum
+                self._shared_ref_shapes[key] = target_shape
+                self._shared_ref_expert[key] = self._vocab_align_ref_idx
+            else:
+                acc = self._avg_accum[key]
+                wsum = self._avg_weight_sum[key]
+                if t_f.shape[1:] != acc.shape[1:]:
+                    raise ValueError(
+                        f"Cannot merge '{orig_name}': expert {expert_idx} has shape "
+                        f"{tuple(t_f.shape)} while reference has {tuple(acc.shape)}."
+                    )
+            valid = (mapping >= 0) & (mapping < t_f.shape[0])
+            if valid.any():
+                ref_ids = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+                exp_ids = mapping[ref_ids]
+                acc.index_add_(0, ref_ids, t_f.index_select(0, exp_ids), alpha=weight)
+                wsum[ref_ids] += weight
+            return
+
         if key not in self._avg_accum:
             self._avg_accum[key] = t_f * weight
             self._avg_weight_sum[key] = float(weight)
@@ -1391,15 +1858,47 @@ class MoeExperts:
             t_val = self._slerp_t()
             for name, per_expert in self._shared_inputs.items():
                 target_shape = self._shared_ref_shapes[name]
+                t0, t1 = per_expert[0], per_expert[1]
+                if bool(self._vocab_alignments) and self._is_vocab_tensor(
+                    name, target_shape, self._shared_ref_expert[name]
+                ):
+                    ref_t = per_expert[self._vocab_align_ref_idx]
+                    t0 = _align_vocab_tensor(t0, self._vocab_alignments[0], fallback=ref_t)
+                    t1 = _align_vocab_tensor(t1, self._vocab_alignments[1], fallback=ref_t)
                 out = _merge_slerp_fp32(
-                    per_expert[0], per_expert[1], t_val, target_shape, self.torch_dtype
+                    t0, t1, t_val, target_shape, self.torch_dtype
                 )
+                self.state_dict[name] = out.to(self.device)
+        elif strategy == "multi_slerp":
+            for name, per_expert in self._shared_inputs.items():
+                target_shape = self._shared_ref_shapes[name]
+                holders = sorted(per_expert)
+                weights = self._multi_slerp_weights(holders)
+                tensors = [per_expert[i] for i in holders]
+                if bool(self._vocab_alignments) and self._is_vocab_tensor(
+                    name, target_shape, self._shared_ref_expert[name]
+                ):
+                    ref_t = per_expert[self._vocab_align_ref_idx]
+                    tensors = [
+                        _align_vocab_tensor(t, self._vocab_alignments[i], fallback=ref_t)
+                        for i, t in zip(holders, tensors)
+                    ]
+                out = _merge_multi_slerp_fp32(tensors, weights, target_shape, self.torch_dtype)
                 self.state_dict[name] = out.to(self.device)
         elif strategy == "activation":
             eps = float(self.config.get("activation_eps", 1e-6))
             for name, per_expert in self._shared_inputs.items():
+                target_shape = self._shared_ref_shapes[name]
                 holders = sorted(per_expert)
                 tensors = [per_expert[i] for i in holders]
+                if bool(self._vocab_alignments) and self._is_vocab_tensor(
+                    name, target_shape, self._shared_ref_expert[name]
+                ):
+                    ref_t = per_expert[self._vocab_align_ref_idx]
+                    tensors = [
+                        _align_vocab_tensor(t, self._vocab_alignments[i], fallback=ref_t)
+                        for i, t in zip(holders, tensors)
+                    ]
                 weights = [self._expert_weights[i] for i in holders]
                 energies = [
                     self._activation_energies[i].get(name)
@@ -1411,36 +1910,72 @@ class MoeExperts:
                     self.torch_dtype
                 )
                 self.state_dict[name] = out.to(self.device)
-        elif strategy in ("task_arithmetic", "ties", "dare_ties"):
+        elif strategy in ("task_arithmetic", "ties", "dare_ties", "della"):
             has_base_model = base_weights is not None
             scale = self._merge_scale()
             density = float(self.config.get("ties_density", 0.5))
             drop_rate = float(self.config.get("dare_drop_rate", 0.3))
+            della_density = float(self.config.get("della_density", 0.5))
+            della_epsilon = float(self.config.get("della_epsilon", 0.15))
             merge_seed = int(self.config.get("merge_seed", 42))
             for name, per_expert in self._shared_inputs.items():
                 target_shape = self._shared_ref_shapes[name]
                 holders = sorted(per_expert)
+                is_aligned_vocab = bool(self._vocab_alignments) and self._is_vocab_tensor(
+                    name, target_shape, self._shared_ref_expert[name]
+                )
                 base_t = base_weights[name] if has_base_model else per_expert[self._base_expert_idx]
-                if base_t.shape[0] > target_shape[0]:
+                if is_aligned_vocab:
+                    ref_t = per_expert[self._vocab_align_ref_idx]
+                    if has_base_model:
+                        if self._base_vocab_alignment is not None:
+                            base_t = _align_vocab_tensor(
+                                base_t, self._base_vocab_alignment, fallback=ref_t
+                            )
+                    else:
+                        base_t = _align_vocab_tensor(
+                            base_t, self._vocab_alignments[self._base_expert_idx], fallback=ref_t
+                        )
+                elif base_t.shape[0] > target_shape[0]:
                     target_shape = tuple(base_t.shape)
                 delta_spec = self._delta_weights(holders, has_base_model)
+
+                def _load_exp(exp_i: int, _pe=per_expert, _base=base_t, _align=is_aligned_vocab):
+                    t = _pe[exp_i]
+                    if _align:
+                        return _align_vocab_tensor(t, self._vocab_alignments[exp_i], fallback=_base)
+                    return t
+
                 if strategy == "task_arithmetic":
-                    contrib = [(lambda t=per_expert[i]: t, w) for i, w in delta_spec]
+                    contrib = [(partial(_load_exp, i), w) for i, w in delta_spec]
                     out = _merge_task_arithmetic_fp32(
                         base_t, contrib, scale, target_shape, self.torch_dtype
                     )
                 elif strategy == "ties":
-                    contrib = [(lambda t=per_expert[i]: t, w) for i, w in delta_spec]
+                    contrib = [(partial(_load_exp, i), w) for i, w in delta_spec]
                     out = _merge_ties_fp32(
                         base_t, contrib, density, scale, target_shape, self.torch_dtype
                     )
-                else:
-                    contrib_dare = [(lambda t=per_expert[i]: t, w, i) for i, w in delta_spec]
+                elif strategy == "dare_ties":
+                    contrib_dare = [(partial(_load_exp, i), w, i) for i, w in delta_spec]
                     out = _merge_dare_ties_fp32(
                         base_t,
                         contrib_dare,
                         drop_rate,
                         density,
+                        scale,
+                        merge_seed,
+                        name,
+                        target_shape,
+                        self.torch_dtype,
+                    )
+                else:
+                    contrib_della = [(partial(_load_exp, i), w, i) for i, w in delta_spec]
+                    out = _merge_della_fp32(
+                        base_t,
+                        contrib_della,
+                        della_density,
+                        della_epsilon,
                         scale,
                         merge_seed,
                         name,
@@ -1640,6 +2175,12 @@ class MoeExperts:
                 shape = new_shape
                 ref_idx = expert_idx
 
+        is_aligned_vocab = (
+            bool(self._vocab_alignments)
+            and not force_average
+            and self._is_vocab_tensor(name, shape, ref_idx)
+        )
+
         if base_ckpt is not None and name in base_ckpt:
             base_shape = base_ckpt.shape(name)
             if base_shape != shape:
@@ -1648,7 +2189,7 @@ class MoeExperts:
                         f"Cannot merge '{name}': base_model has shape {base_shape} "
                         f"while experts have {shape}."
                     )
-                if base_shape[0] > shape[0]:
+                if base_shape[0] > shape[0] and not is_aligned_vocab:
                     shape = base_shape
 
         if strategy == "base":
@@ -1663,6 +2204,17 @@ class MoeExperts:
 
         if strategy == "average":
             weights = [self._expert_weights[i] for i in holders]
+            if is_aligned_vocab:
+                maps = [self._vocab_alignments[i] for i in holders]
+
+                def compute_aligned_avg():
+                    items = [
+                        (experts[i].tensor(name), w, m)
+                        for i, w, m in zip(holders, weights, maps)
+                    ]
+                    return _merge_aligned_average_fp32(items, shape, self.torch_dtype)
+
+                return (out_name, shape, dtype, compute_aligned_avg)
 
             def compute_avg():
                 items = [(experts[i].tensor(name), w) for i, w in zip(holders, weights)]
@@ -1674,15 +2226,36 @@ class MoeExperts:
             t_val = self._slerp_t()
 
             def compute_slerp():
+                t0 = experts[holders[0]].tensor(name)
+                t1 = experts[holders[1]].tensor(name)
+                if is_aligned_vocab:
+                    ref_t = experts[self._vocab_align_ref_idx].tensor(name)
+                    t0 = _align_vocab_tensor(t0, self._vocab_alignments[holders[0]], fallback=ref_t)
+                    t1 = _align_vocab_tensor(t1, self._vocab_alignments[holders[1]], fallback=ref_t)
                 return _merge_slerp_fp32(
-                    experts[holders[0]].tensor(name),
-                    experts[holders[1]].tensor(name),
+                    t0,
+                    t1,
                     t_val,
                     shape,
                     self.torch_dtype,
                 )
 
             return (out_name, shape, dtype, compute_slerp)
+
+        if strategy == "multi_slerp":
+            weights = self._multi_slerp_weights(holders)
+
+            def compute_multi_slerp():
+                tensors = [experts[i].tensor(name) for i in holders]
+                if is_aligned_vocab:
+                    ref_t = experts[self._vocab_align_ref_idx].tensor(name)
+                    tensors = [
+                        _align_vocab_tensor(t, self._vocab_alignments[i], fallback=ref_t)
+                        for i, t in zip(holders, tensors)
+                    ]
+                return _merge_multi_slerp_fp32(tensors, weights, shape, self.torch_dtype)
+
+            return (out_name, shape, dtype, compute_multi_slerp)
 
         if strategy == "activation":
             weights = [self._expert_weights[i] for i in holders]
@@ -1696,35 +2269,74 @@ class MoeExperts:
 
             def compute_activation():
                 tensors = [experts[i].tensor(name) for i in holders]
+                if is_aligned_vocab:
+                    ref_t = experts[self._vocab_align_ref_idx].tensor(name)
+                    tensors = [
+                        _align_vocab_tensor(t, self._vocab_alignments[i], fallback=ref_t)
+                        for i, t in zip(holders, tensors)
+                    ]
                 return merge_activation_weighted(tensors, energies, weights, eps=eps).to(
                     self.torch_dtype
                 )
 
             return (out_name, shape, dtype, compute_activation)
 
-        # task_arithmetic / ties / dare_ties
+        # task_arithmetic / ties / dare_ties / della
         has_base_model = base_ckpt is not None
         anchor_ckpt = base_ckpt if has_base_model else experts[self._base_expert_idx]
         contrib_spec = self._delta_weights(holders, has_base_model)
         scale = self._merge_scale()
         density = float(self.config.get("ties_density", 0.5))
         drop_rate = float(self.config.get("dare_drop_rate", 0.3))
+        della_density = float(self.config.get("della_density", 0.5))
+        della_epsilon = float(self.config.get("della_epsilon", 0.15))
         merge_seed = int(self.config.get("merge_seed", 42))
 
         def compute_delta():
             base_t = anchor_ckpt.tensor(name)
+            if is_aligned_vocab:
+                ref_t = experts[self._vocab_align_ref_idx].tensor(name)
+                if has_base_model:
+                    if self._base_vocab_alignment is not None:
+                        base_t = _align_vocab_tensor(
+                            base_t, self._base_vocab_alignment, fallback=ref_t
+                        )
+                else:
+                    base_t = _align_vocab_tensor(
+                        base_t, self._vocab_alignments[self._base_expert_idx], fallback=ref_t
+                    )
+
+            def _load_stream_exp(exp_i: int):
+                t = experts[exp_i].tensor(name)
+                if is_aligned_vocab:
+                    return _align_vocab_tensor(t, self._vocab_alignments[exp_i], fallback=base_t)
+                return t
+
             if strategy == "task_arithmetic":
-                contributors = [(partial(experts[i].tensor, name), w) for i, w in contrib_spec]
+                contributors = [(partial(_load_stream_exp, i), w) for i, w in contrib_spec]
                 return _merge_task_arithmetic_fp32(base_t, contributors, scale, shape, self.torch_dtype)
             if strategy == "ties":
-                contributors = [(partial(experts[i].tensor, name), w) for i, w in contrib_spec]
+                contributors = [(partial(_load_stream_exp, i), w) for i, w in contrib_spec]
                 return _merge_ties_fp32(base_t, contributors, density, scale, shape, self.torch_dtype)
-            contributors_dare = [(partial(experts[i].tensor, name), w, i) for i, w in contrib_spec]
-            return _merge_dare_ties_fp32(
+            if strategy == "dare_ties":
+                contributors_dare = [(partial(_load_stream_exp, i), w, i) for i, w in contrib_spec]
+                return _merge_dare_ties_fp32(
+                    base_t,
+                    contributors_dare,
+                    drop_rate,
+                    density,
+                    scale,
+                    merge_seed,
+                    name,
+                    shape,
+                    self.torch_dtype,
+                )
+            contributors_della = [(partial(_load_stream_exp, i), w, i) for i, w in contrib_spec]
+            return _merge_della_fp32(
                 base_t,
-                contributors_dare,
-                drop_rate,
-                density,
+                contributors_della,
+                della_density,
+                della_epsilon,
                 scale,
                 merge_seed,
                 name,
@@ -2303,7 +2915,7 @@ class MoeExperts:
 
             if (
                 self.config["moe_method"] != "bts"
-                and self.config["shared_weights"] in ("task_arithmetic", "ties", "dare_ties")
+                and self.config["shared_weights"] in ("task_arithmetic", "ties", "dare_ties", "della")
                 and self._base_model_id is not None
             ):
                 print(f"mapping base model : {self._base_model_id}")
@@ -2342,6 +2954,10 @@ class MoeExperts:
                 self._plan = self._plan_bts(experts)
             else:
                 self._validate_router_layers_against_structure(router_layers)
+                if self.config.get("align_vocabularies", False):
+                    self._prepare_vocab_alignment(
+                        vocab_sizes=[get_text_vocab_size(c) for c in self.model_configs]
+                    )
                 if self.config["shared_weights"] == "activation":
                     self._collect_all_activation_energies()
                 self._plan = self._plan_btx(experts, router_layers, base_ckpt=base_ckpt)
@@ -2429,6 +3045,10 @@ class MoeExperts:
         self._routed_shapes = {}
         self._bts_ref_shapes = {}
         self._ref_embed_weights = {}
+        self._vocab_alignments = {}
+        self._base_vocab_alignment = None
+        self._vocab_align_ref_idx = 0
+        self._vocab_align_ref_rows = None
 
     def compose(self) -> None:
         """
@@ -2457,7 +3077,7 @@ class MoeExperts:
         base_class_info: Optional[Tuple[str, str]] = None
         if (
             moe_method != "bts"
-            and self.config["shared_weights"] in ("task_arithmetic", "ties", "dare_ties")
+            and self.config["shared_weights"] in ("task_arithmetic", "ties", "dare_ties", "della")
             and self._base_model_id is not None
         ):
             base_model = self._load_expert(self._base_model_id)
@@ -2465,6 +3085,9 @@ class MoeExperts:
             base_weights = {k: v.detach().cpu() for k, v in base_model.state_dict().items()}
             del base_model
             gc.collect()
+
+        if moe_method != "bts" and self.config.get("align_vocabularies", False):
+            self._prepare_vocab_alignment()
 
         names_per_expert = []
         for expert_idx, expert in enumerate(experts):
@@ -2655,6 +3278,9 @@ class MoeExperts:
         if moe_method != "bts":
             config["shared_weights"] = self.config.get("shared_weights", "average")
             config["router_init"] = self.config.get("router_init", "none")
+            config["routing_strategy"] = self.config.get("routing_strategy", "topk_softmax")
+        if self.config.get("align_vocabularies", False):
+            config["align_vocabularies"] = True
         router_bias_speed = float(self.config.get("router_bias_update_speed") or 0.0)
         if router_bias_speed > 0.0:
             config["router_bias_update_speed"] = router_bias_speed

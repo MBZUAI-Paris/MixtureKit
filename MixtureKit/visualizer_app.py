@@ -19,10 +19,12 @@ from MixtureKit.routing import (
     PALETTE,
     available_devices,
     default_device,
+    expert_names,
     load_model,
     trace_corpus,
     trace_routing,
 )
+from MixtureKit.steer import expert_steering
 
 DEFAULT_BATCH_CORPUS = (
     "code: def fibonacci(n: int) -> int: return n if n < 2 else fibonacci(n - 1) + fibonacci(n - 2)\n"
@@ -493,6 +495,75 @@ def _render_comparison(trace, model_id, compare_id, device, text, stretch_kwargs
     )
 
 
+def _render_steering_controls(model):
+    """
+    Renders live SteerMoE test-time expert steering sliders and disable multiselect.
+    Returns `(steering_bias, disabled_indices)` when steering is active, else `(None, None)`.
+    """
+    moe_method = getattr(getattr(model, "config", None), "moe_method", None)
+    if not hasattr(model, "set_expert_steering") or moe_method == "bts":
+        return None, None
+    names = expert_names(model.config)
+    if not names:
+        return None, None
+
+    steering_bias = {}
+    disabled_indices = []
+    with st.expander("Test-time expert steering (SteerMoE)"):
+        st.caption(
+            "Adjust per-expert router logit biases or mask experts out at test time "
+            "without modifying weights. Token routing colors and layer charts update live."
+        )
+        n_cols = min(4, len(names))
+        cols = st.columns(n_cols)
+        for idx, name in enumerate(names):
+            val = cols[idx % n_cols].slider(
+                name,
+                min_value=-5.0,
+                max_value=5.0,
+                value=0.0,
+                step=0.25,
+                key=f"steer_bias_{idx}",
+            )
+            if val != 0.0:
+                steering_bias[idx] = float(val)
+
+        if "steer_disabled_experts" in st.session_state:
+            valid_prev = [n for n in st.session_state["steer_disabled_experts"] if n in names]
+            if len(valid_prev) != len(st.session_state["steer_disabled_experts"]):
+                st.session_state["steer_disabled_experts"] = valid_prev
+
+        disabled_names = st.multiselect(
+            "Disable experts",
+            options=names,
+            default=[],
+            key="steer_disabled_experts",
+            help="Mask selected experts out of routing (-inf logits). At least 1 expert must remain active.",
+        )
+        if len(disabled_names) >= len(names):
+            st.warning(
+                "At least 1 expert must remain active; disable selection is ignored until one expert is left enabled."
+            )
+        elif disabled_names:
+            name_to_idx = {name: idx for idx, name in enumerate(names)}
+            disabled_indices = [name_to_idx[n] for n in disabled_names if n in name_to_idx]
+
+        if steering_bias or disabled_indices:
+            parts = []
+            if steering_bias:
+                parts.append(
+                    "biases: "
+                    + ", ".join(f"{names[i]} ({v:+.2f})" for i, v in steering_bias.items())
+                )
+            if disabled_indices:
+                parts.append(
+                    "disabled: " + ", ".join(names[i] for i in disabled_indices)
+                )
+            st.caption("Active steering — " + " · ".join(parts))
+
+    return (steering_bias or None), (disabled_indices or None)
+
+
 def main():
     st.set_page_config(page_title="MixtureKit routing", layout="wide")
     args = _arguments()
@@ -565,8 +636,18 @@ def main():
     if not text.strip():
         st.warning("Type some text to route.")
         return
+
+    steering_bias, disabled_indices = _render_steering_controls(model)
     try:
-        trace = trace_routing(model, tokenizer, text)
+        if steering_bias or disabled_indices:
+            with expert_steering(
+                model,
+                steering=steering_bias,
+                disabled_experts=disabled_indices,
+            ):
+                trace = trace_routing(model, tokenizer, text)
+        else:
+            trace = trace_routing(model, tokenizer, text)
     except Exception as error:
         st.error(f"Cannot trace routing: {error}")
         return

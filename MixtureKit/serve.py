@@ -308,6 +308,7 @@ _STATE: Dict[str, Any] = {{
     "model_dir": os.environ.get("MIXTUREKIT_MODEL_DIR", DEFAULT_MODEL_DIR),
     "model_kind": DEFAULT_MODEL_KIND,
     "trust_remote_code": DEFAULT_TRUST_REMOTE_CODE,
+    "gguf_file": os.environ.get("MIXTUREKIT_GGUF_FILE") or None,
     "device": os.environ.get("MIXTUREKIT_DEVICE") or None,
     "dtype": os.environ.get("MIXTUREKIT_DTYPE") or None,
 }}
@@ -374,15 +375,22 @@ def _load_model() -> None:
     device = _pick_device(_STATE["device"])
     dtype = _pick_dtype(device, _STATE["dtype"])
     trust_remote_code = bool(_STATE["trust_remote_code"])
+    gguf_file = _STATE["gguf_file"]
 
-    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
+    extra_kwargs: Dict[str, Any] = {{}}
+    if gguf_file:
+        extra_kwargs["gguf_file"] = gguf_file
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_dir, trust_remote_code=trust_remote_code, **extra_kwargs
+    )
     try:
         model = AutoModelForCausalLM.from_pretrained(
-            model_dir, trust_remote_code=trust_remote_code, dtype=dtype
+            model_dir, trust_remote_code=trust_remote_code, dtype=dtype, **extra_kwargs
         )
     except TypeError:
         model = AutoModelForCausalLM.from_pretrained(
-            model_dir, trust_remote_code=trust_remote_code, torch_dtype=dtype
+            model_dir, trust_remote_code=trust_remote_code, torch_dtype=dtype, **extra_kwargs
         )
     model = model.to(device).eval()
 
@@ -696,12 +704,19 @@ def main() -> None:
         choices=["bfloat16", "float16", "float32"],
         help="Model weights dtype",
     )
+    parser.add_argument(
+        "--gguf-file",
+        default=None,
+        help="Optional packed GGUF filename for Transformers 5.x native GGUF loading",
+    )
     args = parser.parse_args()
     _STATE["model_dir"] = args.model
     if args.device is not None:
         _STATE["device"] = args.device
     if args.dtype is not None:
         _STATE["dtype"] = args.dtype
+    if args.gguf_file is not None:
+        _STATE["gguf_file"] = args.gguf_file
     uvicorn.run(app, host=args.host, port=args.port)
 
 
@@ -835,15 +850,27 @@ def _render_readme(
     ])
 
     if gguf_plan is not None:
+        cal_file = gguf_plan.get("calibration_file", "calibration.txt")
         lines.extend([
-            f"### 4. Router-Safe GGUF (`{quant.upper()}`), Ollama & Apple Silicon MLX",
+            f"### 4. Router-Safe GGUF (`{quant.upper()}`), 2-Stage `llama-imatrix`, Ollama & MLX",
             "",
-            "MoE router gates are pinned to FP32 (`--tensor-type ffn_gate_inp=f32`) so "
+            "MoE router gates are ALWAYS pinned to FP32 (`--tensor-type ffn_gate_inp=f32`) so "
             "quantization never collapses expert routing:",
             "```bash",
+            "# Direct router-safe quantization:",
             "./convert_gguf.sh",
+            "",
+            "# Or 2-stage importance-matrix quantization (recommended for IQ4_NL / IQ4_XS / Q4_K_M):",
+            f"CALIBRATION_FILE={shlex.quote(cal_file)} ./convert_gguf.sh",
+            "",
+            "# Ollama:",
             gguf_plan["ollama_commands"][0],
             gguf_plan["ollama_commands"][1],
+            "```",
+            "",
+            "Transformers 5.x native packed GGUF loading:",
+            "```python",
+            gguf_plan["transformers_gguf_snippet"].rstrip("\n"),
             "```",
             "",
             "Apple Silicon (MLX):",
@@ -878,6 +905,7 @@ def generate_serving_bundle(
     quant: str = "Q4_K_M",
     port: int = 8000,
     tensor_parallel_size: int = 1,
+    calibration_file: str = "calibration.txt",
 ) -> Dict[str, Any]:
     """
     Generate a ready-to-run production serving directory tailored to `model_dir`.
@@ -932,7 +960,9 @@ def generate_serving_bundle(
 
     gguf_plan: Optional[Dict[str, Any]] = None
     if info["gguf_eligible"]:
-        gguf_plan = gguf_quantization_plan(model_dir, quant=quant)
+        gguf_plan = gguf_quantization_plan(
+            model_dir, quant=quant, calibration_file=calibration_file
+        )
         _write_text(
             os.path.join(output_dir, "convert_gguf.sh"),
             gguf_plan["script"],

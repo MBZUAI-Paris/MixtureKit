@@ -145,6 +145,25 @@ def get_text_hidden_size(config) -> Optional[int]:
     return None
 
 
+def get_text_vocab_size(config) -> Optional[int]:
+    """Returns the text model's positive integer `vocab_size` from a config object or dict."""
+    if config is None:
+        return None
+    if isinstance(config, dict):
+        text_cfg = config.get("text_config")
+        val = (
+            text_cfg.get("vocab_size")
+            if isinstance(text_cfg, dict)
+            else config.get("vocab_size")
+        )
+    else:
+        text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+        val = getattr(text_cfg, "vocab_size", None)
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return int(val)
+    return None
+
+
 def validate_traditional_mlp_tensor_shape(
     name: str,
     rel_path: str,
@@ -584,6 +603,7 @@ class ExpertCheckpoint:
         self.config.torch_dtype = torch_dtype
         self.intermediate_size = get_text_intermediate_size(self.config)
         self.hidden_size = get_text_hidden_size(self.config)
+        self.vocab_size = get_text_vocab_size(self.config)
         self.generation_config = self._generation_config(model_id, model)
         self.structure = inspect_model_structure(model)
 

@@ -39,11 +39,14 @@ VALID_SHARED_WEIGHTS = (
     "average",
     "base",
     "slerp",
+    "multi_slerp",
     "task_arithmetic",
     "ties",
     "dare_ties",
+    "della",
     "activation",
 )
+VALID_ROUTING_STRATEGIES = ("topk_softmax", "softmax_topk")
 _EXPORT_DISPLAY_NAMES = {
     "mixtral": "Mixtral",
     "qwen3_moe": "Qwen3-MoE",
@@ -144,6 +147,9 @@ def _export_eligibility(
 ) -> Tuple[str, Optional[str]]:
     """Determine native transformers MoE export eligibility without loading weights."""
     from .export import TARGETS
+
+    if config_dict.get("expert_compression") == "delta_svd":
+        return "none", "Delta-SVD compressed experts require MixtureKit runtime"
 
     if moe_method != "traditional":
         if moe_method == "btx":
@@ -372,6 +378,35 @@ def inspect_config(
             raise ValueError(
                 f"shared_weights='slerp' requires exactly 2 experts, got {num_experts}"
             )
+
+    from . import MoeExperts as _moe_mod
+
+    valid_routing_strategies = tuple(
+        dict.fromkeys(
+            (
+                *VALID_ROUTING_STRATEGIES,
+                *(
+                    getattr(_moe_mod, "VALID_ROUTING_STRATEGIES", None)
+                    or getattr(_moe_mod, "_VALID_ROUTING_STRATEGIES", ())
+                ),
+            )
+        )
+    )
+    routing_strategy = config.get("routing_strategy")
+    if routing_strategy is not None:
+        if not isinstance(routing_strategy, str) or routing_strategy not in valid_routing_strategies:
+            raise ValueError(
+                f"Invalid routing_strategy {routing_strategy!r}: must be one of {', '.join(valid_routing_strategies)}"
+            )
+
+    raw_align_vocabularies = config.get("align_vocabularies", False)
+    if raw_align_vocabularies is None:
+        raw_align_vocabularies = False
+    if not isinstance(raw_align_vocabularies, bool):
+        raise ValueError(
+            f"align_vocabularies must be a boolean, got {raw_align_vocabularies!r}"
+        )
+    align_vocabularies = raw_align_vocabularies
 
     raw_preserve_vision = config.get("preserve_vision", False)
     if raw_preserve_vision is None:
@@ -742,6 +777,8 @@ def inspect_config(
         "expert_capacity_factor": expert_capacity_factor,
         "router_bias_update_speed": router_bias_update_speed,
         "router_z_loss_coef": router_z_loss_coef,
+        "routing_strategy": routing_strategy,
+        "align_vocabularies": align_vocabularies,
         "multimodal": multimodal,
         "preserve_vision": preserve_vision,
         "use_batched_experts": use_batched_experts,
@@ -841,6 +878,31 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
     base_model_class = config.get("base_model_class")
     architectures = config.get("architectures") or []
 
+    expert_compression = config.get("expert_compression")
+    if expert_compression is None and isinstance(config.get("text_config"), dict):
+        expert_compression = config["text_config"].get("expert_compression")
+    raw_compression_rank = config.get("expert_compression_rank")
+    if raw_compression_rank is None and isinstance(config.get("text_config"), dict):
+        raw_compression_rank = config["text_config"].get("expert_compression_rank")
+    expert_compression_rank: Optional[int] = (
+        int(raw_compression_rank)
+        if isinstance(raw_compression_rank, int) and not isinstance(raw_compression_rank, bool)
+        else None
+    )
+    is_delta_svd = expert_compression == "delta_svd"
+
+    routing_strategy = config.get("routing_strategy")
+    if routing_strategy is None and isinstance(config.get("text_config"), dict):
+        routing_strategy = config["text_config"].get("routing_strategy")
+    if routing_strategy is None and build:
+        routing_strategy = build.get("routing_strategy")
+
+    align_vocabularies = bool(
+        config.get("align_vocabularies")
+        if "align_vocabularies" in config
+        else (build or {}).get("align_vocabularies", False)
+    )
+
     # Read safetensors headers only (zero tensor data loaded)
     weight_files = _safetensors_files(model_dir)
     disk_bytes = sum(os.path.getsize(path) for path in weight_files)
@@ -867,6 +929,17 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
                 dtypes_seen[dtype_label] = dtypes_seen.get(dtype_label, 0) + numel
                 if (
                     ".experts." in key
+                    or ".expert_deltas." in key
+                    or ".deltas." in key
+                    or (
+                        is_delta_svd
+                        and (
+                            ".delta_u" in key
+                            or ".delta_v" in key
+                            or ".lora_a" in key.lower()
+                            or ".lora_b" in key.lower()
+                        )
+                    )
                     or ".block_sparse_moe.input_linear" in key
                     or ".block_sparse_moe.output_linear" in key
                 ):
@@ -1000,6 +1073,8 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
         export_cfg["preserve_vision"] = True
     if expert_intermediate_sizes is not None:
         export_cfg["expert_intermediate_sizes"] = expert_intermediate_sizes
+    if expert_compression is not None:
+        export_cfg["expert_compression"] = expert_compression
     export_target, export_reason = _export_eligibility(moe_method, base_model_class, export_cfg)
 
     warnings_list: List[str] = []
@@ -1035,6 +1110,10 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
         "expert_capacity_factor": config.get("expert_capacity_factor"),
         "router_bias_update_speed": config.get("router_bias_update_speed"),
         "router_z_loss_coef": config.get("router_z_loss_coef"),
+        "routing_strategy": routing_strategy,
+        "align_vocabularies": align_vocabularies,
+        "expert_compression": expert_compression,
+        "expert_compression_rank": expert_compression_rank,
         "router_layers": config.get("router_layers") or [],
         "router_layers_index": config.get("router_layers_index") or [],
         "has_lora_adapters": has_lora_adapters,
@@ -1242,8 +1321,12 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
             )
         if report.get("router_z_loss_coef"):
             lines.append(f"  Router z-loss:     {report['router_z_loss_coef']}")
+        if report.get("routing_strategy"):
+            lines.append(f"  Routing strategy:  {report['routing_strategy']}")
         if report.get("shared_weights"):
             lines.append(f"  Shared weights:    {report['shared_weights']}")
+        if report.get("align_vocabularies"):
+            lines.append("  Align vocabularies: enabled")
         if report.get("router_init"):
             lines.append(f"  Router init:       {report['router_init']}")
         if report.get("has_shared_expert"):
@@ -1325,10 +1408,20 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
                 )
             if report.get("router_z_loss_coef"):
                 lines.append(f"  Router z-loss:     {report['router_z_loss_coef']}")
+            if report.get("routing_strategy"):
+                lines.append(f"  Routing strategy:  {report['routing_strategy']}")
             if report.get("router_init"):
                 lines.append(f"  Router init:       {report['router_init']}")
             if report.get("shared_weights"):
                 lines.append(f"  Shared weights:    {report['shared_weights']}")
+            if report.get("align_vocabularies"):
+                lines.append("  Align vocabularies: enabled")
+            if report.get("expert_compression"):
+                comp_label = str(report["expert_compression"])
+                comp_rank = report.get("expert_compression_rank")
+                if comp_rank is not None:
+                    comp_label += f" (rank={comp_rank})"
+                lines.append(f"  Compression:       {comp_label}")
             if report.get("has_shared_expert"):
                 lines.append("  Shared expert:     enabled")
             if report.get("preserve_vision"):

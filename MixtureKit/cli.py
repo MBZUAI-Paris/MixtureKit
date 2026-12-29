@@ -8,8 +8,11 @@ The `mixturekit` command.
     mixturekit train config_training.yaml
     mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--output DIR]
     mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE] [--dry-run]
-    mixturekit merge-experts MODEL [--output DIR] [--pairs A,B ...] [--prompts FILE] [--num-merges 1] [--method average|slerp] [--device DEV] [--dry-run] [--json]
-    mixturekit audit-quant MODEL (--text TEXT | --prompts FILE) [--bits 4] [--group-size 64] [--device DEV] [--json]
+    mixturekit merge-experts MODEL [--output DIR] [--pairs A,B ...] [--prompts FILE] [--num-merges 1] [--method average|slerp|subspace_svd] [--device DEV] [--dry-run] [--json]
+    mixturekit audit-quant MODEL (--text TEXT | --prompts FILE) [--bits 4] [--group-size 64] [--format int|mxfp4] [--device DEV] [--json]
+    mixturekit steer MODEL --pos FILE --neg FILE [--top-n 5] [--device DEV] [--json]
+    mixturekit compress MODEL OUTPUT [--rank 16] [--base-strategy mean|expert_0] [--json]
+    mixturekit expand MODEL OUTPUT [--add-experts 1] [--source EXPERT ...] [--prompts FILE] [--noise-std 1e-4] [--seed 42] [--device DEV] [--json]
     mixturekit visualize MODEL [--compare OTHER] [--text "..." | --prompts-file FILE] [--html routing.html --json out.json --csv out.csv]
     mixturekit card MODEL [--repo-id ORG/NAME]
     mixturekit push MODEL ORG/NAME [--private]
@@ -1606,6 +1609,14 @@ def _audit_quant(args: argparse.Namespace) -> int:
                 if key is not None:
                     kwargs[key] = value
 
+            fmt_key = _pick_param(params, ("quant_format", "format"), "quant_format")
+            if fmt_key is not None:
+                kwargs[fmt_key] = args.format
+            elif args.format != "int":
+                raise ValueError(
+                    f"This version of audit_quantization does not support --format {args.format}"
+                )
+
             result = audit_quantization(*call_args, **kwargs)
     except (ValueError, FileNotFoundError, OSError) as error:
         sys.exit(str(error))
@@ -1620,6 +1631,381 @@ def _audit_quant(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2, default=str))
     else:
         print(_format_quant_audit_markdown(result))
+    return 0
+
+
+def _json_safe(obj: Any) -> Any:
+    """Recursively normalize objects (e.g. tuple dict keys, tensors) for JSON serialization."""
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, tuple):
+                key_str = ":".join(str(part) for part in k)
+            elif isinstance(k, (str, int, float, bool)) or k is None:
+                key_str = k
+            else:
+                key_str = str(k)
+            out[key_str] = _json_safe(v)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(item) for item in obj]
+    if hasattr(obj, "tolist") and callable(obj.tolist):
+        try:
+            return obj.tolist()
+        except Exception:
+            pass
+    return obj
+
+
+def _format_steer_entry(entry: Any) -> str:
+    if isinstance(entry, dict):
+        layer = entry.get("layer", entry.get("layer_index", entry.get("layer_idx", entry.get("layer_name"))))
+        exp = entry.get("expert_name", entry.get("expert", entry.get("expert_index", entry.get("expert_idx"))))
+        score = entry.get(
+            "delta",
+            entry.get("score", entry.get("diff", entry.get("activation_delta"))),
+        )
+        z_score = entry.get("z_score")
+        pos_v = entry.get(
+            "positive_mean",
+            entry.get("pos_load", entry.get("pos_prob", entry.get("pos_mean"))),
+        )
+        neg_v = entry.get(
+            "negative_mean",
+            entry.get("neg_load", entry.get("neg_prob", entry.get("neg_mean"))),
+        )
+        parts = []
+        if layer is not None:
+            parts.append(f"layer={layer}")
+        if exp is not None:
+            parts.append(f"expert={exp}")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            parts.append(f"delta={score:+.4f}")
+        elif score is not None:
+            parts.append(f"delta={score}")
+        if isinstance(z_score, (int, float)) and not isinstance(z_score, bool):
+            parts.append(f"z={z_score:+.2f}")
+        if (
+            isinstance(pos_v, (int, float))
+            and not isinstance(pos_v, bool)
+            and isinstance(neg_v, (int, float))
+            and not isinstance(neg_v, bool)
+        ):
+            parts.append(f"(pos={pos_v:.3f}, neg={neg_v:.3f})")
+        return "  ".join(parts)
+    if isinstance(entry, (list, tuple)):
+        return ", ".join(str(x) for x in entry)
+    return str(entry)
+
+
+def _print_steer_summary(result: Any, top_n: int) -> None:
+    if not isinstance(result, dict):
+        print(f"behavioral experts: {result}")
+        return
+
+    header_parts = ["Behavioral expert discovery"]
+    n_pos = result.get("num_positive", result.get("num_pos_prompts", result.get("num_positive_prompts")))
+    n_neg = result.get("num_negative", result.get("num_neg_prompts", result.get("num_negative_prompts")))
+    if n_pos is not None and n_neg is not None:
+        header_parts.append(f"{n_pos} pos / {n_neg} neg prompts")
+    n_layers = result.get("num_layers")
+    if n_layers is not None:
+        header_parts.append(f"{n_layers} layers")
+    method = result.get("moe_method") or result.get("method")
+    if method:
+        header_parts.append(str(method).upper())
+    print(" · ".join(header_parts))
+
+    top_pos = result.get("top_positive_experts")
+    top_neg = result.get("top_negative_experts")
+    if isinstance(top_pos, list) and top_pos:
+        print(f"  Top {min(len(top_pos), top_n)} positive behavioral experts:")
+        for idx, entry in enumerate(top_pos[:top_n], start=1):
+            print(f"    {idx}. {_format_steer_entry(entry)}")
+    if isinstance(top_neg, list) and top_neg:
+        print(f"  Top {min(len(top_neg), top_n)} negative behavioral experts:")
+        for idx, entry in enumerate(top_neg[:top_n], start=1):
+            print(f"    {idx}. {_format_steer_entry(entry)}")
+
+    if not top_pos and not top_neg:
+        top_experts = (
+            result.get("top_experts")
+            or result.get("behavioral_experts")
+            or result.get("ranked_experts")
+        )
+        if isinstance(top_experts, list) and top_experts:
+            print(f"  Top {min(len(top_experts), top_n)} behavioral experts:")
+            for idx, entry in enumerate(top_experts[:top_n], start=1):
+                print(f"    {idx}. {_format_steer_entry(entry)}")
+
+    experts_list = result.get("experts") if isinstance(result.get("experts"), list) else []
+    steering = (
+        result.get("suggested_steering")
+        or result.get("steering_vector")
+        or result.get("steering_spec")
+        or result.get("recommended_steering")
+        or result.get("steering")
+    )
+    if steering is not None:
+        print("  Suggested steering vector:")
+        if isinstance(steering, dict):
+            if not steering:
+                print("    (empty)")
+            else:
+                for k, v in steering.items():
+                    label = str(k)
+                    if isinstance(k, int) and 0 <= k < len(experts_list):
+                        label = f"expert {k} ({experts_list[k]})"
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        print(f"    {label}: {v:+.4f}")
+                    else:
+                        print(f"    {label}: {v}")
+        elif isinstance(steering, list):
+            for item in steering:
+                print(f"    {item}")
+        else:
+            print(f"    {steering}")
+
+
+def _steer(args: argparse.Namespace) -> int:
+    if args.top_n <= 0:
+        sys.exit(f"--top-n must be a positive integer, got {args.top_n}")
+
+    pos_prompts = _load_prompts_file(args.pos)
+    neg_prompts = _load_prompts_file(args.neg)
+
+    try:
+        with _json_stdout_guard(args.json):
+            from .routing import load_model
+            from .steer import discover_behavioral_experts
+
+            params = py_inspect.signature(discover_behavioral_experts).parameters
+            kwargs: Dict[str, Any] = {}
+            top_key = _pick_param(params, ("top_n", "top_k", "n"), "top_n")
+            if top_key is not None:
+                kwargs[top_key] = args.top_n
+
+            model, tokenizer = load_model(args.model, device=args.device)
+            try:
+                result = discover_behavioral_experts(
+                    model, tokenizer, pos_prompts, neg_prompts, **kwargs
+                )
+            finally:
+                del model, tokenizer
+                _free_loaded_model()
+    except (ValueError, TypeError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = result if isinstance(result, dict) else {"result": result}
+        print(json.dumps(_json_safe(payload), indent=2, default=str))
+    else:
+        _print_steer_summary(result, top_n=args.top_n)
+    return 0
+
+
+def _print_compress_summary(result: Any, output_dir: str) -> None:
+    if not isinstance(result, dict):
+        print(f"compressed model: {result}")
+        return
+
+    dest = result.get("output_dir") or result.get("path") or output_dir
+    print(f"compressed model (delta_svd): {dest}")
+
+    rank = result.get("rank", result.get("expert_compression_rank"))
+    base_strategy = result.get("base_strategy", result.get("strategy"))
+    cfg_parts = []
+    if rank is not None:
+        cfg_parts.append(f"rank={rank}")
+    if base_strategy:
+        cfg_parts.append(f"base_strategy={base_strategy}")
+    if cfg_parts:
+        print(f"  configuration: {' · '.join(cfg_parts)}")
+
+    ratio = result.get(
+        "compression_ratio",
+        result.get("expert_compression_ratio", result.get("overall_compression_ratio")),
+    )
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+        print(f"  compression ratio: {ratio:.2f}x")
+    elif ratio is not None:
+        print(f"  compression ratio: {ratio}")
+
+    p_before = result.get(
+        "original_expert_params",
+        result.get("expert_params_before", result.get("parameters_before", result.get("original_params"))),
+    )
+    p_after = result.get(
+        "compressed_expert_params",
+        result.get("expert_params_after", result.get("parameters_after", result.get("compressed_params"))),
+    )
+    if isinstance(p_before, (int, float)) and isinstance(p_after, (int, float)):
+        print(f"  parameters: {int(p_before):,} -> {int(p_after):,}")
+
+    b_before = result.get("original_expert_bytes")
+    b_after = result.get("compressed_expert_bytes")
+    if isinstance(b_before, (int, float)) and isinstance(b_after, (int, float)):
+        print(f"  expert bytes: {int(b_before):,} -> {int(b_after):,}")
+
+    rec_err = result.get(
+        "mean_relative_error",
+        result.get(
+            "reconstruction_error",
+            result.get("mean_reconstruction_error", result.get("relative_error")),
+        ),
+    )
+    max_err = result.get("max_relative_error", result.get("max_reconstruction_error"))
+    if isinstance(rec_err, (int, float)) and not isinstance(rec_err, bool):
+        err_line = f"  reconstruction error: {rec_err:.6f}"
+        if isinstance(max_err, (int, float)) and not isinstance(max_err, bool):
+            err_line += f" (max: {max_err:.6f})"
+        print(err_line)
+    elif rec_err is not None:
+        print(f"  reconstruction error: {rec_err}")
+
+
+def _compress(args: argparse.Namespace) -> int:
+    if args.rank <= 0:
+        sys.exit(f"--rank must be a positive integer, got {args.rank}")
+
+    try:
+        with _json_stdout_guard(args.json):
+            from .compress import compress_experts_svd
+
+            params = py_inspect.signature(compress_experts_svd).parameters
+            kwargs: Dict[str, Any] = {}
+            for candidates, default_name, value in (
+                (("rank", "svd_rank"), "rank", args.rank),
+                (("base_strategy", "strategy"), "base_strategy", args.base_strategy),
+            ):
+                key = _pick_param(params, candidates, default_name)
+                if key is not None:
+                    kwargs[key] = value
+
+            result = compress_experts_svd(args.model, args.output, **kwargs)
+    except (ValueError, TypeError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = (
+            result
+            if isinstance(result, dict)
+            else {
+                "output_dir": str(result),
+                "rank": args.rank,
+                "base_strategy": args.base_strategy,
+            }
+        )
+        print(json.dumps(_json_safe(payload), indent=2, default=str))
+    else:
+        _print_compress_summary(result, output_dir=args.output)
+    return 0
+
+
+def _print_expand_summary(result: Any, output_dir: str) -> None:
+    if not isinstance(result, dict):
+        print(f"expanded model: {result}")
+        return
+
+    dest = result.get("output_dir") or result.get("path") or output_dir
+    print(f"expanded model: {dest}")
+
+    before = result.get("old_num_experts", result.get("num_experts_before"))
+    after = result.get("new_num_experts", result.get("num_experts_after"))
+    if before is not None and after is not None:
+        top_k = result.get("num_experts_per_tok")
+        top_k_note = f" (top-{top_k})" if top_k is not None else ""
+        print(f"  experts: {before} -> {after}{top_k_note}")
+
+    added = result.get("added_experts") or result.get("cloned_experts") or result.get("new_experts")
+    sources = result.get("source_experts")
+    if isinstance(added, list) and added:
+        formatted = []
+        for idx, item in enumerate(added):
+            if isinstance(item, dict):
+                name = item.get("name", item.get("expert_name", item.get("new_name")))
+                src = item.get("source", item.get("source_expert", item.get("from")))
+                if name is not None and src is not None:
+                    formatted.append(f"{name} (from {src})")
+                else:
+                    formatted.append(str(item))
+            elif isinstance(sources, list) and len(sources) == len(added):
+                formatted.append(f"{item} (from {sources[idx]})")
+            else:
+                formatted.append(str(item))
+        print(f"  added experts: {', '.join(formatted)}")
+    elif isinstance(sources, list) and sources:
+        print(f"  source experts: {', '.join(str(s) for s in sources)}")
+
+    noise_std = result.get("noise_std")
+    seed = result.get("seed")
+    if noise_std is not None or seed is not None:
+        parts = []
+        if noise_std is not None:
+            parts.append(f"noise_std={noise_std}")
+        if seed is not None:
+            parts.append(f"seed={seed}")
+        print(f"  perturbation: {' · '.join(parts)}")
+
+    p_before = result.get("parameters_before", result.get("params_before"))
+    p_after = result.get("parameters_after", result.get("params_after"))
+    if isinstance(p_before, (int, float)) and isinstance(p_after, (int, float)):
+        print(f"  parameters: {int(p_before):,} -> {int(p_after):,}")
+
+    b_before = result.get("original_expert_bytes")
+    b_after = result.get("compressed_expert_bytes")
+    if isinstance(b_before, (int, float)) and isinstance(b_after, (int, float)):
+        print(f"  expert bytes: {int(b_before):,} -> {int(b_after):,}")
+
+
+def _expand(args: argparse.Namespace) -> int:
+    source_experts: Optional[List[Any]] = None
+    if args.source:
+        source_experts = [int(item) if item.isdigit() else item for item in args.source]
+
+    add_experts = (
+        args.add_experts
+        if args.add_experts is not None
+        else (len(source_experts) if source_experts else 1)
+    )
+    if add_experts <= 0:
+        sys.exit(f"--add-experts must be a positive integer, got {add_experts}")
+    if args.noise_std < 0:
+        sys.exit(f"--noise-std must be non-negative, got {args.noise_std}")
+
+    prompts = _load_prompts_file(args.prompts) if args.prompts else None
+
+    try:
+        with _json_stdout_guard(args.json):
+            from .expand import expand_experts
+
+            params = py_inspect.signature(expand_experts).parameters
+            kwargs: Dict[str, Any] = {}
+            for candidates, default_name, value in (
+                (
+                    ("add_experts", "num_new_experts", "num_add", "n_add", "num_experts_to_add"),
+                    "add_experts",
+                    add_experts,
+                ),
+                (("source_experts", "sources", "source"), "source_experts", source_experts),
+                (("prompts",), "prompts", prompts),
+                (("noise_std", "perturbation_std"), "noise_std", args.noise_std),
+                (("seed",), "seed", args.seed),
+                (("device",), "device", args.device),
+            ):
+                key = _pick_param(params, candidates, default_name)
+                if key is not None:
+                    kwargs[key] = value
+
+            result = expand_experts(args.model, args.output, **kwargs)
+    except (ValueError, TypeError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = result if isinstance(result, dict) else {"output_dir": str(result)}
+        print(json.dumps(_json_safe(payload), indent=2, default=str))
+    else:
+        _print_expand_summary(result, output_dir=args.output)
     return 0
 
 
@@ -1740,7 +2126,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     merge_experts.add_argument(
         "--method",
-        choices=("average", "slerp"),
+        choices=("average", "slerp", "subspace_svd"),
         default="average",
         help="weight merging method for expert pairs (default: average)",
     )
@@ -1780,11 +2166,110 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=64,
         help="quantization group size (default: 64)",
     )
+    audit_quant.add_argument(
+        "--format",
+        choices=("int", "mxfp4"),
+        default="int",
+        help="quantization format to simulate: symmetric integer or OCP MXFP4 (default: int)",
+    )
     audit_quant.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
     audit_quant.add_argument(
         "--json", action="store_true", help="print quantization audit report as JSON"
     )
     audit_quant.set_defaults(handler=_audit_quant)
+
+    steer = commands.add_parser(
+        "steer",
+        help="discover behavior-associated MoE experts and suggest router steering vectors",
+    )
+    steer.add_argument("model", help="a local directory or Hub id of a MixtureKit MoE model")
+    steer.add_argument(
+        "--pos",
+        required=True,
+        metavar="FILE",
+        help="text, JSON, or YAML file of positive-behavior prompts",
+    )
+    steer.add_argument(
+        "--neg",
+        required=True,
+        metavar="FILE",
+        help="text, JSON, or YAML file of negative/baseline prompts",
+    )
+    steer.add_argument(
+        "--top-n",
+        type=int,
+        default=5,
+        help="number of top behavioral experts to display (default: 5)",
+    )
+    steer.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    steer.add_argument(
+        "--json", action="store_true", help="print behavioral expert discovery report as JSON"
+    )
+    steer.set_defaults(handler=_steer)
+
+    compress = commands.add_parser(
+        "compress",
+        help="compress MoE expert weights via Delta-SVD (shared base + low-rank per-expert deltas)",
+    )
+    compress.add_argument("model", help="the directory of the merged model")
+    compress.add_argument("output", help="output directory for the Delta-SVD compressed checkpoint")
+    compress.add_argument(
+        "--rank",
+        type=int,
+        default=16,
+        help="low-rank SVD delta rank per expert projection (default: 16)",
+    )
+    compress.add_argument(
+        "--base-strategy",
+        choices=("mean", "expert_0"),
+        default="mean",
+        help="shared base weight strategy before delta SVD (default: mean)",
+    )
+    compress.add_argument(
+        "--json", action="store_true", help="print compression summary as JSON"
+    )
+    compress.set_defaults(handler=_compress)
+
+    expand = commands.add_parser(
+        "expand",
+        help="expand an MoE checkpoint by cloning/splitting experts with symmetry-breaking noise",
+    )
+    expand.add_argument("model", help="the directory of the merged model")
+    expand.add_argument("output", help="output directory for the expanded checkpoint")
+    expand.add_argument(
+        "--add-experts",
+        type=int,
+        default=None,
+        help="number of new experts to add via expert splitting (default: 1)",
+    )
+    expand.add_argument(
+        "--source",
+        action="extend",
+        nargs="+",
+        metavar="EXPERT",
+        help="source expert index or name to clone/split (repeatable)",
+    )
+    expand.add_argument(
+        "--prompts",
+        help="text, JSON, or YAML file of prompts used to auto-select source experts by load",
+    )
+    expand.add_argument(
+        "--noise-std",
+        type=float,
+        default=1e-4,
+        help="Gaussian symmetry-breaking noise std added to cloned experts (default: 1e-4)",
+    )
+    expand.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="random seed for symmetry-breaking noise (default: 42)",
+    )
+    expand.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    expand.add_argument(
+        "--json", action="store_true", help="print expansion summary as JSON"
+    )
+    expand.set_defaults(handler=_expand)
 
     visualize = commands.add_parser(
         "visualize", help="see which experts every token is routed to"

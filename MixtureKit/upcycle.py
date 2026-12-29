@@ -39,6 +39,7 @@ from transformers import (
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING
 
 from .MoeExperts import (
+    _VALID_ROUTING_STRATEGIES,
     _add_legacy_rope_fields,
     _is_number,
     _make_random_gate,
@@ -417,6 +418,7 @@ def upcycle_dense_to_moe(
     shared_expert_splits: int = 0,
     router_init: str = "random",
     router_seed: int = 42,
+    routing_strategy: str = "topk_softmax",
     alpha: float = 0.01,
     router_z_loss_coef: float = 0.0,
     router_bias_update_speed: float = 0.0,
@@ -454,6 +456,8 @@ def upcycle_dense_to_moe(
         (zeros), or ``"random"`` (seeded normal with ``initializer_range``).
     router_seed: int, default=42
         Random seed used when ``router_init="random"``.
+    routing_strategy: str, default="topk_softmax"
+        Router gating normalization order: ``"topk_softmax"`` or ``"softmax_topk"``.
     alpha: float, default=0.01
         Switch load-balancing auxiliary loss coefficient.
     router_z_loss_coef: float, default=0.0
@@ -517,6 +521,12 @@ def upcycle_dense_to_moe(
 
     if isinstance(router_seed, bool) or not isinstance(router_seed, int):
         raise ValueError(f"router_seed must be an integer, got {router_seed!r}")
+
+    if routing_strategy not in _VALID_ROUTING_STRATEGIES:
+        raise ValueError(
+            f"Invalid routing_strategy {routing_strategy!r}: "
+            f"must be one of {', '.join(_VALID_ROUTING_STRATEGIES)}"
+        )
 
     if not _is_number(alpha) or alpha < 0:
         raise ValueError(f"alpha must be a non-negative finite number, got {alpha!r}")
@@ -913,6 +923,7 @@ def upcycle_dense_to_moe(
                 "router_z_loss_coef": float(router_z_loss_coef),
                 "router_bias_update_speed": bias_speed,
                 "router_init": router_init,
+                "routing_strategy": routing_strategy,
                 "router_layers": ["mlp"],
                 "router_layers_index": list(range(n_blocks)),
                 "upcycle_source_model_id": model_id,
@@ -996,6 +1007,7 @@ def upcycle_dense_to_moe(
         "intermediate_size": sub_i,
         "router_init": router_init,
         "router_seed": router_seed,
+        "routing_strategy": routing_strategy,
         "alpha": float(alpha),
         "router_z_loss_coef": float(router_z_loss_coef),
         "router_bias_update_speed": bias_speed,
