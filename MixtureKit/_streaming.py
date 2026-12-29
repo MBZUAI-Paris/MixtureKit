@@ -107,6 +107,232 @@ def _has_quantization_config(config):
     return False
 
 
+def get_text_intermediate_size(config) -> Optional[int]:
+    """Returns the text model's positive integer `intermediate_size` from a config object or dict."""
+    if config is None:
+        return None
+    if isinstance(config, dict):
+        text_cfg = config.get("text_config")
+        val = (
+            text_cfg.get("intermediate_size")
+            if isinstance(text_cfg, dict)
+            else config.get("intermediate_size")
+        )
+    else:
+        text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+        val = getattr(text_cfg, "intermediate_size", None)
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return int(val)
+    return None
+
+
+def get_text_hidden_size(config) -> Optional[int]:
+    """Returns the text model's positive integer `hidden_size` from a config object or dict."""
+    if config is None:
+        return None
+    if isinstance(config, dict):
+        text_cfg = config.get("text_config")
+        val = (
+            text_cfg.get("hidden_size")
+            if isinstance(text_cfg, dict)
+            else config.get("hidden_size")
+        )
+    else:
+        text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+        val = getattr(text_cfg, "hidden_size", None)
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return int(val)
+    return None
+
+
+def validate_traditional_mlp_tensor_shape(
+    name: str,
+    rel_path: str,
+    shape: tuple,
+    ref_shape: tuple,
+    expert_idx: int,
+    ref_expert_idx: int,
+    expert_intermediate_size: Optional[int],
+    ref_intermediate_size: Optional[int],
+    expert_hidden_size: Optional[int] = None,
+    ref_hidden_size: Optional[int] = None,
+) -> None:
+    """
+    Validates a routed Traditional MoE MLP tensor shape across experts.
+    Allows heterogeneous `intermediate_size` across experts for `mlp.gate_proj`,
+    `mlp.up_proj`, `mlp.down_proj`, and `mlp.gate_up_proj` weights and biases when
+    `hidden_size` matches across all experts and each expert's intermediate dimension
+    matches its own text config's `intermediate_size`.
+    """
+    if (
+        expert_hidden_size is not None
+        and ref_hidden_size is not None
+        and expert_hidden_size != ref_hidden_size
+    ):
+        raise ValueError(
+            f"Cannot route '{name}': expert {expert_idx} has hidden_size={expert_hidden_size} "
+            f"while expert {ref_expert_idx} has hidden_size={ref_hidden_size}."
+        )
+
+    mlp_rel = rel_path[len("mlp.") :] if rel_path.startswith("mlp.") else rel_path
+
+    if mlp_rel in ("gate_proj.weight", "up_proj.weight"):
+        if len(shape) != 2 or len(ref_shape) != 2:
+            raise ValueError(
+                f"Cannot route '{name}': expected 2D weight, got expert {expert_idx} shape "
+                f"{shape} and expert {ref_expert_idx} shape {ref_shape}."
+            )
+        if shape[1] != ref_shape[1] or (
+            expert_hidden_size is not None and shape[1] != expert_hidden_size
+        ):
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has hidden dimension {shape[1]} "
+                f"(shape {shape}) while expert {ref_expert_idx} has {ref_shape[1]} "
+                f"(shape {ref_shape})."
+            )
+        if expert_intermediate_size is not None and ref_intermediate_size is not None:
+            if shape[0] != expert_intermediate_size or ref_shape[0] != ref_intermediate_size:
+                raise ValueError(
+                    f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                    f"(expected intermediate_size={expert_intermediate_size}) while expert "
+                    f"{ref_expert_idx} has shape {ref_shape} "
+                    f"(expected intermediate_size={ref_intermediate_size})."
+                )
+            return
+        if shape != ref_shape:
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                f"while expert {ref_expert_idx} has {ref_shape}."
+            )
+        return
+
+    if mlp_rel in ("gate_proj.bias", "up_proj.bias"):
+        if len(shape) != 1 or len(ref_shape) != 1:
+            raise ValueError(
+                f"Cannot route '{name}': expected 1D bias, got expert {expert_idx} shape "
+                f"{shape} and expert {ref_expert_idx} shape {ref_shape}."
+            )
+        if expert_intermediate_size is not None and ref_intermediate_size is not None:
+            if shape[0] != expert_intermediate_size or ref_shape[0] != ref_intermediate_size:
+                raise ValueError(
+                    f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                    f"(expected intermediate_size={expert_intermediate_size}) while expert "
+                    f"{ref_expert_idx} has shape {ref_shape} "
+                    f"(expected intermediate_size={ref_intermediate_size})."
+                )
+            return
+        if shape != ref_shape:
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                f"while expert {ref_expert_idx} has {ref_shape}."
+            )
+        return
+
+    if mlp_rel == "down_proj.weight":
+        if len(shape) != 2 or len(ref_shape) != 2:
+            raise ValueError(
+                f"Cannot route '{name}': expected 2D weight, got expert {expert_idx} shape "
+                f"{shape} and expert {ref_expert_idx} shape {ref_shape}."
+            )
+        if shape[0] != ref_shape[0] or (
+            expert_hidden_size is not None and shape[0] != expert_hidden_size
+        ):
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has hidden dimension {shape[0]} "
+                f"(shape {shape}) while expert {ref_expert_idx} has {ref_shape[0]} "
+                f"(shape {ref_shape})."
+            )
+        if expert_intermediate_size is not None and ref_intermediate_size is not None:
+            if shape[1] != expert_intermediate_size or ref_shape[1] != ref_intermediate_size:
+                raise ValueError(
+                    f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                    f"(expected intermediate_size={expert_intermediate_size}) while expert "
+                    f"{ref_expert_idx} has shape {ref_shape} "
+                    f"(expected intermediate_size={ref_intermediate_size})."
+                )
+            return
+        if shape != ref_shape:
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                f"while expert {ref_expert_idx} has {ref_shape}."
+            )
+        return
+
+    if mlp_rel == "down_proj.bias":
+        if shape != ref_shape or (
+            expert_hidden_size is not None and (len(shape) != 1 or shape[0] != expert_hidden_size)
+        ):
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                f"while expert {ref_expert_idx} has {ref_shape}."
+            )
+        return
+
+    if mlp_rel == "gate_up_proj.weight":
+        if len(shape) != 2 or len(ref_shape) != 2:
+            raise ValueError(
+                f"Cannot route '{name}': expected 2D weight, got expert {expert_idx} shape "
+                f"{shape} and expert {ref_expert_idx} shape {ref_shape}."
+            )
+        if shape[1] != ref_shape[1] or (
+            expert_hidden_size is not None and shape[1] != expert_hidden_size
+        ):
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has hidden dimension {shape[1]} "
+                f"(shape {shape}) while expert {ref_expert_idx} has {ref_shape[1]} "
+                f"(shape {ref_shape})."
+            )
+        if expert_intermediate_size is not None and ref_intermediate_size is not None:
+            if (
+                shape[0] != 2 * expert_intermediate_size
+                or ref_shape[0] != 2 * ref_intermediate_size
+            ):
+                raise ValueError(
+                    f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                    f"(expected 2 * intermediate_size={2 * expert_intermediate_size}) while expert "
+                    f"{ref_expert_idx} has shape {ref_shape} "
+                    f"(expected 2 * intermediate_size={2 * ref_intermediate_size})."
+                )
+            return
+        if shape != ref_shape:
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                f"while expert {ref_expert_idx} has {ref_shape}."
+            )
+        return
+
+    if mlp_rel == "gate_up_proj.bias":
+        if len(shape) != 1 or len(ref_shape) != 1:
+            raise ValueError(
+                f"Cannot route '{name}': expected 1D bias, got expert {expert_idx} shape "
+                f"{shape} and expert {ref_expert_idx} shape {ref_shape}."
+            )
+        if expert_intermediate_size is not None and ref_intermediate_size is not None:
+            if (
+                shape[0] != 2 * expert_intermediate_size
+                or ref_shape[0] != 2 * ref_intermediate_size
+            ):
+                raise ValueError(
+                    f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                    f"(expected 2 * intermediate_size={2 * expert_intermediate_size}) while expert "
+                    f"{ref_expert_idx} has shape {ref_shape} "
+                    f"(expected 2 * intermediate_size={2 * ref_intermediate_size})."
+                )
+            return
+        if shape != ref_shape:
+            raise ValueError(
+                f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                f"while expert {ref_expert_idx} has {ref_shape}."
+            )
+        return
+
+    if shape != ref_shape:
+        raise ValueError(
+            f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+            f"while expert {ref_expert_idx} has {ref_shape}."
+        )
+
+
 def _find_layers_on(module):
     """Returns the transformer block ModuleList (`layers`, `h`, or `blocks`) directly on `module`."""
     if module is None:
@@ -266,6 +492,7 @@ def inspect_model_structure(model):
         "block_submodules": block_submodules,
         "block_mlps": block_mlps,
         "vocab_params": vocab_params,
+        "intermediate_size": get_text_intermediate_size(getattr(model, "config", None)),
     }
 
 
@@ -355,6 +582,8 @@ class ExpertCheckpoint:
         self.tied_keys = list(tied) if ties_embeddings else []
         self.config = model.config
         self.config.torch_dtype = torch_dtype
+        self.intermediate_size = get_text_intermediate_size(self.config)
+        self.hidden_size = get_text_hidden_size(self.config)
         self.generation_config = self._generation_config(model_id, model)
         self.structure = inspect_model_structure(model)
 

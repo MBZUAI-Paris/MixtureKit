@@ -106,6 +106,7 @@ _MERGE_KEYS = {
     "mixturekit_trained", "mixturekit_legacy_rope", "router_z_loss_coef", "router_init",
     "router_bias_update_speed", "use_router_bias", "router_top_p", "expert_capacity_factor",
     "has_shared_expert", "shared_expert", "shared_weights", "norm_topk_prob",
+    "expert_intermediate_sizes",
     "upcycle_source_model_id", "upcycle_split_strategy", "upcycle_source_intermediate_size",
     "upcycle_shared_expert_splits", "_attn_implementation_autoset",
     "model_type", "transformers_version", "_name_or_path",
@@ -150,6 +151,15 @@ def _check_export_eligibility(
             f"Only traditional MoE models have a native transformers equivalent, not "
             f"{config.get('moe_method')!r}: BTX routes each projection on its own and BTS "
             "runs every expert"
+        )
+    expert_widths = config.get("expert_intermediate_sizes")
+    if expert_widths is None and isinstance(config.get("text_config"), dict):
+        expert_widths = config["text_config"].get("expert_intermediate_sizes")
+    if isinstance(expert_widths, (list, tuple)) and len(set(expert_widths)) > 1:
+        raise ValueError(
+            f"Heterogeneous expert widths (expert_intermediate_sizes={list(expert_widths)}) "
+            "have no native HF MoE format: Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE, and "
+            "OLMoE require uniform expert intermediate_size."
         )
     if target is None:
         if base not in TARGETS:

@@ -8,6 +8,8 @@ The `mixturekit` command.
     mixturekit train config_training.yaml
     mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--output DIR]
     mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE] [--dry-run]
+    mixturekit merge-experts MODEL [--output DIR] [--pairs A,B ...] [--prompts FILE] [--num-merges 1] [--method average|slerp] [--device DEV] [--dry-run] [--json]
+    mixturekit audit-quant MODEL (--text TEXT | --prompts FILE) [--bits 4] [--group-size 64] [--device DEV] [--json]
     mixturekit visualize MODEL [--compare OTHER] [--text "..." | --prompts-file FILE] [--html routing.html --json out.json --csv out.csv]
     mixturekit card MODEL [--repo-id ORG/NAME]
     mixturekit push MODEL ORG/NAME [--private]
@@ -32,7 +34,7 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 DEFAULT_TEXT = "Bonjour ! The integral of x^2 is x^3 / 3. صباح الخير يا صاحبي"
 DTYPES = ("bfloat16", "float16", "float32")
@@ -1249,6 +1251,14 @@ def _print_prune_summary(result: Any, dry_run: bool) -> None:
         label = "would keep" if is_dry else "kept"
         print(f"  {label}: {', '.join(str(e) for e in kept) if kept else 'none'}")
 
+    coact = result.get("coactivation_scores")
+    if isinstance(coact, dict) and coact:
+        scores_str = ", ".join(
+            f"{k}={v:.3f}" if isinstance(v, (int, float)) else f"{k}={v}"
+            for k, v in coact.items()
+        )
+        print(f"  coactivation scores: {scores_str}")
+
     before = result.get("old_num_experts", result.get("num_experts_before"))
     after = result.get("new_num_experts", result.get("num_experts_after"))
     if before is not None and after is not None:
@@ -1305,6 +1315,311 @@ def _prune(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2, default=str))
     else:
         _print_prune_summary(result, dry_run=is_dry)
+    return 0
+
+
+def _parse_expert_pair(spec: str) -> Tuple[Any, Any]:
+    parts = [part.strip() for part in spec.split(",")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        sys.exit(
+            f"Invalid --pairs entry {spec!r}: expected two comma-separated expert indices or names (e.g. 0,1)"
+        )
+    first: Any = int(parts[0]) if parts[0].isdigit() else parts[0]
+    second: Any = int(parts[1]) if parts[1].isdigit() else parts[1]
+    return (first, second)
+
+
+def _print_merge_experts_summary(result: Any, dry_run: bool) -> None:
+    if not isinstance(result, dict):
+        prefix = "expert merge plan (dry-run)" if dry_run else "merged-experts model"
+        print(f"{prefix}: {result}")
+        return
+
+    is_dry = bool(result.get("dry_run", dry_run))
+    output_dir = result.get("output_dir") or result.get("path")
+    if is_dry:
+        print("Expert merge plan (dry-run)")
+    elif output_dir:
+        print(f"merged-experts model: {output_dir}")
+    else:
+        print("Expert merge summary")
+
+    method = result.get("method") or result.get("merge_method")
+    if method:
+        print(f"  method: {method}")
+
+    merged_pairs = result.get("merged_pairs") or result.get("pairs") or result.get("merges")
+    if isinstance(merged_pairs, list) and merged_pairs:
+        formatted_pairs: List[str] = []
+        for pair in merged_pairs:
+            if isinstance(pair, dict):
+                a = pair.get("a", pair.get("expert_a", pair.get("first", pair.get("source"))))
+                b = pair.get("b", pair.get("expert_b", pair.get("second", pair.get("target"))))
+                sim = pair.get("similarity", pair.get("score"))
+                entry = f"({a}, {b})"
+                if isinstance(sim, (int, float)) and not isinstance(sim, bool):
+                    entry += f" [sim={sim:.3f}]"
+                formatted_pairs.append(entry)
+            elif isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                formatted_pairs.append(f"({pair[0]}, {pair[1]})")
+            else:
+                formatted_pairs.append(str(pair))
+        label = "would merge pairs" if is_dry else "merged pairs"
+        print(f"  {label}: {', '.join(formatted_pairs)}")
+
+    coact = result.get("coactivation_scores")
+    if isinstance(coact, dict) and coact:
+        scores_str = ", ".join(
+            f"{k}={v:.3f}" if isinstance(v, (int, float)) else f"{k}={v}"
+            for k, v in coact.items()
+        )
+        print(f"  coactivation scores: {scores_str}")
+
+    before = result.get("old_num_experts", result.get("num_experts_before"))
+    after = result.get("new_num_experts", result.get("num_experts_after"))
+    if before is not None and after is not None:
+        top_k = result.get("num_experts_per_tok")
+        top_k_note = f" (top-{top_k})" if top_k is not None else ""
+        print(f"  experts: {before} -> {after}{top_k_note}")
+
+    kept = (
+        result.get("kept_experts")
+        or result.get("new_experts")
+        or result.get("experts")
+        or result.get("expert_names")
+    )
+    if isinstance(kept, list) and kept:
+        label = "resulting experts" if not is_dry else "projected experts"
+        print(f"  {label}: {', '.join(str(e) for e in kept)}")
+
+    p_before = result.get("parameters_before", result.get("params_before"))
+    p_after = result.get("parameters_after", result.get("params_after"))
+    if isinstance(p_before, (int, float)) and isinstance(p_after, (int, float)):
+        print(f"  parameters: {p_before:,} -> {p_after:,}")
+
+
+def _merge_experts(args: argparse.Namespace) -> int:
+    if args.num_merges <= 0:
+        sys.exit(f"--num-merges must be a positive integer, got {args.num_merges}")
+
+    pairs = [_parse_expert_pair(spec) for spec in args.pairs] if args.pairs else None
+    prompts = _load_prompts_file(args.prompts) if args.prompts else None
+
+    if not args.dry_run and args.output is None:
+        sys.exit(
+            "Specify --output DIR to write the merged-experts model, or pass --dry-run to preview."
+        )
+    if pairs is None and prompts is None:
+        sys.exit("Provide --pairs A,B ... or --prompts FILE to select expert pairs to merge.")
+
+    try:
+        with _json_stdout_guard(args.json):
+            from .prune import merge_redundant_experts
+
+            params = py_inspect.signature(merge_redundant_experts).parameters
+            param_list = list(params.values())
+            call_args: List[Any] = [args.model]
+            kwargs: Dict[str, Any] = {}
+
+            if (
+                len(param_list) >= 2
+                and param_list[1].kind
+                in (
+                    py_inspect.Parameter.POSITIONAL_ONLY,
+                    py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+                and param_list[1].name in ("output_dir", "output")
+            ):
+                call_args.append(args.output)
+            else:
+                out_key = _pick_param(params, ("output_dir", "output"), "output_dir")
+                if out_key is not None:
+                    kwargs[out_key] = args.output
+
+            for candidates, default_name, value in (
+                (("pairs", "merge_pairs"), "pairs", pairs),
+                (("prompts",), "prompts", prompts),
+                (("num_merges", "n_merges"), "num_merges", args.num_merges),
+                (("method", "merge_method"), "method", args.method),
+                (("device",), "device", args.device),
+                (("dry_run",), "dry_run", bool(args.dry_run)),
+            ):
+                key = _pick_param(params, candidates, default_name)
+                if key is not None:
+                    kwargs[key] = value
+
+            result = merge_redundant_experts(*call_args, **kwargs)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        payload = (
+            result
+            if isinstance(result, dict)
+            else {"output_dir": str(result), "dry_run": bool(args.dry_run)}
+        )
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        _print_merge_experts_summary(result, dry_run=bool(args.dry_run))
+    return 0
+
+
+def _md_escape(value: Any) -> str:
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _format_audit_cell(key: str, value: Any) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        lower = key.lower()
+        if any(tok in lower for tok in ("rate", "ratio", "pct", "percent", "share")):
+            return f"{value:.1%}"
+        return f"{value:.4f}"
+    if isinstance(value, (list, tuple)):
+        return _md_escape(", ".join(str(v) for v in value))
+    return _md_escape(value)
+
+
+def _format_quant_audit_markdown(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    if hasattr(result, "to_markdown") and callable(result.to_markdown):
+        return str(result.to_markdown())
+    if not isinstance(result, dict):
+        return str(result)
+
+    for key in ("markdown", "markdown_table", "table"):
+        if isinstance(result.get(key), str):
+            return str(result[key])
+
+    sections: List[str] = []
+
+    # Summary scalar metrics table
+    scalar_rows = [
+        (k, v)
+        for k, v in result.items()
+        if not isinstance(v, (dict, list, tuple))
+    ]
+    if scalar_rows:
+        lines = ["| Metric | Value |", "| --- | --- |"]
+        for k, v in scalar_rows:
+            lines.append(f"| {_md_escape(k)} | {_format_audit_cell(k, v)} |")
+        sections.append("\n".join(lines))
+
+    # Mode comparison dict-of-dicts (e.g. all_quantized vs router_fp32)
+    nested_dicts = {
+        k: v
+        for k, v in result.items()
+        if isinstance(v, dict) and v and all(not isinstance(sv, (dict, list)) for sv in v.values())
+    }
+    if nested_dicts:
+        cols: List[str] = []
+        for sub in nested_dicts.values():
+            for col in sub:
+                if col not in cols:
+                    cols.append(col)
+        header = ["Mode", *cols]
+        lines = [
+            "| " + " | ".join(_md_escape(c) for c in header) + " |",
+            "| " + " | ".join(["---"] * len(header)) + " |",
+        ]
+        for mode_name, sub in nested_dicts.items():
+            row = [_md_escape(mode_name)] + [
+                _format_audit_cell(c, sub[c]) if c in sub else "–" for c in cols
+            ]
+            lines.append("| " + " | ".join(row) + " |")
+        sections.append("\n".join(lines))
+
+    # List-of-dicts tables (e.g. per-layer breakdown or mode rows)
+    for list_key in ("layers", "per_layer", "results", "modes", "scenarios", "rows"):
+        items = result.get(list_key)
+        if isinstance(items, list) and items and all(isinstance(row, dict) for row in items):
+            cols = []
+            for row in items:
+                for col in row:
+                    if col not in cols:
+                        cols.append(col)
+            lines = [
+                "| " + " | ".join(_md_escape(c) for c in cols) + " |",
+                "| " + " | ".join(["---"] * len(cols)) + " |",
+            ]
+            for row in items:
+                vals = [
+                    _format_audit_cell(c, row[c]) if c in row else "–" for c in cols
+                ]
+                lines.append("| " + " | ".join(vals) + " |")
+            sections.append("\n".join(lines))
+
+    if sections:
+        return "\n\n".join(sections)
+    return json.dumps(result, indent=2, default=str)
+
+
+def _audit_quant(args: argparse.Namespace) -> int:
+    prompts_list = [args.text] if args.text is not None else _load_prompts_file(args.prompts)
+
+    try:
+        with _json_stdout_guard(args.json):
+            from .quant_audit import audit_quantization
+
+            params = py_inspect.signature(audit_quantization).parameters
+            param_list = list(params.values())
+            call_args: List[Any] = [args.model]
+            kwargs: Dict[str, Any] = {}
+
+            if "text" in params and "prompts" in params:
+                if args.text is not None:
+                    kwargs["text"] = args.text
+                else:
+                    kwargs["prompts"] = prompts_list
+            elif (
+                len(param_list) >= 2
+                and param_list[1].kind
+                in (
+                    py_inspect.Parameter.POSITIONAL_ONLY,
+                    py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ):
+                if param_list[1].name == "text" and args.text is not None:
+                    call_args.append(args.text)
+                else:
+                    call_args.append(prompts_list)
+            elif (
+                param_list
+                and param_list[0].kind == py_inspect.Parameter.VAR_POSITIONAL
+            ):
+                call_args.append(prompts_list)
+            else:
+                prompt_key = _pick_param(params, ("prompts", "texts", "text"), "prompts")
+                if prompt_key == "text" and args.text is not None:
+                    kwargs[prompt_key] = args.text
+                elif prompt_key is not None:
+                    kwargs[prompt_key] = prompts_list
+
+            for candidates, default_name, value in (
+                (("bits", "n_bits", "num_bits"), "bits", args.bits),
+                (("group_size",), "group_size", args.group_size),
+                (("device",), "device", args.device),
+            ):
+                key = _pick_param(params, candidates, default_name)
+                if key is not None:
+                    kwargs[key] = value
+
+            result = audit_quantization(*call_args, **kwargs)
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+
+    if args.json:
+        if hasattr(result, "to_dict") and callable(result.to_dict):
+            payload = result.to_dict()
+        elif isinstance(result, dict):
+            payload = result
+        else:
+            payload = {"result": result}
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(_format_quant_audit_markdown(result))
     return 0
 
 
@@ -1399,6 +1714,77 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prune.add_argument("--dry-run", action="store_true", help="print expert loads and pruning plan without writing files")
     prune.add_argument("--json", action="store_true", help="print analysis or pruning summary as JSON")
     prune.set_defaults(handler=_prune)
+
+    merge_experts = commands.add_parser(
+        "merge-experts",
+        help="merge redundant or selected expert pairs in a merged model to reduce expert count",
+    )
+    merge_experts.add_argument("model", help="the directory of the merged model")
+    merge_experts.add_argument("--output", help="output directory for the merged-experts checkpoint")
+    merge_experts.add_argument(
+        "--pairs",
+        action="extend",
+        nargs="+",
+        metavar="A,B",
+        help="comma-separated expert pair (indices or names) to merge, e.g. 0,1 (repeatable)",
+    )
+    merge_experts.add_argument(
+        "--prompts",
+        help="text, JSON, or YAML file of prompts used to discover redundant expert pairs",
+    )
+    merge_experts.add_argument(
+        "--num-merges",
+        type=int,
+        default=1,
+        help="number of redundant expert pairs to merge when using --prompts (default: 1)",
+    )
+    merge_experts.add_argument(
+        "--method",
+        choices=("average", "slerp"),
+        default="average",
+        help="weight merging method for expert pairs (default: average)",
+    )
+    merge_experts.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    merge_experts.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="compute similarity and merge plan without writing files",
+    )
+    merge_experts.add_argument("--json", action="store_true", help="print merge summary as JSON")
+    merge_experts.set_defaults(handler=_merge_experts)
+
+    audit_quant = commands.add_parser(
+        "audit-quant",
+        help="audit MoE routing sensitivity to weight quantization (all-quantized vs FP32 routers)",
+    )
+    audit_quant.add_argument(
+        "model", help="a local directory or Hub id of a merged or native MoE model"
+    )
+    audit_input = audit_quant.add_mutually_exclusive_group(required=True)
+    audit_input.add_argument(
+        "--text", help="single prompt text to audit quantization routing sensitivity on"
+    )
+    audit_input.add_argument(
+        "--prompts",
+        help="text, JSON, or YAML file of prompts to audit quantization routing sensitivity on",
+    )
+    audit_quant.add_argument(
+        "--bits",
+        type=int,
+        default=4,
+        help="simulated quantization bit-width (default: 4)",
+    )
+    audit_quant.add_argument(
+        "--group-size",
+        type=int,
+        default=64,
+        help="quantization group size (default: 64)",
+    )
+    audit_quant.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    audit_quant.add_argument(
+        "--json", action="store_true", help="print quantization audit report as JSON"
+    )
+    audit_quant.set_defaults(handler=_audit_quant)
 
     visualize = commands.add_parser(
         "visualize", help="see which experts every token is routed to"

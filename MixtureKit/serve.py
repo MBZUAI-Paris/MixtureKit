@@ -29,6 +29,7 @@ from .export import (
     _check_export_eligibility,
     gguf_quantization_plan,
 )
+from .vllm_plugin import PLUGIN_ENTRYPOINT, PLUGIN_NAME
 
 # Recognize all native transformers MoE architectures (including OLMoE) as GGUF/vLLM/SGLang/MLX-ready
 _SERVE_NATIVE_MOE_ARCHS = _NATIVE_MOE_ARCHS | frozenset(
@@ -153,15 +154,44 @@ def _render_vllm_script(
     ]
     if model_kind == "traditional" and export_target:
         lines.extend([
+            f"# Uses MixtureKit's built-in vLLM general plugin ({PLUGIN_ENTRYPOINT})",
+            "# to serve unexported MixtureKitForCausalLM checkpoints out-of-tree.",
             f"# Tip: Export to native {export_target} first with `mixturekit export` to unlock",
             "# optimized fused MoE kernels in vLLM without --trust-remote-code.",
+            'if [ -z "${VLLM_PLUGINS:-}" ]; then',
+            f"  export VLLM_PLUGINS={PLUGIN_NAME}",
+            "fi",
+            "",
+        ])
+    elif model_kind == "traditional":
+        lines.extend([
+            "# Note: This heterogeneous/custom Traditional MoE uses MixtureKit's built-in",
+            f"# vLLM general plugin ({PLUGIN_ENTRYPOINT}) with --trust-remote-code.",
+            "# For guaranteed support and live /v1/routing metadata, use serve_fastapi.py",
+            "# in this directory.",
+            'if [ -z "${VLLM_PLUGINS:-}" ]; then',
+            f"  export VLLM_PLUGINS={PLUGIN_NAME}",
+            "fi",
             "",
         ])
     elif model_kind in ("btx", "bts"):
         lines.extend([
-            f"# Note: {model_kind.upper()} uses custom MixtureKit modeling code and requires",
+            f"# Note: {model_kind.upper()} uses custom MixtureKit modeling code and enables",
+            f"# MixtureKit's built-in vLLM general plugin ({PLUGIN_ENTRYPOINT}) with",
             "# --trust-remote-code. For guaranteed support and live /v1/routing metadata,",
             "# use serve_fastapi.py in this directory.",
+            'if [ -z "${VLLM_PLUGINS:-}" ]; then',
+            f"  export VLLM_PLUGINS={PLUGIN_NAME}",
+            "fi",
+            "",
+        ])
+    elif needs_trc:
+        lines.extend([
+            "# Note: Uses custom MixtureKit modeling code and enables MixtureKit's built-in",
+            f"# vLLM general plugin ({PLUGIN_ENTRYPOINT}) with --trust-remote-code.",
+            'if [ -z "${VLLM_PLUGINS:-}" ]; then',
+            f"  export VLLM_PLUGINS={PLUGIN_NAME}",
+            "fi",
             "",
         ])
 
@@ -763,6 +793,15 @@ def _render_readme(
         "## Serving Options",
         "",
         "### 1. vLLM",
+        *(
+            [
+                f"Uses MixtureKit's built-in vLLM general plugin (`VLLM_PLUGINS={PLUGIN_NAME}`, "
+                f"`{PLUGIN_ENTRYPOINT}`) with `--trust-remote-code`.",
+                "",
+            ]
+            if info["needs_trust_remote_code"]
+            else []
+        ),
         "```bash",
         "./serve_vllm.sh",
         "```",

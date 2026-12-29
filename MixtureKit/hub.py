@@ -241,6 +241,19 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         if "use_batched_experts" in config
         else (build or {}).get("use_batched_experts", False)
     )
+    raw_inter_sizes = config.get("expert_intermediate_sizes")
+    if raw_inter_sizes is None and isinstance(config.get("text_config"), dict):
+        raw_inter_sizes = config["text_config"].get("expert_intermediate_sizes")
+    if raw_inter_sizes is None and build:
+        raw_inter_sizes = build.get("expert_intermediate_sizes")
+    expert_intermediate_sizes = (
+        list(raw_inter_sizes)
+        if isinstance(raw_inter_sizes, (list, tuple)) and len(raw_inter_sizes) > 0
+        else None
+    )
+    heterogeneous_widths = (
+        expert_intermediate_sizes is not None and len(set(expert_intermediate_sizes)) > 1
+    )
 
     tags = ["mixturekit", "mixture-of-experts", "moe", method, "merge"]
     if has_adapters:
@@ -278,25 +291,33 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
             return f"local adapter `{_cell(_local_basename(adapter_id))}`"
         return f"[{_cell(adapter_id)}](https://huggingface.co/{adapter_id})"
 
+    show_widths = (
+        heterogeneous_widths
+        and expert_intermediate_sizes is not None
+        and len(expert_intermediate_sizes) == num_experts
+    )
     row_list = []
     for i in range(num_experts):
         expert_name = names[i] if i < len(names) else f"expert {i}"
         expert_id = model_ids[i] if i < len(model_ids) else None
         expert_local = is_local[i] if i < len(is_local) else True
+        cells = [str(i), _cell(expert_name), model_cell(expert_id, expert_local)]
         if has_adapters:
             a_id = adapter_ids[i] if i < len(adapter_ids) else None
             a_local = adapter_is_local[i] if i < len(adapter_is_local) else True
-            row_list.append(
-                f"| {i} | {_cell(expert_name)} | {model_cell(expert_id, expert_local)} | "
-                f"{adapter_cell(a_id, a_local)} |"
-            )
-        else:
-            row_list.append(f"| {i} | {_cell(expert_name)} | {model_cell(expert_id, expert_local)} |")
+            cells.append(adapter_cell(a_id, a_local))
+        if show_widths and expert_intermediate_sizes is not None:
+            cells.append(str(expert_intermediate_sizes[i]))
+        row_list.append("| " + " | ".join(cells) + " |")
     rows = "\n".join(row_list)
+    header_cols = ["#", "Expert", "Model"]
+    if has_adapters:
+        header_cols.append("Adapter")
+    if show_widths:
+        header_cols.append("Intermediate size")
     table_header = (
-        "| # | Expert | Model | Adapter |\n| --- | --- | --- | --- |\n"
-        if has_adapters
-        else "| # | Expert | Model |\n| --- | --- | --- |\n"
+        "| " + " | ".join(header_cols) + " |\n"
+        + "| " + " | ".join(["---"] * len(header_cols)) + " |\n"
     )
 
     details = [f"- Method: {title}: {how.format(k=top_k)}."]
@@ -342,6 +363,11 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         details.append(
             "- Batched experts (`use_batched_experts`): enabled (vectorized batched expert dispatch)"
         )
+    if heterogeneous_widths and expert_intermediate_sizes is not None:
+        widths_str = ", ".join(str(w) for w in expert_intermediate_sizes)
+        details.append(
+            f"- Expert widths (`expert_intermediate_sizes`): `[{widths_str}]` (heterogeneous)"
+        )
     if preserve_vision:
         details.append(
             "- Vision tower (`preserve_vision`): preserved (multimodal VLM weights kept intact alongside MoE language layers)"
@@ -378,7 +404,13 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
         f"model = AutoModelForCausalLM.from_pretrained({quoted_py_name}, trust_remote_code=True)\n"
         f"tokenizer = AutoTokenizer.from_pretrained({quoted_py_name})\n```",
     ]
-    if method == "traditional" and not preserve_vision and base_cls in _EXPORT_TARGETS:
+    is_native_exportable = (
+        method == "traditional"
+        and not preserve_vision
+        and not heterogeneous_widths
+        and base_cls in _EXPORT_TARGETS
+    )
+    if is_native_exportable:
         native_name = _EXPORT_TARGETS[base_cls]
         export_out = shlex.quote(f"{_local_basename(name)}-native")
         sections.append(
@@ -389,11 +421,21 @@ def model_card(model_dir: str, repo_id: Optional[str] = None) -> str:
             f"mixturekit export {quoted_sh_name} {export_out} --verify\n```"
         )
     serve_out = shlex.quote(f"{_local_basename(name)}-serve")
-    sections.append(
-        "## Deploy\n\n"
-        "Generate ready-to-run serving configs (vLLM, SGLang, llama.cpp / Ollama, or OpenAI-compatible FastAPI):\n\n"
-        f"```bash\nmixturekit serve-config {quoted_sh_name} {serve_out}\n```"
-    )
+    if is_native_exportable:
+        sections.append(
+            "## Deploy\n\n"
+            "Generate ready-to-run serving configs (vLLM, SGLang, llama.cpp / Ollama, or OpenAI-compatible FastAPI):\n\n"
+            f"```bash\nmixturekit serve-config {quoted_sh_name} {serve_out}\n```"
+        )
+    else:
+        sections.append(
+            "## Deploy\n\n"
+            "Serve directly in **vLLM** via the MixtureKit vLLM plugin (no native export required):\n\n"
+            f"```bash\npip install mixturekit\n"
+            f"VLLM_PLUGINS=mixturekit vllm serve {quoted_sh_name} --trust-remote-code\n```\n\n"
+            "Or generate ready-to-run serving configs (vLLM, SGLang, llama.cpp / Ollama, or OpenAI-compatible FastAPI):\n\n"
+            f"```bash\nmixturekit serve-config {quoted_sh_name} {serve_out}\n```"
+        )
     sections.append(
         '## Inspect token routing\n\n```bash\npip install "mixturekit[vis]"\n'
         f"mixturekit visualize {quoted_sh_name}\n```"

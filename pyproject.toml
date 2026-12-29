@@ -84,6 +84,9 @@ doc = [
 [project.scripts]
 mixturekit = "MixtureKit.cli:main"
 
+[project.entry-points."vllm.general_plugins"]
+mixturekit = "MixtureKit.vllm_plugin:register"
+
 [project.urls]
 Homepage = "https://github.com/MBZUAI-Paris/MixtureKit"
 Documentation = "https://mbzuai-paris.github.io/MixtureKit/"

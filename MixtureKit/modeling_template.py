@@ -134,6 +134,8 @@ class RoutedModule(nn.Module):
     last_overflow_rate: float = 0.0
     # Vectorized stacked-weight batched expert execution during eval mode
     use_batched_experts: bool = False
+    # True when experts differ in intermediate width (disables stacked-weight batched fast path)
+    is_heterogeneous: bool = False
     # Set by MixtureKitForCausalLM during its forward pass so bias updates exclude padding
     _active_token_mask = None
     _cache_bias_for_recompute: bool = False
@@ -993,6 +995,52 @@ class RoutedExperts(RoutedModule):
 # ----------------------------------------------------------------------------------------
 
 
+def _validate_expert_intermediate_sizes(
+    sizes: Optional[Sequence[int]], num_experts: int
+) -> Optional[List[int]]:
+    if sizes is None:
+        return None
+    if not isinstance(sizes, (list, tuple)) or len(sizes) != num_experts:
+        raise ValueError(
+            f"expert_intermediate_sizes must be a sequence of length {num_experts}, got {sizes!r}"
+        )
+    validated: List[int] = []
+    for size in sizes:
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(
+                f"expert_intermediate_sizes entries must be positive integers, got {size!r}"
+            )
+        validated.append(int(size))
+    return validated
+
+
+def _build_mlp_with_width(
+    mlp: nn.Module,
+    intermediate_size: int,
+    base_cfg,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> nn.Module:
+    if base_cfg is None:
+        raise ValueError(
+            f"Cannot instantiate {type(mlp).__name__} with intermediate_size={intermediate_size}: "
+            "base MLP has no config attribute."
+        )
+    expert_cfg = copy.copy(base_cfg)
+    expert_cfg.intermediate_size = int(intermediate_size)
+    mlp_cls = type(mlp)
+    init_params = inspect.signature(mlp_cls.__init__).parameters
+    kwargs = {}
+    if "layer_idx" in init_params and hasattr(mlp, "layer_idx"):
+        kwargs["layer_idx"] = mlp.layer_idx
+    with torch.device(device):
+        module = mlp_cls(expert_cfg, **kwargs)
+    param = next(module.parameters(), None)
+    if param is not None and (param.device != device or param.dtype != dtype):
+        module = module.to(device=device, dtype=dtype)
+    return module
+
+
 class TraditionalMoE(RoutedModule):
     """The feed-forward block replicated across experts, with one top-k router."""
 
@@ -1009,6 +1057,9 @@ class TraditionalMoE(RoutedModule):
         router_top_p: Optional[float] = None,
         expert_capacity_factor: Optional[float] = None,
         use_batched_experts: bool = False,
+        expert_intermediate_sizes: Optional[Sequence[int]] = None,
+        shared_expert_intermediate_size: Optional[int] = None,
+        mlp_config=None,
     ):
         super().__init__()
         weight = next(mlp.parameters())
@@ -1019,16 +1070,50 @@ class TraditionalMoE(RoutedModule):
         self.router_top_p = _validate_router_top_p(router_top_p)
         self.expert_capacity_factor = _validate_expert_capacity_factor(expert_capacity_factor)
         self.last_overflow_rate = 0.0
-        self.use_batched_experts = bool(use_batched_experts)
+        validated_sizes = _validate_expert_intermediate_sizes(
+            expert_intermediate_sizes, num_experts
+        )
+        self.expert_intermediate_sizes = validated_sizes
+        self.is_heterogeneous = (
+            validated_sizes is not None and len(set(validated_sizes)) > 1
+        )
+        if shared_expert_intermediate_size is not None:
+            if (
+                isinstance(shared_expert_intermediate_size, bool)
+                or not isinstance(shared_expert_intermediate_size, int)
+                or shared_expert_intermediate_size <= 0
+            ):
+                raise ValueError(
+                    "shared_expert_intermediate_size must be None or a positive integer, "
+                    f"got {shared_expert_intermediate_size!r}"
+                )
+            shared_expert_intermediate_size = int(shared_expert_intermediate_size)
+        self.shared_expert_intermediate_size = shared_expert_intermediate_size
+        # Batched stacked-weight execution requires homogeneous intermediate widths across experts
+        self.use_batched_experts = False if self.is_heterogeneous else bool(use_batched_experts)
         self._stacked_gate_up: Optional[torch.Tensor] = None
         self._stacked_down: Optional[torch.Tensor] = None
         self.gate = nn.Linear(
             hidden_size, num_experts, bias=False, device=weight.device, dtype=weight.dtype
         )
-        self.experts = nn.ModuleList(copy.deepcopy(mlp) for _ in range(num_experts))
+        base_cfg = getattr(mlp, "config", None)
+        if base_cfg is None:
+            base_cfg = mlp_config
+        if self.is_heterogeneous:
+            self.experts = nn.ModuleList(
+                _build_mlp_with_width(mlp, size, base_cfg, weight.device, weight.dtype)
+                for size in validated_sizes
+            )
+        else:
+            self.experts = nn.ModuleList(copy.deepcopy(mlp) for _ in range(num_experts))
         if has_shared_expert:
             # Parameter names match Qwen2MoeSparseMoeBlock (mlp.shared_expert.*, mlp.shared_expert_gate.weight)
-            self.shared_expert = copy.deepcopy(mlp)
+            if shared_expert_intermediate_size is not None:
+                self.shared_expert = _build_mlp_with_width(
+                    mlp, shared_expert_intermediate_size, base_cfg, weight.device, weight.dtype
+                )
+            else:
+                self.shared_expert = copy.deepcopy(mlp)
             self.shared_expert_gate = nn.Linear(
                 hidden_size, 1, bias=False, device=weight.device, dtype=weight.dtype
             )
@@ -1044,6 +1129,8 @@ class TraditionalMoE(RoutedModule):
         self._stacked_down = None
 
     def _get_stacked_swiglu_weights(self):
+        if self.is_heterogeneous:
+            return None, None, None
         experts = self.experts
         if not experts:
             return None, None, None
@@ -1286,7 +1373,7 @@ class TraditionalMoE(RoutedModule):
         logits = self.gate(gate_in)
         batched = (
             self._run_batched_dispatch(flat, logits)
-            if (not self.training and self.use_batched_experts)
+            if (not self.training and self.use_batched_experts and not self.is_heterogeneous)
             else None
         )
         if batched is not None:
@@ -1920,6 +2007,10 @@ def convert_to_moe(model, config):
                 routed.append(experts)
     elif config.moe_method == "traditional":
         has_shared_expert = bool(getattr(config, "has_shared_expert", False))
+        expert_intermediate_sizes = getattr(config, "expert_intermediate_sizes", None)
+        shared_expert_intermediate_size = getattr(
+            config, "shared_expert_intermediate_size", None
+        )
         for layer in layers:
             layer.mlp = TraditionalMoE(
                 layer.mlp,
@@ -1933,6 +2024,9 @@ def convert_to_moe(model, config):
                 router_top_p=router_top_p,
                 expert_capacity_factor=expert_capacity_factor,
                 use_batched_experts=use_batched_experts,
+                expert_intermediate_sizes=expert_intermediate_sizes,
+                shared_expert_intermediate_size=shared_expert_intermediate_size,
+                mlp_config=text_cfg,
             )
             routed.append(layer.mlp)
     elif config.moe_method == "bts":
@@ -2167,6 +2261,10 @@ class MixtureKitForCausalLM(_Base):
             raise ValueError(f"use_batched_experts must be a bool, got {enabled!r}")
         self.config.use_batched_experts = enabled
         for module in self._routed_modules:
+            if getattr(module, "is_heterogeneous", False):
+                module.use_batched_experts = False
+                module._invalidate_batched_cache()
+                continue
             module.use_batched_experts = enabled
             if not enabled:
                 module._invalidate_batched_cache()

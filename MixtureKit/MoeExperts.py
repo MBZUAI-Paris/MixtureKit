@@ -35,7 +35,10 @@ from ._streaming import (
     _has_quantization_config,
     clean_safetensors_shards,
     dtype_kwargs,
+    get_text_hidden_size,
+    get_text_intermediate_size,
     inspect_model_structure,
+    validate_traditional_mlp_tensor_shape,
     write_safetensors,
 )
 
@@ -1447,6 +1450,74 @@ class MoeExperts:
                 self.state_dict[name] = out.to(self.device)
         self._shared_inputs.clear()
 
+    def _expert_intermediate_sizes(self) -> Optional[List[int]]:
+        """
+        Returns the list of per-expert integer `intermediate_size` values when every
+        loaded expert defines one on its text config, or None otherwise.
+        """
+        if not self.model_configs:
+            return None
+        sizes: List[int] = []
+        for cfg in self.model_configs:
+            size = get_text_intermediate_size(cfg)
+            if size is None:
+                return None
+            sizes.append(size)
+        return sizes
+
+    def _has_heterogeneous_intermediate_sizes(self) -> bool:
+        sizes = self._expert_intermediate_sizes()
+        return sizes is not None and len(set(sizes)) > 1
+
+    def _validate_heterogeneous_shared_expert(self) -> None:
+        if (
+            self.config.get("moe_method") == "traditional"
+            and self._shared_expert_spec == "average"
+            and self._has_heterogeneous_intermediate_sizes()
+        ):
+            sizes = self._expert_intermediate_sizes()
+            raise ValueError(
+                "shared_expert='average' is not supported when traditional MoE experts "
+                f"have heterogeneous intermediate_size values ({sizes}); specify an expert "
+                "index or expert name for shared_expert instead."
+            )
+
+    def _validate_routed_shape(
+        self,
+        name: str,
+        shape: Tuple[int, ...],
+        ref_shape: Tuple[int, ...],
+        expert_idx: int,
+        ref_expert_idx: int,
+    ) -> None:
+        if self.config.get("moe_method") != "traditional":
+            if shape != ref_shape:
+                raise ValueError(
+                    f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
+                    f"while expert {ref_expert_idx} has {ref_shape}."
+                )
+            return
+        parsed = self._parse_layer_param(name)
+        rel_path = parsed[1] if parsed is not None else name
+        expert_cfg = self.model_configs[expert_idx] if expert_idx < len(self.model_configs) else None
+        ref_cfg = (
+            self.model_configs[ref_expert_idx]
+            if ref_expert_idx < len(self.model_configs)
+            else None
+        )
+        validate_traditional_mlp_tensor_shape(
+            name=name,
+            rel_path=rel_path,
+            shape=shape,
+            ref_shape=ref_shape,
+            expert_idx=expert_idx,
+            ref_expert_idx=ref_expert_idx,
+            expert_intermediate_size=get_text_intermediate_size(expert_cfg),
+            ref_intermediate_size=get_text_intermediate_size(ref_cfg),
+            expert_hidden_size=get_text_hidden_size(expert_cfg),
+            ref_hidden_size=get_text_hidden_size(ref_cfg),
+        )
+
     def _add_btx_expert(
         self,
         weights: Dict[str, torch.Tensor],
@@ -1462,19 +1533,19 @@ class MoeExperts:
         -------
         The number of routed and averaged tensors.
         """
+        self._validate_heterogeneous_shared_expert()
         moe_method = self.config["moe_method"]
         n_routed, n_averaged = 0, 0
         for name, tensor in tqdm(weights.items()):
             if self._is_routed(name, router_layers):
                 shape = tuple(tensor.shape)
                 if name in self._routed_shapes:
-                    if shape != self._routed_shapes[name]:
-                        raise ValueError(
-                            f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
-                            f"while expert 0 has {self._routed_shapes[name]}."
-                        )
+                    self._validate_routed_shape(
+                        name, shape, self._routed_shapes[name], expert_idx, 0
+                    )
                 else:
                     self._routed_shapes[name] = shape
+                    self._validate_routed_shape(name, shape, shape, expert_idx, expert_idx)
                 key = self._expert_key(name, expert_idx)
                 if key in self.state_dict:
                     raise ValueError(f"Duplicated expert parameter '{key}'.")
@@ -2022,6 +2093,7 @@ class MoeExperts:
         router_layers: Sequence[str],
         base_ckpt: Optional[ExpertCheckpoint] = None,
     ):
+        self._validate_heterogeneous_shared_expert()
         moe_method = self.config["moe_method"]
         plan, n_routed, n_averaged = [], 0, 0
         seen_keys = set()
@@ -2029,15 +2101,12 @@ class MoeExperts:
         for name in names:
             holders = [i for i, ckpt in enumerate(experts) if name in ckpt]
             if self._is_routed(name, router_layers):
-                ref_shape = experts[holders[0]].shape(name)
+                ref_idx = holders[0]
+                ref_shape = experts[ref_idx].shape(name)
                 for expert_idx in holders:
                     ckpt = experts[expert_idx]
                     shape = ckpt.shape(name)
-                    if shape != ref_shape:
-                        raise ValueError(
-                            f"Cannot route '{name}': expert {expert_idx} has shape {shape} "
-                            f"while expert {holders[0]} has {ref_shape}."
-                        )
+                    self._validate_routed_shape(name, shape, ref_shape, expert_idx, ref_idx)
                     key = self._expert_key(name, expert_idx)
                     if key in seen_keys:
                         raise ValueError(f"Duplicated expert parameter '{key}'.")
@@ -2601,6 +2670,19 @@ class MoeExperts:
             config["expert_capacity_factor"] = float(expert_capacity_factor)
         if moe_method == "traditional" and self._shared_expert_spec is not None:
             config["has_shared_expert"] = True
+        if moe_method == "traditional":
+            sizes = self._expert_intermediate_sizes()
+            if sizes is not None and len(set(sizes)) > 1:
+                config["expert_intermediate_sizes"] = [int(s) for s in sizes]
+                if isinstance(config.get("text_config"), dict):
+                    config["text_config"]["intermediate_size"] = max(sizes)
+                else:
+                    config["intermediate_size"] = max(sizes)
+                if self._shared_expert_spec is not None:
+                    self._validate_heterogeneous_shared_expert()
+                    config["shared_expert_intermediate_size"] = int(
+                        sizes[self._shared_expert_spec]
+                    )
 
         _add_legacy_rope_fields(config, self.model_classes[self.select_moe_model_config_idx][1])
         if moe_method == "bts":

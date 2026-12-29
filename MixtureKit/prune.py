@@ -1,14 +1,17 @@
 """
-Expert utilization analysis and dead-expert pruning for MixtureKit MoE checkpoints.
+Expert utilization analysis, dead-expert pruning, and redundant-expert consolidation
+for MixtureKit MoE checkpoints.
 
-Analyzes routing load across evaluation prompts to detect unused/dead experts, then
-streams a pruned checkpoint shard-by-shard with dropped experts removed, remaining
-experts contiguously re-indexed, router gate rows sliced, and configs updated cleanly.
+Analyzes routing load across evaluation prompts to detect unused/dead experts or
+co-activating redundant expert pairs, then streams a compacted checkpoint shard-by-shard
+with dropped/merged experts consolidated, remaining experts contiguously re-indexed,
+router gate rows sliced or averaged, and configs updated cleanly.
 
-    from MixtureKit.prune import analyze_experts, prune_experts
+    from MixtureKit.prune import analyze_experts, merge_redundant_experts, prune_experts
 
     report = analyze_experts("models_merge/my_moe", prompts)
     plan = prune_experts("models_merge/my_moe", "models_merge/my_moe_pruned", prompts=prompts)
+    merged = merge_redundant_experts("models_merge/my_moe", "models_merge/my_moe_merged", prompts=prompts)
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from .MoeExperts import _make_tokenizer_config_portable
 from .routing import load_model, trace_routing
 
 _SUPPORTED_PRUNE_METHODS = ("traditional", "btx")
+_SUPPORTED_MERGE_METHODS = ("average", "slerp")
 _TRADITIONAL_EXPERT_RE = re.compile(r"^(.*\.mlp\.experts\.)(\d+)(\..+)$")
 _BTX_EXPERT_RE = re.compile(r"^(.*\.experts\.expert_)(\d+)(\..+)$")
 
@@ -499,6 +503,19 @@ def prune_experts(
         new_config["experts"] = _slice_if_matching_length(
             new_config["experts"], old_num_experts, kept_indices
         )
+    if "expert_intermediate_sizes" in new_config:
+        new_config["expert_intermediate_sizes"] = _slice_if_matching_length(
+            new_config["expert_intermediate_sizes"], old_num_experts, kept_indices
+        )
+    if (
+        isinstance(new_config.get("text_config"), dict)
+        and "expert_intermediate_sizes" in new_config["text_config"]
+    ):
+        new_config["text_config"]["expert_intermediate_sizes"] = _slice_if_matching_length(
+            new_config["text_config"]["expert_intermediate_sizes"],
+            old_num_experts,
+            kept_indices,
+        )
 
     mk_config_src = os.path.join(model_dir, "mixturekit_config.json")
     updated_mk_config: Optional[Dict[str, Any]] = None
@@ -526,6 +543,550 @@ def prune_experts(
     parent_dir = os.path.dirname(output_abs)
     os.makedirs(parent_dir, exist_ok=True)
     staging_dir = tempfile.mkdtemp(prefix=".mixturekit-prune-", dir=parent_dir)
+    try:
+        write_safetensors(staging_dir, entries)
+        _copy_non_weight_files(
+            model_dir,
+            staging_dir,
+            skip=("config.json", "mixturekit_config.json"),
+        )
+        with open(os.path.join(staging_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(new_config, f, indent=1)
+        if updated_mk_config is not None:
+            with open(
+                os.path.join(staging_dir, "mixturekit_config.json"), "w", encoding="utf-8"
+            ) as f:
+                json.dump(updated_mk_config, f, indent=2)
+        _make_tokenizer_config_portable(staging_dir)
+        _commit_staged_dir(staging_dir, output_abs)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    return summary
+
+
+def _merge_pair_tensors(t0: torch.Tensor, t1: torch.Tensor, method: str) -> torch.Tensor:
+    """Merges two identically-shaped expert tensors in FP32 and casts back to ``t0.dtype``."""
+    if t0.shape != t1.shape:
+        raise ValueError(
+            f"Cannot merge expert tensors with different shapes: "
+            f"{tuple(t0.shape)} vs {tuple(t1.shape)}"
+        )
+    orig_dtype = t0.dtype
+    v0 = t0.detach().cpu().float()
+    v1 = t1.detach().cpu().float()
+    if method == "average":
+        merged = 0.5 * (v0 + v1)
+    elif method == "slerp":
+        flat0 = v0.reshape(-1)
+        flat1 = v1.reshape(-1)
+        norm0 = torch.linalg.norm(flat0)
+        norm1 = torch.linalg.norm(flat1)
+        if norm0 == 0 or norm1 == 0:
+            merged = 0.5 * (v0 + v1)
+        else:
+            dot = torch.clamp(torch.dot(flat0 / norm0, flat1 / norm1), -1.0, 1.0)
+            if dot.abs().item() > 0.9995:
+                merged = 0.5 * (v0 + v1)
+            else:
+                theta_0 = torch.acos(dot)
+                sin_theta_0 = torch.sin(theta_0)
+                s = torch.sin(0.5 * theta_0) / sin_theta_0
+                merged = s * (v0 + v1)
+    else:
+        raise ValueError(
+            f"Unsupported merge method {method!r}; expected one of {_SUPPORTED_MERGE_METHODS}"
+        )
+    return merged.to(orig_dtype).contiguous()
+
+
+def _read_and_merge_tensors(
+    path_a: str,
+    key_a: str,
+    path_b: str,
+    key_b: str,
+    method: str,
+) -> torch.Tensor:
+    if path_a == path_b:
+        with safe_open(path_a, framework="pt", device="cpu") as handle:
+            t0 = handle.get_tensor(key_a)
+            t1 = handle.get_tensor(key_b)
+    else:
+        t0 = _read_tensor(path_a, key_a)
+        t1 = _read_tensor(path_b, key_b)
+    return _merge_pair_tensors(t0, t1, method)
+
+
+def _read_and_merge_router_rows(
+    path: str,
+    name: str,
+    kept_indices: Sequence[int],
+    merge_partner: Mapping[int, int],
+) -> torch.Tensor:
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        tensor = handle.get_tensor(name)
+    orig_dtype = tensor.dtype
+    out = tensor.clone()
+    for keep_idx, drop_idx in merge_partner.items():
+        avg = 0.5 * (tensor[keep_idx].float() + tensor[drop_idx].float())
+        out[keep_idx] = avg.to(orig_dtype)
+    keep_tensor = torch.tensor(kept_indices, dtype=torch.long)
+    return out.index_select(0, keep_tensor).contiguous()
+
+
+def _compute_average_coactivation(
+    model_dir: str,
+    prompts: Sequence[str],
+    *,
+    device: Optional[str] = None,
+    max_length: int = 512,
+) -> Tuple[List[str], List[List[float]]]:
+    """Runs ``trace_routing`` over ``prompts`` and returns ``(experts, avg_coactivation_matrix)``."""
+    model, tokenizer = load_model(model_dir, device=device)
+    try:
+        config = model.config
+        text_cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+        max_pos = getattr(text_cfg, "max_position_embeddings", None) or getattr(
+            text_cfg, "n_positions", None
+        )
+        effective_max_length = min(max_length, int(max_pos)) if max_pos is not None else max_length
+
+        experts: List[str] = []
+        matrices: List[torch.Tensor] = []
+        for prompt in prompts:
+            trace = trace_routing(model, tokenizer, prompt, max_length=effective_max_length)
+            if not experts:
+                experts = list(trace.experts)
+            matrices.append(torch.tensor(trace.coactivation_matrix(), dtype=torch.float64))
+    finally:
+        del model
+        gc.collect()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if (
+                getattr(torch, "mps", None) is not None
+                and getattr(torch.backends, "mps", None) is not None
+                and torch.backends.mps.is_available()
+            ):
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+
+    avg = torch.stack(matrices, dim=0).mean(dim=0)
+    return experts, [[float(v) for v in row] for row in avg.tolist()]
+
+
+def _extract_expert_intermediate_sizes(
+    config: Mapping[str, Any], old_num_experts: int
+) -> Optional[List[int]]:
+    sizes = config.get("expert_intermediate_sizes")
+    if sizes is None and isinstance(config.get("text_config"), Mapping):
+        sizes = config["text_config"].get("expert_intermediate_sizes")
+    if isinstance(sizes, list) and len(sizes) == old_num_experts:
+        return [int(s) for s in sizes]
+    return None
+
+
+def merge_redundant_experts(
+    model_dir: str,
+    output_dir: Optional[str],
+    *,
+    pairs: Optional[Sequence[Tuple[Union[str, int], Union[str, int]]]] = None,
+    prompts: Optional[Sequence[str]] = None,
+    num_merges: int = 1,
+    method: str = "average",
+    device: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Consolidates redundant expert pairs in a MixtureKit ``traditional`` or ``btx`` MoE
+    checkpoint by merging expert weights (via FP32 ``"average"`` or ``"slerp"``) and
+    averaging the corresponding router rows, then streaming the compacted checkpoint to
+    ``output_dir``.
+
+    Parameters
+    ----------
+    model_dir: str
+        Local directory of the source MixtureKit checkpoint.
+    output_dir: str, optional
+        Destination directory for the consolidated checkpoint (may be ``None`` when
+        ``dry_run=True``).
+    pairs: sequence of (str | int, str | int), optional
+        Explicit disjoint pairs ``(keep, drop)`` of expert names or indices to merge.
+        Mutually exclusive with ``prompts``.
+    prompts: sequence of str, optional
+        Evaluation prompts used with :func:`trace_routing` to compute the average
+        co-activation matrix and greedily select the top ``num_merges`` highest
+        co-activating disjoint expert pairs.
+    num_merges: int, default=1
+        Number of disjoint pairs to merge when auto-selecting from ``prompts``.
+    method: str, default="average"
+        Weight merge method: ``"average"`` (``0.5 * (A + B)`` in FP32) or ``"slerp"``
+        (spherical linear interpolation at ``t=0.5`` with linear fallback when
+        ``|cos| > 0.9995``).
+    device: str, optional
+        Device for routing traces when ``prompts`` is provided.
+    dry_run: bool, default=False
+        If True, computes and returns the merge plan without writing any files.
+
+    Returns
+    -------
+    dict
+        Summary dict with keys: ``output_dir``, ``merged_pairs``, ``kept_experts``,
+        ``old_num_experts``, ``new_num_experts``, ``num_experts_per_tok``, ``method``,
+        ``dry_run``, ``coactivation_scores``.
+    """
+    if not os.path.isdir(model_dir):
+        raise ValueError(f"model_dir is not an existing local directory: {model_dir!r}")
+
+    config_file = os.path.join(model_dir, "config.json")
+    if not os.path.isfile(config_file):
+        raise ValueError(f"{model_dir} is not a model directory (no config.json)")
+    with open(config_file, "r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    moe_method = config.get("moe_method")
+    if moe_method == "bts":
+        raise ValueError(
+            "Expert merging is not supported for BTS models (moe_method='bts' uses coupled "
+            "parallel streams and stitch layers; supported methods: 'traditional', 'btx')."
+        )
+    if moe_method not in _SUPPORTED_PRUNE_METHODS:
+        raise ValueError(
+            f"Unsupported moe_method {moe_method!r} in {model_dir}; "
+            f"expected one of {_SUPPORTED_PRUNE_METHODS}"
+        )
+
+    if method not in _SUPPORTED_MERGE_METHODS:
+        raise ValueError(
+            f"Unsupported merge method {method!r}; expected one of {_SUPPORTED_MERGE_METHODS}"
+        )
+
+    if pairs is None and prompts is None:
+        raise ValueError("Specify either pairs or prompts to determine which experts to merge")
+    if pairs is not None and prompts is not None:
+        raise ValueError("Specify either pairs or prompts, not both")
+
+    old_num_experts = int(config.get("num_experts", 0))
+    if old_num_experts < 2:
+        raise ValueError(f"Cannot merge experts in a model with num_experts={old_num_experts}")
+
+    canonical_names = _expert_names_from_config(config)
+    raw_names = list(config.get("expert_names") or [])
+    model_ids = list(config.get("expert_model_ids") or [])
+
+    resolved_pairs: List[Tuple[int, int]] = []
+    coactivation_scores: Dict[str, float] = {}
+
+    if pairs is not None:
+        if isinstance(pairs, (str, bytes)) or not isinstance(pairs, Sequence) or len(pairs) == 0:
+            raise ValueError("pairs must be a non-empty sequence of (expert_a, expert_b) pairs")
+        used_indices: set = set()
+        for pair in pairs:
+            if isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence) or len(pair) != 2:
+                raise ValueError(f"Each merge pair must be a 2-element (a, b) tuple, got {pair!r}")
+            a = _resolve_drop_index(pair[0], canonical_names, raw_names, model_ids)
+            b = _resolve_drop_index(pair[1], canonical_names, raw_names, model_ids)
+            if a == b:
+                raise ValueError(
+                    f"Cannot self-merge expert {canonical_names[a]!r} (index {a}) with itself"
+                )
+            for idx in (a, b):
+                if idx in used_indices:
+                    raise ValueError(
+                        f"Expert {canonical_names[idx]!r} (index {idx}) appears in more than one "
+                        "merge pair; merge pairs must be disjoint"
+                    )
+            used_indices.add(a)
+            used_indices.add(b)
+            resolved_pairs.append((a, b))
+    else:
+        assert prompts is not None
+        if (
+            isinstance(prompts, (str, bytes))
+            or not isinstance(prompts, Sequence)
+            or len(prompts) == 0
+            or not all(isinstance(p, str) and p.strip() for p in prompts)
+        ):
+            raise ValueError("prompts must be a non-empty sequence of non-empty strings")
+        if isinstance(num_merges, bool) or not isinstance(num_merges, int) or num_merges < 1:
+            raise ValueError(f"num_merges must be a positive integer, got {num_merges!r}")
+        if old_num_experts - num_merges < 2:
+            raise ValueError(
+                f"Merging {num_merges} pair(s) out of {old_num_experts} experts would leave "
+                f"{old_num_experts - num_merges} expert(s); at least 2 experts must remain for a valid MoE."
+            )
+        if 2 * num_merges > old_num_experts:
+            raise ValueError(
+                f"Cannot select {num_merges} disjoint merge pairs from {old_num_experts} experts "
+                f"(maximum disjoint pairs: {old_num_experts // 2})."
+            )
+
+        _traced_experts, avg_coact = _compute_average_coactivation(
+            model_dir, prompts, device=device
+        )
+        candidates: List[Tuple[float, int, int]] = []
+        for i in range(old_num_experts):
+            for j in range(i + 1, old_num_experts):
+                candidates.append((float(avg_coact[i][j]), i, j))
+        candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+        used_indices = set()
+        for score, i, j in candidates:
+            if i in used_indices or j in used_indices:
+                continue
+            used_indices.add(i)
+            used_indices.add(j)
+            resolved_pairs.append((i, j))
+            coactivation_scores[f"{canonical_names[i]}+{canonical_names[j]}"] = float(score)
+            if len(resolved_pairs) == num_merges:
+                break
+
+    new_num_experts = old_num_experts - len(resolved_pairs)
+    if new_num_experts < 2:
+        raise ValueError(
+            f"Merging {len(resolved_pairs)} pair(s) out of {old_num_experts} experts would leave "
+            f"{new_num_experts} expert(s); at least 2 experts must remain for a valid MoE."
+        )
+
+    # Reject merging two experts of different widths when heterogeneous expert_intermediate_sizes exist
+    inter_sizes = _extract_expert_intermediate_sizes(config, old_num_experts)
+    if inter_sizes is not None:
+        for keep_idx, drop_idx in resolved_pairs:
+            if inter_sizes[keep_idx] != inter_sizes[drop_idx]:
+                raise ValueError(
+                    f"Cannot merge heterogeneous experts {canonical_names[keep_idx]!r} "
+                    f"(index {keep_idx}, intermediate_size={inter_sizes[keep_idx]}) and "
+                    f"{canonical_names[drop_idx]!r} (index {drop_idx}, "
+                    f"intermediate_size={inter_sizes[drop_idx]}): experts have different widths "
+                    "(expert_intermediate_sizes mismatch)."
+                )
+
+    merge_partner: Dict[int, int] = {keep_idx: drop_idx for keep_idx, drop_idx in resolved_pairs}
+    drop_to_keep: Dict[int, int] = {drop_idx: keep_idx for keep_idx, drop_idx in resolved_pairs}
+    drop_set = set(drop_to_keep)
+    kept_indices = [i for i in range(old_num_experts) if i not in drop_set]
+
+    old_top_k = int(config.get("num_experts_per_tok", 2))
+    new_top_k = min(old_top_k, new_num_experts)
+    kept_experts = [
+        f"{canonical_names[i]}+{canonical_names[merge_partner[i]]}"
+        if i in merge_partner
+        else canonical_names[i]
+        for i in kept_indices
+    ]
+    merged_pairs = [
+        (canonical_names[keep_idx], canonical_names[drop_idx])
+        for keep_idx, drop_idx in resolved_pairs
+    ]
+
+    summary = {
+        "output_dir": output_dir,
+        "merged_pairs": merged_pairs,
+        "kept_experts": kept_experts,
+        "old_num_experts": old_num_experts,
+        "new_num_experts": new_num_experts,
+        "num_experts_per_tok": new_top_k,
+        "method": method,
+        "dry_run": bool(dry_run),
+        "coactivation_scores": coactivation_scores,
+    }
+    if dry_run:
+        return summary
+
+    if not isinstance(output_dir, str) or not output_dir.strip():
+        raise ValueError(f"output_dir must be a non-empty path string, got {output_dir!r}")
+    if os.path.exists(output_dir) and not os.path.isdir(output_dir):
+        raise ValueError(f"{output_dir} exists and is not a directory")
+    real_model = os.path.realpath(model_dir)
+    real_out = os.path.realpath(output_dir)
+    try:
+        is_ancestor = os.path.commonpath([real_out, real_model]) == real_out
+    except ValueError:
+        is_ancestor = False
+    if real_out == real_model or is_ancestor:
+        raise ValueError(
+            f"output_dir ({output_dir}) must be a different directory from model_dir ({model_dir})"
+        )
+
+    weight_files = _weight_files(model_dir)
+    all_keys: List[str] = []
+    shard_meta: List[Tuple[str, List[Tuple[str, Tuple[int, ...], torch.dtype]]]] = []
+    key_to_location: Dict[str, Tuple[str, Tuple[int, ...], torch.dtype]] = {}
+    for file in weight_files:
+        path = os.path.join(model_dir, file)
+        items = []
+        with safe_open(path, framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                info = handle.get_slice(key)
+                shape = tuple(info.get_shape())
+                dtype = _FROM_SAFETENSORS[info.get_dtype()]
+                all_keys.append(key)
+                items.append((key, shape, dtype))
+                key_to_location[key] = (path, shape, dtype)
+        shard_meta.append((path, items))
+
+    routed_prefixes = _collect_routed_prefixes(all_keys, moe_method)
+    old_to_new = {old_idx: new_idx for new_idx, old_idx in enumerate(kept_indices)}
+    expert_re = _TRADITIONAL_EXPERT_RE if moe_method == "traditional" else _BTX_EXPERT_RE
+
+    entries = []
+    for path, items in shard_meta:
+        for key, shape, dtype in items:
+            match = expert_re.match(key)
+            if match:
+                prefix, idx_str, suffix = match.group(1), match.group(2), match.group(3)
+                old_idx = int(idx_str)
+                if old_idx in drop_set:
+                    keep_partner = drop_to_keep[old_idx]
+                    keep_key = f"{prefix}{keep_partner}{suffix}"
+                    if keep_key not in key_to_location:
+                        raise ValueError(
+                            f"Missing partner expert tensor {keep_key!r} for {key!r}"
+                        )
+                    continue
+
+                new_key = f"{prefix}{old_to_new[old_idx]}{suffix}"
+                if old_idx in merge_partner:
+                    partner_idx = merge_partner[old_idx]
+                    partner_key = f"{prefix}{partner_idx}{suffix}"
+                    if partner_key not in key_to_location:
+                        raise ValueError(
+                            f"Missing partner expert tensor {partner_key!r} required to merge "
+                            f"with {key!r}"
+                        )
+                    partner_path, partner_shape, _partner_dtype = key_to_location[partner_key]
+                    if shape != partner_shape:
+                        raise ValueError(
+                            f"Cannot merge heterogeneous experts {canonical_names[old_idx]!r} "
+                            f"(index {old_idx}) and {canonical_names[partner_idx]!r} "
+                            f"(index {partner_idx}): tensor {key!r} has shape {shape} while "
+                            f"{partner_key!r} has shape {partner_shape}."
+                        )
+                    entries.append((
+                        new_key,
+                        shape,
+                        dtype,
+                        lambda pa=path, ka=key, pb=partner_path, kb=partner_key, m=method: (
+                            _read_and_merge_tensors(pa, ka, pb, kb, m)
+                        ),
+                    ))
+                else:
+                    entries.append((
+                        new_key,
+                        shape,
+                        dtype,
+                        lambda p=path, k=key: _read_tensor(p, k),
+                    ))
+                continue
+
+            if _is_router_tensor_to_slice(key, shape, old_num_experts, routed_prefixes, moe_method):
+                new_shape = (new_num_experts, *shape[1:])
+                entries.append((
+                    key,
+                    new_shape,
+                    dtype,
+                    lambda p=path, k=key, ki=kept_indices, mp=merge_partner: (
+                        _read_and_merge_router_rows(p, k, ki, mp)
+                    ),
+                ))
+                continue
+
+            entries.append((
+                key,
+                shape,
+                dtype,
+                lambda p=path, k=key: _read_tensor(p, k),
+            ))
+
+    new_config = copy.deepcopy(config)
+    new_config["num_experts"] = new_num_experts
+    new_config["num_experts_per_tok"] = new_top_k
+    if (
+        isinstance(new_config.get("expert_names"), list)
+        and len(new_config["expert_names"]) == old_num_experts
+    ):
+        orig_names = new_config["expert_names"]
+        new_expert_names = [
+            f"{orig_names[i]}+{orig_names[merge_partner[i]]}"
+            if i in merge_partner
+            else orig_names[i]
+            for i in kept_indices
+        ]
+    else:
+        new_expert_names = list(kept_experts)
+    new_config["expert_names"] = new_expert_names
+
+    if "expert_model_ids" in new_config:
+        new_config["expert_model_ids"] = _slice_if_matching_length(
+            new_config["expert_model_ids"], old_num_experts, kept_indices
+        )
+    if "expert_is_local" in new_config:
+        new_config["expert_is_local"] = _slice_if_matching_length(
+            new_config["expert_is_local"], old_num_experts, kept_indices
+        )
+    if "experts" in new_config:
+        sliced_experts = _slice_if_matching_length(
+            new_config["experts"], old_num_experts, kept_indices
+        )
+        if isinstance(sliced_experts, list) and len(sliced_experts) == new_num_experts:
+            for new_pos, old_idx in enumerate(kept_indices):
+                if old_idx in merge_partner and isinstance(sliced_experts[new_pos], dict):
+                    if "expert_name" in sliced_experts[new_pos]:
+                        sliced_experts[new_pos]["expert_name"] = new_expert_names[new_pos]
+        new_config["experts"] = sliced_experts
+    if "expert_intermediate_sizes" in new_config:
+        new_config["expert_intermediate_sizes"] = _slice_if_matching_length(
+            new_config["expert_intermediate_sizes"], old_num_experts, kept_indices
+        )
+    if (
+        isinstance(new_config.get("text_config"), dict)
+        and "expert_intermediate_sizes" in new_config["text_config"]
+    ):
+        new_config["text_config"]["expert_intermediate_sizes"] = _slice_if_matching_length(
+            new_config["text_config"]["expert_intermediate_sizes"],
+            old_num_experts,
+            kept_indices,
+        )
+
+    mk_config_src = os.path.join(model_dir, "mixturekit_config.json")
+    updated_mk_config: Optional[Dict[str, Any]] = None
+    if os.path.isfile(mk_config_src):
+        with open(mk_config_src, "r", encoding="utf-8") as f:
+            mk_config = json.load(f)
+        if isinstance(mk_config, dict):
+            updated_mk_config = copy.deepcopy(mk_config)
+            if "experts" in updated_mk_config:
+                sliced_mk = _slice_if_matching_length(
+                    updated_mk_config["experts"], old_num_experts, kept_indices
+                )
+                if isinstance(sliced_mk, list) and len(sliced_mk) == new_num_experts:
+                    for new_pos, old_idx in enumerate(kept_indices):
+                        if old_idx in merge_partner and isinstance(sliced_mk[new_pos], dict):
+                            if "expert_name" in sliced_mk[new_pos]:
+                                sliced_mk[new_pos]["expert_name"] = new_expert_names[new_pos]
+                updated_mk_config["experts"] = sliced_mk
+            if "expert_weights" in updated_mk_config:
+                updated_mk_config["expert_weights"] = _slice_if_matching_length(
+                    updated_mk_config["expert_weights"], old_num_experts, kept_indices
+                )
+            if "expert_intermediate_sizes" in updated_mk_config:
+                updated_mk_config["expert_intermediate_sizes"] = _slice_if_matching_length(
+                    updated_mk_config["expert_intermediate_sizes"], old_num_experts, kept_indices
+                )
+            if "num_experts" in updated_mk_config:
+                updated_mk_config["num_experts"] = new_num_experts
+            if "num_splits" in updated_mk_config:
+                updated_mk_config["num_splits"] = new_num_experts
+            if "num_experts_per_tok" in updated_mk_config:
+                updated_mk_config["num_experts_per_tok"] = new_top_k
+
+    output_abs = os.path.abspath(output_dir)
+    parent_dir = os.path.dirname(output_abs)
+    os.makedirs(parent_dir, exist_ok=True)
+    staging_dir = tempfile.mkdtemp(prefix=".mixturekit-merge-", dir=parent_dir)
     try:
         write_safetensors(staging_dir, entries)
         _copy_non_weight_files(

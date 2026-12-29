@@ -16,6 +16,7 @@ import inspect as py_inspect
 import json
 import math
 import os
+import re
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -121,47 +122,133 @@ def _instantiate_for_count(config: Any) -> Any:
                 raise
 
 
+_EXPERT_INDEX_RE = re.compile(r"(?:^|\.)experts\.(?:expert_)?(\d+)\.")
+_INTER_DIM0_SUFFIXES = (
+    ".gate_proj.weight",
+    ".gate_proj.bias",
+    ".up_proj.weight",
+    ".up_proj.bias",
+    ".w1.weight",
+    ".w1.bias",
+    ".w3.weight",
+    ".w3.bias",
+    ".fc1.weight",
+    ".fc1.bias",
+)
+_INTER_DIM1_SUFFIXES = (
+    ".down_proj.weight",
+    ".w2.weight",
+    ".fc2.weight",
+)
+
+
 def count_parameters(model_id: str) -> Tuple[int, int]:
     """
     The number of parameters of a model and the number used for every token: for BTX,
     traditional MoE, and native exported MoEs (e.g. Mixtral, Qwen3-MoE, Qwen2-MoE,
     Granite-MoE), the routed experts count num_experts_per_tok / num_experts times.
+    Supports heterogeneous ``expert_intermediate_sizes`` by computing exact total
+    parameters and expected active parameters across differing expert widths.
     """
     from transformers import AutoConfig
 
     config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
     model = _instantiate_for_count(config)
-    total = shared = 0
-    for name, param in model.named_parameters():
-        total += param.numel()
-        if ".experts." not in name:
-            shared += param.numel()
+    raw_params = [(name, tuple(param.shape), param.numel()) for name, param in model.named_parameters()]
     del model
     gc.collect()
 
+    raw_expert_widths = getattr(config, "expert_intermediate_sizes", None)
+    if raw_expert_widths is None and text_config is not config:
+        raw_expert_widths = getattr(text_config, "expert_intermediate_sizes", None)
+    expert_widths = (
+        [int(w) for w in raw_expert_widths]
+        if isinstance(raw_expert_widths, (list, tuple))
+        and len(raw_expert_widths) > 0
+        and all(isinstance(w, int) and not isinstance(w, bool) and w > 0 for w in raw_expert_widths)
+        else None
+    )
+    heterogeneous_widths = expert_widths is not None and len(set(expert_widths)) > 1
+    base_inter = getattr(config, "intermediate_size", None)
+    if base_inter is None and text_config is not config:
+        base_inter = getattr(text_config, "intermediate_size", None)
+
+    # Check whether the instantiated meta model already reflects heterogeneous widths
+    needs_width_adjustment = False
+    if heterogeneous_widths and expert_widths is not None and isinstance(base_inter, int) and base_inter > 0:
+        observed_widths: Dict[int, int] = {}
+        for name, shape, _ in raw_params:
+            match = _EXPERT_INDEX_RE.search(name)
+            if not match:
+                continue
+            idx = int(match.group(1))
+            if idx in observed_widths:
+                continue
+            if name.endswith(_INTER_DIM0_SUFFIXES) and len(shape) >= 1:
+                observed_widths[idx] = shape[0]
+            elif name.endswith(_INTER_DIM1_SUFFIXES) and len(shape) >= 2:
+                observed_widths[idx] = shape[1]
+        if observed_widths and all(
+            0 <= idx < len(expert_widths) and w == base_inter
+            for idx, w in observed_widths.items()
+        ) and any(
+            0 <= idx < len(expert_widths) and w != expert_widths[idx]
+            for idx, w in observed_widths.items()
+        ):
+            needs_width_adjustment = True
+
+    total = 0
+    shared = 0
+    for name, shape, numel in raw_params:
+        is_routed = (
+            ".experts." in name
+            or name.startswith("experts.")
+            or ".block_sparse_moe.input_linear" in name
+            or ".block_sparse_moe.output_linear" in name
+        )
+        effective_numel = numel
+        if is_routed and needs_width_adjustment and expert_widths is not None and isinstance(base_inter, int):
+            match = _EXPERT_INDEX_RE.search(name)
+            if match:
+                idx = int(match.group(1))
+                if 0 <= idx < len(expert_widths):
+                    target_w = expert_widths[idx]
+                    if name.endswith(_INTER_DIM0_SUFFIXES) and len(shape) >= 1 and shape[0] == base_inter:
+                        effective_numel = math.prod((target_w, *shape[1:]))
+                    elif name.endswith(_INTER_DIM1_SUFFIXES) and len(shape) >= 2 and shape[1] == base_inter:
+                        effective_numel = math.prod((shape[0], target_w, *shape[2:]))
+        total += effective_numel
+        if not is_routed:
+            shared += effective_numel
+
+    routed = total - shared
     method = getattr(config, "moe_method", None)
     if method == "bts":
-        active = total  # BTS runs every expert in parallel
+        active: float = float(total)  # BTS runs every expert in parallel
     elif method in ("btx", "traditional"):
-        n_experts = getattr(config, "num_experts", None)
+        n_experts = getattr(config, "num_experts", None) or (
+            len(expert_widths) if expert_widths is not None else None
+        )
         top_k = getattr(config, "num_experts_per_tok", None)
         if n_experts and top_k:
-            active = shared + (total - shared) * top_k / n_experts
+            # Expected active parameters under uniform top-k routing:
+            # shared + sum_e (top_k / n_experts) * routed_e = shared + routed * top_k / n_experts
+            active = shared + routed * top_k / n_experts
         else:
-            active = total
+            active = float(total)
     else:
         # Native MoE models (exported Mixtral, Qwen3-MoE, Qwen2-MoE, Granite-MoE, etc.)
-        text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
         n_experts = (
             getattr(text_config, "num_local_experts", None)
             or getattr(text_config, "num_experts", None)
             or getattr(text_config, "n_routed_experts", None)
         )
         top_k = getattr(text_config, "num_experts_per_tok", None)
-        if n_experts and top_k and total > shared:
-            active = shared + (total - shared) * top_k / n_experts
+        if n_experts and top_k and routed > 0:
+            active = shared + routed * top_k / n_experts
         else:
-            active = total
+            active = float(total)
     return total, int(active)
 
 

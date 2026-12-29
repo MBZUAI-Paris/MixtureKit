@@ -19,6 +19,7 @@ import json
 import math
 import os
 import platform
+import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -127,6 +128,15 @@ def _is_finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+_MLP_EXPERT_WIDTH_RE = re.compile(
+    r"\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
+)
+
+
+def _has_heterogeneous_widths(sizes: Any) -> bool:
+    return isinstance(sizes, (list, tuple)) and len(sizes) > 1 and len(set(sizes)) > 1
+
+
 def _export_eligibility(
     moe_method: Optional[str],
     base_model_class: Optional[str],
@@ -144,6 +154,12 @@ def _export_eligibility(
 
     if config_dict.get("preserve_vision"):
         return "none", "Multimodal (preserve_vision=True) checkpoints have no native text-only MoE export target"
+
+    raw_widths = config_dict.get("expert_intermediate_sizes")
+    if raw_widths is None and isinstance(config_dict.get("text_config"), dict):
+        raw_widths = config_dict["text_config"].get("expert_intermediate_sizes")
+    if _has_heterogeneous_widths(raw_widths):
+        return "none", "heterogeneous expert widths have no native HF MoE format"
 
     if not base_model_class or base_model_class not in TARGETS:
         supported = ", ".join(sorted(TARGETS))
@@ -439,6 +455,9 @@ def inspect_config(
         vocab_size = getattr(model.config, "vocab_size", None)
         if vocab_size is None:
             vocab_size = getattr(text_cfg, "vocab_size", None)
+        inter_size = getattr(model.config, "intermediate_size", None)
+        if inter_size is None:
+            inter_size = getattr(text_cfg, "intermediate_size", None)
         expert_meta.append(
             {
                 "name": entry.get("expert_name") or adapter_id or entry["model_id"],
@@ -450,6 +469,7 @@ def inspect_config(
                 "config_dict": model.config.to_dict(),
                 "text_config_dict": text_cfg.to_dict() if text_cfg is not model.config else model.config.to_dict(),
                 "vocab_size": vocab_size,
+                "intermediate_size": inter_size,
                 "tensors": tensors,
                 "tied_copies": tied_copies,
             }
@@ -475,6 +495,32 @@ def inspect_config(
             raise ValueError(
                 f"BTS needs experts with the same vocabulary, found vocabulary sizes {sorted(vocab_sizes)}"
             )
+
+    cfg_inter_sizes = config.get("expert_intermediate_sizes")
+    detected_inter_sizes = [m["intermediate_size"] for m in expert_meta]
+    if cfg_inter_sizes is not None:
+        if (
+            not isinstance(cfg_inter_sizes, (list, tuple))
+            or len(cfg_inter_sizes) != num_experts
+            or not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in cfg_inter_sizes)
+        ):
+            raise ValueError(
+                f"expert_intermediate_sizes must be a list of {num_experts} positive integers, "
+                f"got {cfg_inter_sizes!r}"
+            )
+        expert_intermediate_sizes: Optional[List[int]] = [int(x) for x in cfg_inter_sizes]
+    elif all(
+        isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in detected_inter_sizes
+    ):
+        expert_intermediate_sizes = [int(x) for x in detected_inter_sizes]
+    else:
+        expert_intermediate_sizes = None
+    heterogeneous_widths = _has_heterogeneous_widths(expert_intermediate_sizes)
+    if heterogeneous_widths and moe_method == "btx":
+        raise ValueError(
+            f"Experts have differing intermediate_size values ({expert_intermediate_sizes}); "
+            "heterogeneous expert widths are only supported when moe_method='traditional'."
+        )
 
     # Select reference config (largest vocab, matching MoeExperts)
     selected_idx = 0
@@ -569,6 +615,7 @@ def inspect_config(
             largest_tensor_bytes = max(largest_tensor_bytes, matrix_bytes)
     else:
         routed_module_in_features: Dict[str, int] = {}
+        expert_routed_params = [0] * num_experts
         for name in ordered_names:
             first_shape, first_dtype = expert_meta[0]["tensors"][name]
             out_dtype = torch_dtype if first_dtype.is_floating_point else first_dtype
@@ -583,6 +630,7 @@ def inspect_config(
                     largest_tensor_bytes = max(largest_tensor_bytes, nbytes)
                     if name not in meta["tied_copies"]:
                         routed_params += numel
+                        expert_routed_params[idx] += numel
                 if moe_method == "btx" and name.endswith(".weight") and len(first_shape) >= 2:
                     module_prefix = name.rpartition(".")[0]
                     routed_module_in_features.setdefault(module_prefix, first_shape[-1])
@@ -621,13 +669,27 @@ def inspect_config(
             router_params = len(resolved_layers_index) * num_experts * hidden_size
 
         # Optional always-active shared expert (if configured)
-        has_shared_expert = config.get("shared_expert") is not None or bool(
+        shared_expert_spec = config.get("shared_expert")
+        has_shared_expert = shared_expert_spec is not None or bool(
             config.get("has_shared_expert", False)
         )
         if has_shared_expert and num_experts > 0:
-            one_expert_mlp = routed_params // num_experts
+            if (
+                isinstance(shared_expert_spec, int)
+                and not isinstance(shared_expert_spec, bool)
+                and 0 <= shared_expert_spec < num_experts
+            ):
+                one_expert_mlp = expert_routed_params[shared_expert_spec]
+            else:
+                one_expert_mlp = routed_params // num_experts
             shared_params += one_expert_mlp
             planned_sizes.append(one_expert_mlp * torch_dtype.itemsize)
+
+        if heterogeneous_widths and use_batched_experts:
+            warnings_list.append(
+                "use_batched_experts=True requires uniform expert widths; heterogeneous experts "
+                "use per-expert sequential dispatch."
+            )
 
         alpha = float(config.get("alpha", 0.0) or 0.0)
         if top_k == num_experts and alpha > 0:
@@ -650,6 +712,8 @@ def inspect_config(
     export_cfg = dict(ref_config_dict)
     if preserve_vision:
         export_cfg["preserve_vision"] = True
+    if heterogeneous_widths and expert_intermediate_sizes is not None:
+        export_cfg["expert_intermediate_sizes"] = expert_intermediate_sizes
     export_target, export_reason = _export_eligibility(moe_method, base_model_class, export_cfg)
 
     resolved_router_layers = (
@@ -668,6 +732,11 @@ def inspect_config(
         "dtype": resolved_dtype,
         "num_experts": num_experts,
         "num_experts_per_tok": top_k if moe_method != "bts" else num_experts,
+        "expert_intermediate_sizes": (
+            expert_intermediate_sizes
+            if (heterogeneous_widths or cfg_inter_sizes is not None)
+            else None
+        ),
         "alpha": config.get("alpha", 0.0),
         "router_top_p": router_top_p,
         "expert_capacity_factor": expert_capacity_factor,
@@ -690,6 +759,11 @@ def inspect_config(
                 "is_local": m["is_local"],
                 "vocab_size": m["vocab_size"],
                 "adapter_id": m["adapter_id"],
+                **(
+                    {"intermediate_size": m["intermediate_size"]}
+                    if heterogeneous_widths and m["intermediate_size"] is not None
+                    else {}
+                ),
                 **(
                     {"adapter_is_local": m["adapter_is_local"]}
                     if m["adapter_id"] is not None
@@ -777,6 +851,7 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
     router_count = 0
     stitch_count = 0
     has_vision_weights = False
+    inferred_widths: Dict[int, int] = {}
 
     for path in weight_files:
         with safe_open(path, framework="pt") as handle:
@@ -796,6 +871,12 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
                     or ".block_sparse_moe.output_linear" in key
                 ):
                     routed_parameters += numel
+                    width_match = _MLP_EXPERT_WIDTH_RE.search(key)
+                    if width_match and len(shape) == 2:
+                        e_idx = int(width_match.group(1))
+                        proj = width_match.group(2)
+                        if e_idx not in inferred_widths:
+                            inferred_widths[e_idx] = int(shape[1] if proj == "down_proj" else shape[0])
                 if key.endswith(".gate.weight") or key.endswith(".router.layer.weight"):
                     router_count += 1
                 if ".stitches." in key:
@@ -890,9 +971,35 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
     )
     needs_upgrade = is_mixturekit and not bool(base_model_class)
 
+    raw_expert_widths = config.get("expert_intermediate_sizes")
+    if raw_expert_widths is None and isinstance(config.get("text_config"), dict):
+        raw_expert_widths = config["text_config"].get("expert_intermediate_sizes")
+    if raw_expert_widths is None and build:
+        raw_expert_widths = build.get("expert_intermediate_sizes")
+    expert_intermediate_sizes: Optional[List[int]] = (
+        [int(x) for x in raw_expert_widths]
+        if isinstance(raw_expert_widths, (list, tuple))
+        and len(raw_expert_widths) > 0
+        and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in raw_expert_widths)
+        else None
+    )
+    if (
+        expert_intermediate_sizes is None
+        and moe_method == "traditional"
+        and num_experts
+        and len(inferred_widths) == int(num_experts)
+        and all(i in inferred_widths for i in range(int(num_experts)))
+    ):
+        candidate_widths = [inferred_widths[i] for i in range(int(num_experts))]
+        if _has_heterogeneous_widths(candidate_widths):
+            expert_intermediate_sizes = candidate_widths
+    heterogeneous_widths = _has_heterogeneous_widths(expert_intermediate_sizes)
+
     export_cfg = dict(config)
     if preserve_vision:
         export_cfg["preserve_vision"] = True
+    if expert_intermediate_sizes is not None:
+        export_cfg["expert_intermediate_sizes"] = expert_intermediate_sizes
     export_target, export_reason = _export_eligibility(moe_method, base_model_class, export_cfg)
 
     warnings_list: List[str] = []
@@ -922,6 +1029,7 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
         "use_batched_experts": use_batched_experts,
         "num_experts": num_experts,
         "num_experts_per_tok": top_k,
+        "expert_intermediate_sizes": expert_intermediate_sizes,
         "alpha": config.get("alpha"),
         "router_top_p": config.get("router_top_p"),
         "expert_capacity_factor": config.get("expert_capacity_factor"),
@@ -934,6 +1042,13 @@ def inspect_checkpoint(model_dir: str) -> Dict[str, Any]:
             {
                 "name": expert_names[i] if i < len(expert_names) else f"expert {i}",
                 "model_id": model_ids[i] if i < len(model_ids) else None,
+                **(
+                    {"intermediate_size": expert_intermediate_sizes[i]}
+                    if heterogeneous_widths
+                    and expert_intermediate_sizes is not None
+                    and i < len(expert_intermediate_sizes)
+                    else {}
+                ),
                 **(
                     {"adapter_id": adapter_ids[i]}
                     if i < len(adapter_ids) and adapter_ids[i] is not None
@@ -1101,8 +1216,13 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
         for i, ex in enumerate(report["experts"]):
             loc = "local" if ex.get("is_local") else "hub"
             vocab = f", vocab={ex['vocab_size']}" if ex.get("vocab_size") else ""
+            inter = f", inter={ex['intermediate_size']}" if ex.get("intermediate_size") else ""
             adapter = f", adapter={ex['adapter_id']}" if ex.get("adapter_id") else ""
-            lines.append(f"    [{i}] {ex['name']} ({loc}{vocab}{adapter})")
+            lines.append(f"    [{i}] {ex['name']} ({loc}{vocab}{inter}{adapter})")
+        if _has_heterogeneous_widths(report.get("expert_intermediate_sizes")):
+            lines.append(
+                f"  Expert widths:     {report['expert_intermediate_sizes']} (heterogeneous)"
+            )
         if report.get("has_lora_adapters"):
             fusion_mode = (
                 "streaming (no peft required)"
@@ -1167,8 +1287,17 @@ def format_inspect_report(report: Dict[str, Any]) -> str:
             suffix = f" (top-{top_k} per token)" if top_k and report["moe_method"] != "bts" else ""
             lines.append(f"  Experts:           {report['num_experts']}{suffix}")
             for i, ex in enumerate(report.get("experts") or []):
-                adapter_note = f" (adapter={ex['adapter_id']})" if ex.get("adapter_id") else ""
-                lines.append(f"    [{i}] {ex['name']}{adapter_note}")
+                parts = []
+                if ex.get("intermediate_size"):
+                    parts.append(f"inter={ex['intermediate_size']}")
+                if ex.get("adapter_id"):
+                    parts.append(f"adapter={ex['adapter_id']}")
+                note = f" ({', '.join(parts)})" if parts else ""
+                lines.append(f"    [{i}] {ex['name']}{note}")
+            if _has_heterogeneous_widths(report.get("expert_intermediate_sizes")):
+                lines.append(
+                    f"  Expert widths:     {report['expert_intermediate_sizes']} (heterogeneous)"
+                )
         lines.append(
             f"  Parameters:        {_human_params(report['total_parameters'])} total | "
             f"{_human_params(report['active_parameters'])} active ({report['active_percent']:.1f}%)"
