@@ -2,9 +2,10 @@
 
 **Turn the fine-tuned models you already have into one Mixture-of-Experts model.**
 
-MixtureKit merges Hugging Face checkpoints that share an architecture (e.g. a base model and its
-math, code or language fine-tunes) into a single MoE model, trains the routers that pick the
-experts for every token, and shows which expert every token uses.
+MixtureKit merges Hugging Face checkpoints (or PEFT LoRA adapters) that share an architecture
+(e.g. a base model and its math, code or language fine-tunes) into a single MoE model, trains
+or calibrates the routers that pick the experts for every token, and lets you inspect and steer
+routing live in [MixtureKit Studio](https://mbzuai-paris.github.io/MixtureKit/studio/).
 
 ```bash
 pip install "mixturekit[train,vis]"

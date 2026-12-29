@@ -50,13 +50,30 @@ jobs:
           HF_HUB_OFFLINE: "1"
         run: python -m pytest -rs
 
+  studio-web:
+    name: Studio frontend (TypeScript + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Typecheck and build MixtureKit Studio
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
   extras:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {extra: "vis", target: "tests/test_routing.py"}
+          - {extra: "vis", target: "tests/test_routing.py tests/test_routing_diff.py tests/test_studio_api.py"}
+          - {extra: "studio", target: "tests/test_studio_api.py"}
           - {extra: "bench", target: "tests/test_benchmark.py"}
           - {extra: "train", target: "tests/test_training.py tests/test_cli.py"}
     name: extras [${{ matrix.extra }}]

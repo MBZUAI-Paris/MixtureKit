@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://pypi.org/project/mixturekit/"><img alt="PyPI" src="https://img.shields.io/pypi/v/mixturekit"></a>
   <a href="https://github.com/MBZUAI-Paris/MixtureKit/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/MBZUAI-Paris/MixtureKit/actions/workflows/tests.yml/badge.svg"></a>
+  <a href="https://mbzuai-paris.github.io/MixtureKit/studio/"><img alt="Interactive Studio Demo" src="https://img.shields.io/badge/Studio-Interactive%20Demo-10b981"></a>
   <a href="https://mbzuai-paris.github.io/MixtureKit/"><img alt="Docs" src="https://img.shields.io/badge/docs-online-blue"></a>
   <a href="https://aclanthology.org/2026.acl-demo.15/"><img alt="ACL 2026 Demo" src="https://img.shields.io/badge/ACL%202026-System%20Demonstrations-red"></a>
   <a href="https://arxiv.org/abs/2512.12121"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2512.12121-b31b1b"></a>
@@ -19,33 +20,36 @@
   <a href="https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/build_your_own_moe.ipynb"><img alt="Open In Colab" src="https://colab.research.google.com/assets/colab-badge.svg"></a>
 </p>
 
-You have a base model and a few fine-tunes of it: one for math, one for code, one for a
-language. MixtureKit composes them into a single Mixture-of-Experts model whose routers
-learn, token by token, which expert to use, and shows you what they learned.
+You have a base model and a few fine-tunes (or LoRA adapters) of it: one for math, one for code,
+one for a language. MixtureKit composes them into a single Mixture-of-Experts model whose routers
+learn, token by token, which expert to use — and lets you inspect, steer, benchmark, and export it natively.
 
 ```bash
 pip install "mixturekit[train,vis]"
 
-mixturekit build examples/configs/della_multi_slerp_qwen3.yaml --dry-run  # preview sizes & RAM first
-mixturekit build examples/configs/della_multi_slerp_qwen3.yaml            # DELLA / Multi-SLERP + vocab alignment (or LoRA: lora_to_moe_qwen3.yaml)
-# or sparse-upcycle a single dense model into fine-grained experts:
-# mixturekit upcycle Qwen/Qwen3-0.6B qwen3_upcycled --num-splits 4 --top-k 2 --shared-expert
-mixturekit calibrate models_merge/qwen3_della_moe --method ridge --output qwen3_della_moe-cal  # fast router fit
-# or full gradient router training: mixturekit train my_training.yaml
-mixturekit expand qwen3_della_moe-cal qwen3_della_moe-expanded --add-experts 1 --prompts examples/corpus_prompts.yaml
-mixturekit steer qwen3_della_moe-cal --pos pos_prompts.txt --neg neg_prompts.txt  # SteerMoE (ICLR 2026) behavioral discovery
-mixturekit compress qwen3_della_moe-cal qwen3_della_moe-d2 --rank 16              # D²-MoE Delta-SVD expert compression
-mixturekit studio qwen3_della_moe-cal --compare models_merge/qwen3_della_moe      # MixtureKit Studio (React + FastAPI)
-mixturekit visualize qwen3_della_moe-cal --prompts-file examples/corpus_prompts.yaml --html report.html
-# or compare before vs. after on a single prompt (or use --backend streamlit for the legacy app):
-# mixturekit visualize models_merge/qwen3_della_moe --compare qwen3_della_moe-cal --text "Prove O(log n) binary search."
-mixturekit audit-quant qwen3_della_moe-cal --format mxfp4 --prompts examples/corpus_prompts.yaml
-# or consolidate redundant co-activating experts via Sub-MoE subspace SVD:
-# mixturekit merge-experts qwen3_della_moe-cal --method subspace_svd --prompts examples/corpus_prompts.yaml --output qwen3_della_moe-merged
-mixturekit export qwen3_della_moe-cal qwen3_della_moe-native --verify --verify-logits --gguf-script
-mixturekit serve-config qwen3_della_moe-native qwen3_della_moe-serve      # vLLM (+ out-of-tree plugin), SGLang, FastAPI & 2-stage imatrix GGUF / Ollama
-mixturekit push qwen3_della_moe-cal my-org/my-moe                         # share it, with a model card
+mixturekit build examples/configs/traditional_qwen3.yaml       # merge experts (or LoRA adapters) on a laptop
+mixturekit calibrate models_merge/qwen3moe2x --method ridge    # fit routers in seconds (or: mixturekit train)
+mixturekit studio models_merge/qwen3moe2x                      # 60fps React Studio: routing, SteerMoE & PNG cards
+mixturekit export models_merge/qwen3moe2x qwen3-native --verify --gguf-script  # native Mixtral/Qwen/OLMoE -> GGUF/vLLM
+mixturekit push models_merge/qwen3moe2x my-org/my-moe          # upload to HF Hub with auto-generated model card
 ```
+
+<details>
+<summary><b>More CLI workflows</b> (dry-run, sparse upcycling, SteerMoE discovery, Delta-SVD compression, progressive expansion, MXFP4 audit & serving bundles)</summary>
+
+```bash
+mixturekit build examples/configs/della_multi_slerp_qwen3.yaml --dry-run
+mixturekit upcycle Qwen/Qwen3-0.6B qwen3_upcycled --num-splits 4 --top-k 2 --shared-expert
+mixturekit expand qwen3_cal qwen3_expanded --add-experts 1 --prompts examples/corpus_prompts.yaml
+mixturekit steer qwen3_cal --pos pos_prompts.txt --neg neg_prompts.txt
+mixturekit compress qwen3_cal qwen3_d2 --rank 16
+mixturekit merge-experts qwen3_cal --method subspace_svd --prompts examples/corpus_prompts.yaml --output qwen3_merged
+mixturekit audit-quant qwen3_cal --format mxfp4 --prompts examples/corpus_prompts.yaml
+mixturekit visualize qwen3_cal --prompts-file examples/corpus_prompts.yaml --html report.html
+mixturekit serve-config qwen3-native qwen3-serve
+```
+
+</details>
 
 `my_training.yaml` starts from [`mixture_training/config_training.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/mixture_training/config_training.yaml)
 (`model_id: models_merge/qwen3moe2x`, your dataset and `output_dir`). Merging runs on a

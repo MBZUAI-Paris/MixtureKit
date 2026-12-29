@@ -150,11 +150,11 @@ def test_root_serves_built_spa_and_api_404(studio_client):
     assert "MixtureKit" in body
     assert '<div id="root">' in body
 
-    # Bundled JS/CSS assets referenced by index.html are served under /assets
-    asset_paths = re.findall(r'(?:src|href)="(/assets/[^"]+)"', body)
-    assert asset_paths, "Expected at least one /assets/* bundle reference in index.html"
+    # Bundled JS/CSS assets referenced by index.html are served under /assets (supports relative ./assets/)
+    asset_paths = re.findall(r'(?:src|href)="(\.?/assets/[^"]+)"', body)
+    assert asset_paths, "Expected at least one assets/* bundle reference in index.html"
     for asset_path in asset_paths:
-        asset_resp = studio_client.get(asset_path)
+        asset_resp = studio_client.get(asset_path.lstrip("."))
         assert asset_resp.status_code == 200
         assert len(asset_resp.content) > 0
 
