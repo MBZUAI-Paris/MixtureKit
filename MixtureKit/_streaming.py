@@ -4,6 +4,7 @@ safetensors files and the merged checkpoint is written tensor by tensor, so the
 peak memory stays around the size of the largest tensor instead of whole models.
 """
 
+from collections import OrderedDict
 import json
 import os
 import re
@@ -39,6 +40,7 @@ for _name, _code in [
     if hasattr(torch, _name):
         _TO_SAFETENSORS[getattr(torch, _name)] = _code
 _FROM_SAFETENSORS = {name: dtype for dtype, name in _TO_SAFETENSORS.items()}
+_QUANTIZED_SAFETENSORS_DTYPES = frozenset({"F8_E4M3", "F8_E5M2"})
 
 
 def dtype_kwargs(torch_dtype):
@@ -51,17 +53,142 @@ class NotStreamable(Exception):
     """The expert checkpoint cannot be mapped tensor by tensor onto the model parameters."""
 
 
+def _resolve_model_class(model_cls, config):
+    """
+    Resolves and imports the concrete model class on CPU before entering
+    `torch.device("meta")`, preventing lazy imports (`transformers.modeling_utils`,
+    `torch._dynamo`) from executing under a meta device context.
+    """
+    import transformers.modeling_utils  # noqa: F401
+
+    mapping = getattr(model_cls, "_model_mapping", None)
+    if mapping is None:
+        return model_cls
+
+    auto_map = getattr(config, "auto_map", None) or {}
+    has_remote_code = model_cls.__name__ in auto_map
+    if not has_remote_code and type(config) in mapping:
+        try:
+            from transformers.models.auto.auto_factory import _get_model_class
+
+            return _get_model_class(config, mapping)
+        except Exception:
+            resolved = mapping[type(config)]
+            if isinstance(resolved, (tuple, list)):
+                return resolved[0]
+            return resolved
+    return model_cls
+
+
 def _instantiate_on_meta(model_cls, config, torch_dtype):
     """
     This function builds the model skeleton without allocating any weight.
     """
+    resolved_cls = _resolve_model_class(model_cls, config)
     with torch.device("meta"):
-        if hasattr(model_cls, "from_config"):
-            return model_cls.from_config(config, trust_remote_code=True, **dtype_kwargs(torch_dtype))
-        return model_cls._from_config(config, **dtype_kwargs(torch_dtype))
+        if hasattr(resolved_cls, "from_config"):
+            return resolved_cls.from_config(
+                config, trust_remote_code=True, **dtype_kwargs(torch_dtype)
+            )
+        return resolved_cls._from_config(config, **dtype_kwargs(torch_dtype))
+
+
+def _has_quantization_config(config):
+    """Returns True if `config` or its text sub-config defines a quantization_config."""
+    if getattr(config, "quantization_config", None):
+        return True
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else None
+    if text_config is not None and text_config is not config:
+        if getattr(text_config, "quantization_config", None):
+            return True
+    return False
+
+
+def inspect_model_structure(model):
+    """
+    Extracts structural metadata from a causal LM (meta or materialized):
+    decoder prefix, layers prefix, embedding prefix, per-block projection
+    modules (with 2D `.weight` and feature dims), per-block submodules,
+    MLP presence, and vocabulary-indexed parameter names.
+    """
+    module_names = {id(mod): name for name, mod in model.named_modules()}
+
+    decoder = model.get_decoder() if hasattr(model, "get_decoder") else None
+    if decoder is not None:
+        decoder_prefix = module_names.get(id(decoder), "")
+        layers = getattr(decoder, "layers", None)
+    else:
+        base_prefix = getattr(model, "base_model_prefix", "")
+        base = getattr(model, base_prefix, None) if base_prefix else None
+        decoder = base
+        decoder_prefix = module_names.get(id(base), base_prefix) if base is not None else base_prefix
+        layers = None
+        if base is not None:
+            for attr in ("layers", "h", "blocks"):
+                candidate = getattr(base, attr, None)
+                if isinstance(candidate, torch.nn.ModuleList):
+                    layers = candidate
+                    break
+
+    layers_prefix = module_names.get(id(layers), "") if layers is not None else ""
+    embed_mod = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    out_embed_mod = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    embed_prefix = module_names.get(id(embed_mod), "") if embed_mod is not None else ""
+
+    vocab_params = set()
+    for mod in (embed_mod, out_embed_mod):
+        if mod is not None:
+            mod_name = module_names.get(id(mod), "")
+            for p_name, _ in mod.named_parameters(recurse=False):
+                full = f"{mod_name}.{p_name}" if mod_name else p_name
+                vocab_params.add(full)
+    if embed_mod is not None and hasattr(embed_mod, "weight"):
+        embed_weight_id = id(embed_mod.weight)
+        for name, tensor in model.state_dict(keep_vars=True).items():
+            if id(tensor) == embed_weight_id:
+                vocab_params.add(name)
+
+    block_projections = {}
+    block_submodules = {}
+    block_mlps = {}
+    if layers is not None:
+        for block_id, layer in enumerate(layers):
+            projs = {}
+            subs = set()
+            for sub_name, sub_mod in layer.named_modules():
+                if not sub_name:
+                    continue
+                subs.add(sub_name)
+                if isinstance(sub_mod, torch.nn.Embedding):
+                    continue
+                weight = sub_mod._parameters.get("weight") if hasattr(sub_mod, "_parameters") else None
+                if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+                    if isinstance(sub_mod, torch.nn.Linear):
+                        in_f, out_f = sub_mod.in_features, sub_mod.out_features
+                    else:
+                        # transformers Conv1D stores (in_features, out_features)
+                        in_f, out_f = weight.shape[0], weight.shape[1]
+                    projs[sub_name] = (int(in_f), int(out_f))
+            block_projections[block_id] = projs
+            block_submodules[block_id] = subs
+            mlp = getattr(layer, "mlp", None)
+            block_mlps[block_id] = mlp is not None and any(True for _ in mlp.parameters())
+
+    return {
+        "decoder_prefix": decoder_prefix,
+        "layers_prefix": layers_prefix,
+        "embed_prefix": embed_prefix,
+        "num_layers": len(layers) if layers is not None else 0,
+        "block_projections": block_projections,
+        "block_submodules": block_submodules,
+        "block_mlps": block_mlps,
+        "vocab_params": vocab_params,
+    }
 
 
 class ExpertCheckpoint:
+    MAX_OPEN_HANDLES = 4
+
     def __init__(self, model_id, model_cls, torch_dtype):
         """
         A lazy, read-only view of the weights of an expert, keyed by the
@@ -83,6 +210,10 @@ class ExpertCheckpoint:
         """
         self.model_id = model_id
         self.torch_dtype = torch_dtype
+        self._handles = OrderedDict()
+        self._shapes = {}
+        self._stored_dtypes = {}
+
         try:
             # Same configuration class as from_pretrained, e.g. the text config of a
             # multimodal checkpoint when the model class is a text-only causal LM
@@ -91,6 +222,16 @@ class ExpertCheckpoint:
                 config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
             else:
                 config = config_cls.from_pretrained(model_id)
+        except Exception as error:
+            raise NotStreamable(f"cannot load the model config: {error}") from error
+
+        if _has_quantization_config(config):
+            raise NotStreamable(
+                f"{model_id} is a quantized checkpoint (quantization_config is set); "
+                "streaming cannot dequantize weights"
+            )
+
+        try:
             model = _instantiate_on_meta(model_cls, config, torch_dtype)
         except Exception as error:
             raise NotStreamable(f"cannot build the model skeleton: {error}") from error
@@ -101,52 +242,67 @@ class ExpertCheckpoint:
         self.model_class_name = type(model).__name__
         # transformers 5: {tied copy: source}, earlier versions: [tied copies]
         tied = getattr(model, "_tied_weights_keys", None) or []
-        ties_embeddings = getattr(config.get_text_config(), "tie_word_embeddings", False)
+        text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+        ties_embeddings = bool(getattr(text_config, "tie_word_embeddings", False))
+        self.ties_word_embeddings = ties_embeddings
         self._tie_sources = dict(tied) if isinstance(tied, dict) and ties_embeddings else {}
-        self.tied_keys = list(tied)
+        self.tied_keys = list(tied) if ties_embeddings else []
         self.config = model.config
         self.config.torch_dtype = torch_dtype
         self.generation_config = self._generation_config(model_id, model)
+        self.structure = inspect_model_structure(model)
 
         expected = model.state_dict(keep_vars=True)
+        expected_names = set(expected)
         self._directory = self._local_directory(model_id)
-        self._handles = {}
-        stored = self._stored_tensors(model)
-        language_model = self._language_model_tensors()
-        # A text-only causal LM read from a multimodal checkpoint
-        if sum(n in language_model for n in expected) > sum(n in stored for n in expected):
-            stored = language_model
-        del model
 
-        # Tied parameters share the same object, e.g. lm_head and embed_tokens
-        owners = {}
-        for name, tensor in expected.items():
-            owners.setdefault(id(tensor), []).append(name)
+        try:
+            stored = self._stored_tensors(model, expected_names)
+            language_model = self._language_model_tensors(model)
+            # A text-only causal LM read from a multimodal checkpoint
+            if sum(n in language_model for n in expected) > sum(n in stored for n in expected):
+                stored = language_model
+            del model
 
-        # A tied copy always takes the values of the owner of the shared parameter,
-        # as the loaded model does, even when the checkpoint also stores the copy
-        self._sources = {}
-        self.aliases = set()
-        for name, tensor in expected.items():
-            group = owners[id(tensor)]
-            if name in self._tie_sources and self._tie_sources[name] in stored:
-                group = [self._tie_sources[name]]
-            owner = next((n for n in group if n in stored), None)
-            if owner is None:
-                raise NotStreamable(f"'{name}' is not stored in {model_id}")
-            self._sources[name] = stored[owner]
-            if name != owner:
-                self.aliases.add(name)
+            # Tied parameters share the same object, e.g. lm_head and embed_tokens
+            owners = {}
+            for name, tensor in expected.items():
+                owners.setdefault(id(tensor), []).append(name)
 
-            file, key = self._sources[name]
-            stored_dtype = self._handle(file).get_slice(key).get_dtype()
-            if stored_dtype not in _FROM_SAFETENSORS:
-                raise NotStreamable(f"unsupported dtype {stored_dtype} for '{name}'")
-            shape = tuple(self._handle(file).get_slice(key).get_shape())
-            if shape != tuple(tensor.shape):
-                raise NotStreamable(
-                    f"'{name}' has shape {shape} in {model_id}, expected {tuple(tensor.shape)}"
-                )
+            # A tied copy always takes the values of the owner of the shared parameter,
+            # as the loaded model does, even when the checkpoint also stores the copy
+            self._sources = {}
+            self.aliases = set()
+            for name, tensor in expected.items():
+                group = owners[id(tensor)]
+                if name in self._tie_sources and self._tie_sources[name] in stored:
+                    group = [self._tie_sources[name]]
+                owner = next((n for n in group if n in stored), None)
+                if owner is None:
+                    raise NotStreamable(f"'{name}' is not stored in {model_id}")
+                self._sources[name] = stored[owner]
+                if name != owner:
+                    self.aliases.add(name)
+
+                file, key = self._sources[name]
+                slice_info = self._handle(file).get_slice(key)
+                stored_dtype = slice_info.get_dtype()
+                if stored_dtype in _QUANTIZED_SAFETENSORS_DTYPES:
+                    raise NotStreamable(
+                        f"quantized/FP8 dtype {stored_dtype} for '{name}' is not supported in streaming mode"
+                    )
+                if stored_dtype not in _FROM_SAFETENSORS:
+                    raise NotStreamable(f"unsupported dtype {stored_dtype} for '{name}'")
+                shape = tuple(slice_info.get_shape())
+                if shape != tuple(tensor.shape):
+                    raise NotStreamable(
+                        f"'{name}' has shape {shape} in {model_id}, expected {tuple(tensor.shape)}"
+                    )
+                self._shapes[name] = shape
+                self._stored_dtypes[name] = _FROM_SAFETENSORS[stored_dtype]
+        finally:
+            # Release all shard file descriptors after metadata inspection
+            self.close()
 
     @staticmethod
     def _generation_config(model_id, model):
@@ -169,10 +325,26 @@ class ExpertCheckpoint:
         return snapshot_download(model_id, allow_patterns=["*.json", *files])
 
     def _handle(self, file):
-        if file not in self._handles:
-            path = os.path.join(self._directory, file)
-            self._handles[file] = safe_open(path, framework="pt", device="cpu")
-        return self._handles[file]
+        if file in self._handles:
+            self._handles.move_to_end(file)
+            return self._handles[file]
+        while len(self._handles) >= self.MAX_OPEN_HANDLES:
+            self._handles.popitem(last=False)
+        path = os.path.join(self._directory, file)
+        handle = safe_open(path, framework="pt", device="cpu")
+        self._handles[file] = handle
+        return handle
+
+    def close(self):
+        """Releases all open safetensors shard handles and mmap regions."""
+        self._handles.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
 
     def _weight_map(self):
         """The safetensors file of every key stored in the checkpoint."""
@@ -185,35 +357,50 @@ class ExpertCheckpoint:
             return {key: "model.safetensors" for key in keys}
         raise NotStreamable(f"no safetensors weights found for {self.model_id}")
 
-    def _stored_tensors(self, model):
+    @staticmethod
+    def _apply_key_transforms(name, fix_key, key_mapping):
+        name, _ = fix_key(name)
+        for pattern, replacement in key_mapping.items():
+            name, n_replaced = re.subn(pattern, replacement, name)
+            if n_replaced:
+                break
+        return name
+
+    def _stored_tensors(self, model, expected_names=None):
         """
         This function maps the parameter names to their (file, key) in the checkpoint,
         renaming the keys as `from_pretrained` does.
         """
         weight_map = self._weight_map()
+        expected_names = expected_names or set()
 
         key_mapping = getattr(model, "_checkpoint_conversion_mapping", None) or {}
         # A task model (e.g. a causal LM) loaded from a checkpoint that nests it under
         # the base model prefix, e.g. "language_model." in multimodal Gemma3 checkpoints
         prefix = getattr(model, "base_model_prefix", "")
-        has_prefix = bool(prefix) and any(key.startswith(prefix) for key in weight_map)
+        prefix_dot = f"{prefix}." if prefix else ""
         expects_prefix = bool(prefix) and hasattr(model, prefix)
 
         # Class specific key fixes (transformers < 5)
         fix_key = getattr(model, "_fix_state_dict_key_on_load", lambda key: (key, False))
+        transformed = [
+            (self._apply_key_transforms(key, fix_key, key_mapping), file, key)
+            for key, file in weight_map.items()
+        ]
+        has_prefix = bool(prefix_dot) and any(
+            name.startswith(prefix_dot) for name, _, _ in transformed
+        )
+
         stored = {}
-        for key, file in weight_map.items():
-            name, _ = fix_key(key)
-            for pattern, replacement in key_mapping.items():
-                name, n_replaced = re.subn(pattern, replacement, name)
-                if n_replaced:
-                    break
+        for name, file, key in transformed:
             if expects_prefix and not has_prefix:
-                name = f"{prefix}.{name}"
+                # Preserve top-level keys (e.g. lm_head.weight) that are already expected unprefixed
+                if name not in expected_names:
+                    name = f"{prefix_dot}{name}"
             elif has_prefix and not expects_prefix:
-                if not name.startswith(f"{prefix}."):
+                if not name.startswith(prefix_dot):
                     continue
-                name = name[len(prefix) + 1 :]
+                name = name[len(prefix_dot) :]
             stored[name] = (file, key)
         return stored
 
@@ -224,19 +411,38 @@ class ExpertCheckpoint:
         ("language_model.lm_head.", "lm_head."),
         ("model.language_model.model.", "model."),
         ("model.language_model.", "model."),
+        ("language_model.", "model."),
     )
 
-    def _language_model_tensors(self):
+    def _language_model_tensors(self, model=None):
         """Maps the language model of a multimodal checkpoint to a text-only causal LM."""
+        base_prefix = getattr(model, "base_model_prefix", "") if model is not None else ""
+        model_target = f"{base_prefix}." if base_prefix else "model."
+        key_mapping = (getattr(model, "_checkpoint_conversion_mapping", None) or {}) if model is not None else {}
+        fix_key = (
+            getattr(model, "_fix_state_dict_key_on_load", lambda key: (key, False))
+            if model is not None
+            else (lambda key: (key, False))
+        )
+
+        prefixes = tuple(
+            (src, model_target if dst == "model." else dst)
+            for src, dst in self.LANGUAGE_MODEL_PREFIXES
+        )
+
         stored = {}
         for key, file in self._weight_map().items():
-            for prefix, replacement in self.LANGUAGE_MODEL_PREFIXES:
+            mapped = None
+            for prefix, replacement in prefixes:
                 if key.startswith(prefix):
-                    stored[replacement + key[len(prefix):]] = (file, key)
+                    mapped = replacement + key[len(prefix) :]
                     break
             else:
                 if key.startswith("lm_head."):
-                    stored[key] = (file, key)
+                    mapped = key
+            if mapped is not None:
+                mapped = self._apply_key_transforms(mapped, fix_key, key_mapping)
+                stored[mapped] = (file, key)
         return stored
 
     def __contains__(self, name):
@@ -246,13 +452,11 @@ class ExpertCheckpoint:
         return list(self._sources)
 
     def shape(self, name):
-        file, key = self._sources[name]
-        return tuple(self._handle(file).get_slice(key).get_shape())
+        return self._shapes[name]
 
     def dtype(self, name):
         """The datatype of the parameter once loaded with `torch_dtype`."""
-        file, key = self._sources[name]
-        stored = _FROM_SAFETENSORS[self._handle(file).get_slice(key).get_dtype()]
+        stored = self._stored_dtypes[name]
         return self.torch_dtype if stored.is_floating_point else stored
 
     def tensor(self, name):
@@ -264,14 +468,35 @@ class ExpertCheckpoint:
 
 
 def _parse_size(size):
-    """Converts "9GB" / "500MiB" / 1000 to a number of bytes."""
+    """Converts "9GB" / "500MiB" / 1000 to a positive number of bytes."""
+    if isinstance(size, bool):
+        raise ValueError(f"Invalid shard size: {size!r}")
     if isinstance(size, int):
+        if size <= 0:
+            raise ValueError(f"Shard size must be positive: {size!r}")
         return size
+    if not isinstance(size, str):
+        raise ValueError(f"Invalid shard size: {size!r}")
     match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(I?)B\s*", size.upper())
     if match is None:
         raise ValueError(f"Invalid shard size: {size}")
     base = 1024 if match.group(3) else 1000
-    return int(float(match.group(1)) * base ** " KMGT".index(match.group(2) or " "))
+    limit = int(float(match.group(1)) * base ** " KMGT".index(match.group(2) or " "))
+    if limit <= 0:
+        raise ValueError(f"Shard size must be positive: {size!r}")
+    return limit
+
+
+def clean_safetensors_shards(directory):
+    """Removes existing safetensors shards and index file from `directory`."""
+    if not os.path.isdir(directory):
+        return
+    for file in os.listdir(directory):
+        full_path = os.path.join(directory, file)
+        if not os.path.isfile(full_path):
+            continue
+        if file == "model.safetensors.index.json" or file.endswith(".safetensors"):
+            os.remove(full_path)
 
 
 def write_safetensors(directory, entries, max_shard_size="9GB"):
@@ -290,74 +515,79 @@ def write_safetensors(directory, entries, max_shard_size="9GB"):
         The largest size of a safetensors shard.
     """
     limit = _parse_size(max_shard_size)
-    for _, _, dtype, _ in entries:
+    seen = set()
+    for name, _, dtype, _ in entries:
+        if name in seen:
+            raise ValueError(f"Duplicate tensor name in safetensors entries: '{name}'")
+        seen.add(name)
         if dtype not in _TO_SAFETENSORS:
             raise ValueError(f"Cannot write {dtype} tensors to safetensors")
 
+    os.makedirs(directory, exist_ok=True)
     # The new shards are written apart and replace the previous ones once complete
     staging = os.path.join(directory, ".mixturekit-staging")
     shutil.rmtree(staging, ignore_errors=True)
     os.makedirs(staging)
     nbytes = lambda shape, dtype: torch.Size(shape).numel() * dtype.itemsize
 
-    shards, current, current_size = [], [], 0
-    for entry in entries:
-        size = nbytes(entry[1], entry[2])
-        if current and current_size + size > limit:
-            shards.append(current)
-            current, current_size = [], 0
-        current.append(entry)
-        current_size += size
-    shards.append(current)
+    try:
+        shards, current, current_size = [], [], 0
+        for entry in entries:
+            size = nbytes(entry[1], entry[2])
+            if current and current_size + size > limit:
+                shards.append(current)
+                current, current_size = [], 0
+            current.append(entry)
+            current_size += size
+        shards.append(current)
 
-    n_shards = len(shards)
-    weight_map, total_size = {}, 0
-    for shard_idx, shard in enumerate(shards, start=1):
-        file = (
-            "model.safetensors"
-            if n_shards == 1
-            else f"model-{shard_idx:05d}-of-{n_shards:05d}.safetensors"
-        )
-        header, offset = {"__metadata__": {"format": "pt"}}, 0
-        for name, shape, dtype, _ in shard:
-            size = nbytes(shape, dtype)
-            header[name] = {
-                "dtype": _TO_SAFETENSORS[dtype],
-                "shape": list(shape),
-                "data_offsets": [offset, offset + size],
-            }
-            offset += size
-            weight_map[name] = file
-        total_size += offset
+        n_shards = len(shards)
+        weight_map, total_size = {}, 0
+        for shard_idx, shard in enumerate(shards, start=1):
+            file = (
+                "model.safetensors"
+                if n_shards == 1
+                else f"model-{shard_idx:05d}-of-{n_shards:05d}.safetensors"
+            )
+            header, offset = {"__metadata__": {"format": "pt"}}, 0
+            for name, shape, dtype, _ in shard:
+                size = nbytes(shape, dtype)
+                header[name] = {
+                    "dtype": _TO_SAFETENSORS[dtype],
+                    "shape": list(shape),
+                    "data_offsets": [offset, offset + size],
+                }
+                offset += size
+                weight_map[name] = file
+            total_size += offset
 
-        header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-        header_bytes += b" " * (-len(header_bytes) % 8)
+            header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+            header_bytes += b" " * (-len(header_bytes) % 8)
 
-        with open(os.path.join(staging, file), "wb") as f:
-            f.write(struct.pack("<Q", len(header_bytes)))
-            f.write(header_bytes)
-            for name, shape, dtype, compute in shard:
-                tensor = compute()
-                if tuple(tensor.shape) != tuple(shape) or tensor.dtype != dtype:
-                    raise RuntimeError(
-                        f"'{name}' was planned as {tuple(shape)} {dtype}, "
-                        f"got {tuple(tensor.shape)} {tensor.dtype}"
-                    )
-                data = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-                f.write(data.numpy().data)
-                del tensor, data
+            with open(os.path.join(staging, file), "wb") as f:
+                f.write(struct.pack("<Q", len(header_bytes)))
+                f.write(header_bytes)
+                for name, shape, dtype, compute in shard:
+                    tensor = compute()
+                    if tuple(tensor.shape) != tuple(shape) or tensor.dtype != dtype:
+                        raise RuntimeError(
+                            f"'{name}' was planned as {tuple(shape)} {dtype}, "
+                            f"got {tuple(tensor.shape)} {tensor.dtype}"
+                        )
+                    data = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+                    f.write(data.numpy().data)
+                    del tensor, data
 
-    if n_shards > 1:
-        index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
-        with open(os.path.join(staging, "model.safetensors.index.json"), "w") as f:
-            json.dump(index, f, indent=2)
+        if n_shards > 1:
+            index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
+            with open(os.path.join(staging, "model.safetensors.index.json"), "w") as f:
+                json.dump(index, f, indent=2)
 
-    # Shards of a previous build would be loaded instead of (or mixed with) the new ones
-    for file in os.listdir(directory):
-        if file == "model.safetensors.index.json" or re.fullmatch(
-            r"model(-\d{5}-of-\d{5})?\.safetensors", file
-        ):
-            os.remove(os.path.join(directory, file))
-    for file in os.listdir(staging):
-        os.replace(os.path.join(staging, file), os.path.join(directory, file))
-    os.rmdir(staging)
+        # Shards of a previous build would be loaded instead of (or mixed with) the new ones
+        clean_safetensors_shards(directory)
+        for file in os.listdir(staging):
+            os.replace(os.path.join(staging, file), os.path.join(directory, file))
+        os.rmdir(staging)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise

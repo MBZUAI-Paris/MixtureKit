@@ -15,10 +15,12 @@ merged weights, with the name of the base class filled in.
 import copy
 import functools
 import inspect
+import math
 import warnings
 from typing import List, Optional, Sequence
 
 import torch
+import torch.nn.functional as F
 import transformers
 from torch import nn
 
@@ -28,7 +30,7 @@ BASE_MODEL_CLASS = "__BASE_MODEL_CLASS__"
 
 
 # ----------------------------------------------------------------------------------------
-# Load balancing
+# Load balancing and router z-loss
 # ----------------------------------------------------------------------------------------
 
 
@@ -48,46 +50,225 @@ def switch_load_balancing_loss(router_logits, top_ids, num_experts: int, token_m
     if token_mask is None:
         weights = probs.new_ones(probs.shape[0])
     else:
-        weights = token_mask.reshape(-1).to(probs.device, torch.float)
+        # Binarize so packed-sequence document IDs (e.g. [1, 1, 2, 2, 0]) are weighted equally
+        weights = (token_mask.reshape(-1) != 0).to(probs.device, torch.float)
     total = weights.sum().clamp(min=1)
     tokens_per_expert = (slots * weights[:, None]).sum(dim=0) / total
     prob_per_expert = (probs * weights[:, None]).sum(dim=0) / total
     return num_experts * (tokens_per_expert * prob_per_expert).sum()
 
 
+def router_z_loss(router_logits, token_mask=None):
+    """
+    The ST-MoE router z-loss: mean(logsumexp(router_logits)^2), penalizing large
+    router logits for numerical stability. token_mask leaves out padding tokens.
+    """
+    logits = router_logits.reshape(-1, router_logits.shape[-1]).float()
+    z = torch.logsumexp(logits, dim=-1).square()
+    if token_mask is None:
+        return z.mean()
+    weights = (token_mask.reshape(-1) != 0).to(z.device, torch.float)
+    return (z * weights).sum() / weights.sum().clamp(min=1)
+
+
+class _BiasRecomputeCleanup:
+    """Drops cached pre-update router biases if a checkpointed forward never runs backward."""
+
+    def __init__(self, pending):
+        self.pending = list(pending)
+
+    def __call__(self, grad):
+        return grad
+
+    def __del__(self):
+        for cache_list, token in self.pending:
+            for idx in range(len(cache_list) - 1, -1, -1):
+                if cache_list[idx][0] == token:
+                    cache_list.pop(idx)
+                    break
+
+
 class RoutedModule(nn.Module):
     """
     Base of the routed layers: keeps the router choices of the forward pass during
-    training. MixtureKitForCausalLM computes the load balancing loss from them, with the
-    attention mask, and adds it to the training loss inside the autograd graph, so it
-    follows the loss scaling (gradient accumulation, fp16 loss scaling).
+    training. MixtureKitForCausalLM computes the load balancing loss and optional router
+    z-loss from them, with the attention mask, and adds them to the training loss inside
+    the autograd graph, so they follow loss scaling (gradient accumulation, fp16 scaling).
     """
 
     # (router logits, chosen experts) of the forward pass
     router_choices = None
-    # Weight of this router's loss: alpha averaged over all the routers of the model
+    # Weight of this router's load balancing loss: alpha averaged over all routers
     loss_scale: float = 0.0
+    # Weight of this router's z-loss: router_z_loss_coef averaged over all routers
+    z_loss_scale: float = 0.0
     # Set by MixtureKitForCausalLM during its forward pass only: the recomputations of the
     # backward pass (gradient checkpointing) are not kept
     collect_aux_loss: bool = False
+    # DeepSeek-V3 auxiliary-loss-free load balancing bias update speed (gamma)
+    router_bias_update_speed: float = 0.0
+    # Set by MixtureKitForCausalLM during its forward pass so bias updates exclude padding
+    _active_token_mask = None
+    _cache_bias_for_recompute: bool = False
+
+    def _init_router_bias(
+        self,
+        num_experts: int,
+        router_bias_update_speed: float = 0.0,
+        use_router_bias: bool = False,
+        device=None,
+    ) -> None:
+        self.router_bias_update_speed = float(router_bias_update_speed or 0.0)
+        if self.router_bias_update_speed > 0.0 or use_router_bias:
+            buf_device = None if (device is not None and device.type == "meta") else device
+            self.register_buffer(
+                "e_score_correction_bias",
+                torch.zeros(num_experts, device=buf_device, dtype=torch.float32),
+            )
+
+    def _select_router_bias(self):
+        """
+        Returns `(bias_for_dispatch, is_recomputing)` for the current forward pass.
+        Under gradient checkpointing, backward recomputation reuses the pre-update bias
+        from the forward pass so expert routing matches and the bias is not updated twice.
+        """
+        bias = getattr(self, "e_score_correction_bias", None)
+        if bias is None:
+            return None, False
+        if bias.is_meta:
+            device = None if self.gate.weight.is_meta else self.gate.weight.device
+            bias = torch.zeros(self.num_experts, device=device, dtype=torch.float32)
+            self._buffers["e_score_correction_bias"] = bias
+        recompute_cache = self.__dict__.get("_recompute_biases")
+        if recompute_cache and not self.collect_aux_loss and self.training and torch.is_grad_enabled():
+            _, cached_bias = recompute_cache.pop()
+            return cached_bias, True
+        return bias, False
+
+    @torch.no_grad()
+    def _update_router_bias(self, top_ids: torch.Tensor) -> None:
+        """Updates `e_score_correction_bias` using DeepSeek-V3 sign-based load balancing."""
+        bias = getattr(self, "e_score_correction_bias", None)
+        if not self.training or self.router_bias_update_speed <= 0.0 or bias is None:
+            return
+        n_tokens = top_ids.shape[0]
+        if n_tokens == 0:
+            return
+        slots = F.one_hot(top_ids, self.num_experts).float().mean(dim=1)
+        mask = self._active_token_mask
+        if mask is not None and mask.dim() in (1, 2) and mask.numel() == n_tokens:
+            weights = (mask.reshape(-1) != 0).to(slots.device, dtype=torch.float32)
+            total = weights.sum()
+            if total.item() == 0:
+                return
+            actual_load = (slots * weights[:, None]).sum(dim=0) / total
+        else:
+            actual_load = slots.mean(dim=0)
+        target_load = 1.0 / self.num_experts
+        delta = self.router_bias_update_speed * torch.sign(target_load - actual_load)
+        bias.add_(delta.to(device=bias.device, dtype=bias.dtype))
+
+    def _run_dispatch(self, flat, logits, experts, out_features: int):
+        bias, is_recomputing = self._select_router_bias()
+        bias_snapshot = (
+            bias.detach().clone()
+            if (
+                bias is not None
+                and not is_recomputing
+                and self.training
+                and self.router_bias_update_speed > 0.0
+                and self._cache_bias_for_recompute
+            )
+            else None
+        )
+        output, top_ids = _dispatch(
+            flat,
+            logits,
+            self.num_experts_per_tok,
+            experts,
+            out_features=out_features,
+            norm_topk_prob=self.norm_topk_prob,
+            e_score_correction_bias=bias_snapshot if bias_snapshot is not None else bias,
+        )
+        if not is_recomputing and self.training and self.router_bias_update_speed > 0.0 and bias is not None:
+            if bias_snapshot is not None:
+                cache = self.__dict__.setdefault("_recompute_biases", [])
+                token = object()
+                cache.append((token, bias_snapshot))
+                self.__dict__.setdefault("_pending_recompute_tokens", []).append((cache, token))
+            self._update_router_bias(top_ids)
+        return output, top_ids
 
     def _add_load_balancing_loss(self, output, logits, top_ids):
-        if self.training and self.loss_scale and self.collect_aux_loss:
+        if self.training and (self.loss_scale or self.z_loss_scale) and self.collect_aux_loss:
             self.router_choices = (logits, top_ids)  # no operation: recomputations match
         return output
 
 
-def _dispatch(inputs, logits, top_k, experts):
+def _dispatch(
+    inputs,
+    logits,
+    top_k: int,
+    experts,
+    out_features: Optional[int] = None,
+    norm_topk_prob: Optional[bool] = None,
+    skip_empty: bool = True,
+    e_score_correction_bias: Optional[torch.Tensor] = None,
+):
     """Sends every token to its top-k experts and sums their weighted outputs."""
-    top_logits, top_ids = logits.topk(top_k, dim=-1)
-    top_weights = top_logits.softmax(dim=-1, dtype=torch.float).to(inputs.dtype)
-    output = None
-    for expert_id, expert in enumerate(experts):
-        rows, slots = (top_ids == expert_id).nonzero(as_tuple=True)
-        contribution = expert(inputs[rows]) * top_weights[rows, slots, None]
+    if norm_topk_prob is None:
+        # Top-1 uses Switch Transformer probabilities over all experts so LM loss yields
+        # non-zero gradients to routers; top-k > 1 renormalizes over the selected top-k.
+        norm_topk_prob = top_k > 1
+    if e_score_correction_bias is None:
+        top_logits, top_ids = logits.topk(top_k, dim=-1)
+        if norm_topk_prob:
+            top_weights = top_logits.softmax(dim=-1, dtype=torch.float).to(inputs.dtype)
+        else:
+            probs = logits.softmax(dim=-1, dtype=torch.float)
+            top_weights = probs.gather(-1, top_ids).to(inputs.dtype)
+    else:
+        probs = F.softmax(logits.float(), dim=-1)
+        selection_scores = probs + e_score_correction_bias.to(
+            device=probs.device, dtype=probs.dtype
+        )
+        top_ids = torch.topk(selection_scores, top_k, dim=-1).indices
+        top_weights = probs.gather(-1, top_ids)
+        if norm_topk_prob:
+            top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+        top_weights = top_weights.to(inputs.dtype)
+
+    expert_list = list(experts)
+    num_experts = len(expert_list)
+    n_tokens = inputs.shape[0]
+    output = inputs.new_zeros(n_tokens, out_features) if out_features is not None else None
+
+    # Single vectorized token-grouping pass: 1 host sync (bincount.tolist) instead of E
+    flat_ids = top_ids.reshape(-1)
+    order = flat_ids.argsort(stable=False)
+    token_indices = order.div(top_k, rounding_mode="trunc")
+    sorted_weights = top_weights.reshape(-1)[order]
+    counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
+
+    index_chunks = token_indices.split(counts)
+    weight_chunks = sorted_weights.split(counts)
+    grad_enabled = torch.is_grad_enabled()
+
+    for expert, rows, weights, count in zip(expert_list, index_chunks, weight_chunks, counts):
+        if count == 0 and skip_empty:
+            # Skip empty experts during inference/eval or when experts are frozen (default
+            # router training). Keep graph attachment only for trainable experts under grad
+            # so DDP/ZeRO-3 backward never hangs.
+            if not grad_enabled or not any(p.requires_grad for p in expert.parameters()):
+                continue
+        contribution = expert(inputs[rows]) * weights[:, None]
         if output is None:
-            output = inputs.new_zeros(inputs.shape[0], contribution.shape[-1])
-        output.index_add_(0, rows, contribution)
+            output = inputs.new_zeros(n_tokens, contribution.shape[-1])
+        output.index_add_(0, rows, contribution.to(device=output.device, dtype=output.dtype))
+
+    if output is None:
+        sample = expert_list[0](inputs[:0])
+        output = inputs.new_zeros(n_tokens, sample.shape[-1])
     return output, top_ids
 
 
@@ -99,7 +280,15 @@ def _dispatch(inputs, logits, top_k, experts):
 class RoutedExperts(RoutedModule):
     """A projection replicated across experts, with a learned top-k router."""
 
-    def __init__(self, projection: nn.Module, num_experts: int, top_k: int):
+    def __init__(
+        self,
+        projection: nn.Module,
+        num_experts: int,
+        top_k: int,
+        norm_topk_prob: Optional[bool] = None,
+        router_bias_update_speed: float = 0.0,
+        use_router_bias: bool = False,
+    ):
         super().__init__()
         weight = projection.weight
         if isinstance(projection, nn.Linear):
@@ -108,6 +297,7 @@ class RoutedExperts(RoutedModule):
             self.in_features, self.out_features = weight.shape
         self.num_experts = num_experts
         self.num_experts_per_tok = top_k
+        self.norm_topk_prob = (top_k > 1) if norm_topk_prob is None else bool(norm_topk_prob)
         # The parameter names (gate, experts.expert_i) define the checkpoint layout
         self.gate = nn.Linear(
             self.in_features, num_experts, bias=False, device=weight.device, dtype=weight.dtype
@@ -115,11 +305,19 @@ class RoutedExperts(RoutedModule):
         self.experts = nn.ModuleDict(
             {f"expert_{i}": copy.deepcopy(projection) for i in range(num_experts)}
         )
+        self._init_router_bias(
+            num_experts,
+            router_bias_update_speed=router_bias_update_speed,
+            use_router_bias=use_router_bias,
+            device=weight.device,
+        )
 
     def forward(self, inputs):
         flat = inputs.reshape(-1, inputs.shape[-1])
-        logits = self.gate(flat)
-        output, top_ids = _dispatch(flat, logits, self.num_experts_per_tok, self.experts.values())
+        logits = self.gate(flat.to(self.gate.weight.dtype))
+        output, top_ids = self._run_dispatch(
+            flat, logits, self.experts.values(), out_features=self.out_features
+        )
         output = self._add_load_balancing_loss(output, logits, top_ids)
         return output.reshape(*inputs.shape[:-1], self.out_features)
 
@@ -132,20 +330,54 @@ class RoutedExperts(RoutedModule):
 class TraditionalMoE(RoutedModule):
     """The feed-forward block replicated across experts, with one top-k router."""
 
-    def __init__(self, mlp: nn.Module, hidden_size: int, num_experts: int, top_k: int):
+    def __init__(
+        self,
+        mlp: nn.Module,
+        hidden_size: int,
+        num_experts: int,
+        top_k: int,
+        norm_topk_prob: Optional[bool] = None,
+        has_shared_expert: bool = False,
+        router_bias_update_speed: float = 0.0,
+        use_router_bias: bool = False,
+    ):
         super().__init__()
         weight = next(mlp.parameters())
+        self.hidden_size = hidden_size
         self.num_experts = num_experts
         self.num_experts_per_tok = top_k
+        self.norm_topk_prob = (top_k > 1) if norm_topk_prob is None else bool(norm_topk_prob)
         self.gate = nn.Linear(
             hidden_size, num_experts, bias=False, device=weight.device, dtype=weight.dtype
         )
         self.experts = nn.ModuleList(copy.deepcopy(mlp) for _ in range(num_experts))
+        if has_shared_expert:
+            # Parameter names match Qwen2MoeSparseMoeBlock (mlp.shared_expert.*, mlp.shared_expert_gate.weight)
+            self.shared_expert = copy.deepcopy(mlp)
+            self.shared_expert_gate = nn.Linear(
+                hidden_size, 1, bias=False, device=weight.device, dtype=weight.dtype
+            )
+        self._init_router_bias(
+            num_experts,
+            router_bias_update_speed=router_bias_update_speed,
+            use_router_bias=use_router_bias,
+            device=weight.device,
+        )
 
     def forward(self, hidden_states):
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-        logits = self.gate(flat)
-        output, top_ids = _dispatch(flat, logits, self.num_experts_per_tok, self.experts)
+        logits = self.gate(flat.to(self.gate.weight.dtype))
+        output, top_ids = self._run_dispatch(
+            flat, logits, self.experts, out_features=self.hidden_size
+        )
+        if hasattr(self, "shared_expert"):
+            shared_out = self.shared_expert(flat)
+            shared_gate = torch.sigmoid(
+                self.shared_expert_gate(flat.to(self.shared_expert_gate.weight.dtype))
+            )
+            output = output + (shared_gate * shared_out).to(
+                device=output.device, dtype=output.dtype
+            )
         output = self._add_load_balancing_loss(output, logits, top_ids)
         return output.reshape(hidden_states.shape)
 
@@ -177,23 +409,30 @@ class StitchLayer(nn.Module):
         linear = lambda: nn.Linear(hidden_size, hidden_size, bias=False, device=device, dtype=dtype)
         # W_proj[i] projects Expert-space into Hub-space
         self.w_proj = nn.ModuleList(linear() for _ in range(self.n_experts - 1))
+        # Kept at length n_experts for checkpoint compatibility; on Hub-to-Expert layers,
+        # w_gate[0] is unused so we freeze it and skip computing it in forward().
         self.w_gate = nn.ModuleList(linear() for _ in range(self.n_experts))
+        if not merge_into_hub:
+            self.w_gate[0].weight.requires_grad_(False)
         self.dropout = nn.Dropout(0.1)
 
     def forward(self, xs: Sequence[torch.Tensor]) -> List[torch.Tensor]:
         assert len(xs) == self.n_experts
         x_hub, x_ex = xs[0], xs[1:]
-        g = torch.stack([gate(x_hub) for gate in self.w_gate], dim=-1)  # (B, S, D, 1+N)
 
-        if self.merge_into_hub:  # Experts to Hub
-            g = torch.softmax(self.dropout(g), dim=-1)
+        if self.merge_into_hub:  # Experts to Hub (eq. 3)
+            g = torch.stack([gate(x_hub) for gate in self.w_gate], dim=-1)  # (B, S, D, 1+N)
+            g = self.dropout(torch.softmax(g, dim=-1, dtype=torch.float).to(x_hub.dtype))
             h_ex = [p(x_ex[i]) for i, p in enumerate(self.w_proj)]
             stacked_result = torch.stack([x_hub] + h_ex, dim=-1)  # (B, S, D, 1+N)
-            h_hub = (g * stacked_result).sum(-1)  # eq. 3
+            h_hub = (g * stacked_result).sum(-1)
             return [h_hub] + h_ex
-        g = torch.sigmoid(self.dropout(g))  # eq. 4
+
+        # Hub to Experts (eq. 4): skip unused w_gate[0]
+        g = torch.stack([gate(x_hub) for gate in self.w_gate[1:]], dim=-1)  # (B, S, D, N)
+        g = self.dropout(torch.sigmoid(g.float()).to(x_hub.dtype))
         h_ex = [
-            (1 - g[..., i + 1]) * x_ex[i] + g[..., i + 1] * self.w_proj[i](x_hub)
+            (1 - g[..., i]) * x_ex[i] + g[..., i] * self.w_proj[i](x_hub)
             for i in range(self.n_experts - 1)
         ]
         return [x_hub] + h_ex
@@ -205,8 +444,23 @@ _CACHE_EDITS = (
     "batch_repeat_interleave",
     "batch_select_indices",
     "reset",
+    "offload",
+    "prefetch",
 )
 _BTS_CACHE_CLASSES = {}
+
+
+def _reconstruct_bts_cache(base_cls, state, expert_caches):
+    """Top-level pickle/deepcopy reconstructor for dynamically subclassed BTS caches."""
+    obj = base_cls.__new__(base_cls)
+    if isinstance(state, dict):
+        obj.__dict__.update(state)
+    obj.bts_expert_caches = expert_caches
+    try:
+        obj.__class__ = _bts_cache_class(base_cls)
+    except TypeError:
+        pass
+    return obj
 
 
 def _bts_cache_class(base):
@@ -223,6 +477,49 @@ def _bts_cache_class(base):
             return edit_all
 
         methods = {m: forward_edit(m) for m in _CACHE_EDITS if hasattr(base, m)}
+
+        if hasattr(base, "batch_split"):
+
+            def batch_split(self, *args, **kwargs):
+                hub_splits = base.batch_split(self, *args, **kwargs)
+                expert_splits = [ec.batch_split(*args, **kwargs) for ec in self.bts_expert_caches]
+                for i, hub_split in enumerate(hub_splits):
+                    hub_split.bts_expert_caches = [es[i] for es in expert_splits]
+                    try:
+                        hub_split.__class__ = _bts_cache_class(type(hub_split))
+                    except TypeError:
+                        pass
+                return hub_splits
+
+            methods["batch_split"] = batch_split
+
+        if hasattr(base, "from_batch_splits"):
+
+            @classmethod
+            def from_batch_splits(cls, splits, *args, **kwargs):
+                hub_cache = base.from_batch_splits(splits, *args, **kwargs)
+                if splits and all(hasattr(s, "bts_expert_caches") for s in splits):
+                    n_streams = len(splits[0].bts_expert_caches)
+                    hub_cache.bts_expert_caches = [
+                        type(splits[0].bts_expert_caches[i]).from_batch_splits(
+                            [s.bts_expert_caches[i] for s in splits], *args, **kwargs
+                        )
+                        for i in range(n_streams)
+                    ]
+                    try:
+                        hub_cache.__class__ = _bts_cache_class(type(hub_cache))
+                    except TypeError:
+                        pass
+                return hub_cache
+
+            methods["from_batch_splits"] = from_batch_splits
+
+        def __reduce__(self):
+            expert_caches = self.bts_expert_caches
+            state = {k: v for k, v in self.__dict__.items() if k != "bts_expert_caches"}
+            return (_reconstruct_bts_cache, (base, state, expert_caches))
+
+        methods["__reduce__"] = __reduce__
         _BTS_CACHE_CLASSES[base] = type(f"Bts{base.__name__}", (base,), methods)
     return _BTS_CACHE_CLASSES[base]
 
@@ -236,29 +533,75 @@ def bts_expert_caches(cache, n_streams: int):
     if cache is None:
         return [None] * n_streams
     if not hasattr(cache, "bts_expert_caches"):
+        if hasattr(cache, "get_seq_length") and cache.get_seq_length() > 0:
+            raise ValueError(
+                "Cannot attach BTS expert caches to a non-empty cache not created by a BTS "
+                "model (expert streams would silently clone the hub's KV history)."
+            )
         # Copied while still empty, before the first layer of the first forward pass
         cache.bts_expert_caches = [copy.deepcopy(cache) for _ in range(n_streams)]
-        cache.__class__ = _bts_cache_class(type(cache))
+        try:
+            cache.__class__ = _bts_cache_class(type(cache))
+        except TypeError:
+            pass  # Cache subclass defining incompatible __slots__
     return cache.bts_expert_caches
+
+
+class _BtsSharedStateCleanup:
+    """Frees expert shared-KV dicts once the autograd graph of a forward pass is released."""
+
+    def __init__(self, stores, keys):
+        self.stores = stores
+        self.keys = list(keys)
+
+    def __call__(self, grad):
+        return grad
+
+    def __del__(self):
+        for key in self.keys:
+            self.stores.pop(key, None)
 
 
 def bts_expert_shared_states(decoder, shared_kv_states, n_streams: int):
     """
     One store of shared keys and values per expert stream (Gemma 4's KV sharing: later
     layers reuse the keys and values of earlier ones), so that the layers of a stream read
-    the keys and values of that stream. Kept by the decoder for its forward pass, the store
-    of the hub is left as transformers made it.
+    the keys and values of that stream. Kept alive through backward recomputation when
+    gradient checkpointing is enabled, and freed when the forward pass or its graph ends.
     """
     if shared_kv_states is None:
         return [None] * n_streams
     stores = decoder.__dict__.setdefault("_bts_shared_states", {})
-    if id(shared_kv_states) not in stores:
-        stores[id(shared_kv_states)] = (shared_kv_states, [type(shared_kv_states)() for _ in range(n_streams)])
-    return stores[id(shared_kv_states)][1]
+    key = id(shared_kv_states)
+    if key not in stores:
+        stores[key] = (shared_kv_states, [type(shared_kv_states)() for _ in range(n_streams)])
+        decoder.__dict__.setdefault("_bts_active_shared_ids", []).append(key)
+    return stores[key][1]
+
+
+def _module_device(module: nn.Module) -> Optional[torch.device]:
+    param = next(module.parameters(), None)
+    if param is not None:
+        return param.device
+    buf = next(module.buffers(), None)
+    if buf is not None:
+        return buf.device
+    return None
+
+
+def _move_tensors(obj, device: torch.device):
+    """Moves nested tensors to `device` while leaving Cache objects and shared-KV dicts intact."""
+    if isinstance(obj, torch.Tensor):
+        return obj if obj.device == device else obj.to(device)
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors(item, device) for item in obj)
+    if isinstance(obj, list):
+        return [_move_tensors(item, device) for item in obj]
+    return obj
 
 
 _BTS_LAYER_CLASSES = {}
-_CACHE_ARGUMENTS = ("past_key_values", "past_key_value")
+_CACHE_ARGUMENTS = ("past_key_values", "past_key_value", "cache")
 
 
 def _bts_layer_class(base):
@@ -269,6 +612,9 @@ def _bts_layer_class(base):
     of the original decoder layer.
     """
     if base not in _BTS_LAYER_CLASSES:
+        # Parameter names after (self, hidden_states) so positional args (e.g. under
+        # gradient checkpointing) are matched alongside kwargs.
+        layer_params = list(inspect.signature(base.forward).parameters)[2:]
 
         def forward(self, hidden_states, *args, **kwargs):
             experts = self.__dict__["_bts_experts"]
@@ -277,22 +623,74 @@ def _bts_layer_class(base):
             if hidden_states.shape[-1] == hidden_size:  # the first layer: start the streams
                 hidden_states = _start_expert_streams(decoder, hidden_states)
             streams = hidden_states.split(hidden_size, dim=-1)
-            cache_argument = next((name for name in _CACHE_ARGUMENTS if name in kwargs), None)
+
+            cache_arg_name, cache_pos, cache_obj = None, None, None
+            for name in _CACHE_ARGUMENTS:
+                if name in kwargs:
+                    cache_arg_name = name
+                    cache_obj = kwargs[name]
+                    break
+                if name in layer_params:
+                    idx = layer_params.index(name)
+                    if idx < len(args):
+                        cache_pos = idx
+                        cache_obj = args[idx]
+                        break
+
+            shared_in_kwargs = "shared_kv_states" in kwargs
+            shared_pos, shared_obj = None, None
+            if shared_in_kwargs:
+                shared_obj = kwargs["shared_kv_states"]
+            elif "shared_kv_states" in layer_params:
+                idx = layer_params.index("shared_kv_states")
+                if idx < len(args):
+                    shared_pos = idx
+                    shared_obj = args[idx]
+
             # Created before the hub layer writes into the shared cache
-            caches = bts_expert_caches(kwargs.get(cache_argument), len(experts))
-            shared_states = bts_expert_shared_states(decoder, kwargs.get("shared_kv_states"), len(experts))
+            caches = bts_expert_caches(cache_obj, len(experts))
+            shared_states = bts_expert_shared_states(decoder, shared_obj, len(experts))
 
             hub_output = base.forward(self, streams[0], *args, **kwargs)
             hub = hub_output[0] if isinstance(hub_output, tuple) else hub_output
             expert_states = []
             for expert_layer, stream, cache, shared in zip(experts, streams[1:], caches, shared_states):
+                expert_args = list(args)
                 expert_kwargs = dict(kwargs)
-                if cache_argument is not None:
-                    expert_kwargs[cache_argument] = cache
+                if cache_arg_name is not None:
+                    expert_kwargs[cache_arg_name] = cache
+                elif cache_pos is not None:
+                    expert_args[cache_pos] = cache
                 if shared is not None:
-                    expert_kwargs["shared_kv_states"] = shared
-                output = expert_layer(stream, *args, **expert_kwargs)
-                expert_states.append(output[0] if isinstance(output, tuple) else output)
+                    if shared_in_kwargs:
+                        expert_kwargs["shared_kv_states"] = shared
+                    elif shared_pos is not None:
+                        expert_args[shared_pos] = shared
+
+                # Support multi-GPU device_map="auto" where expert layers reside on another GPU
+                expert_device = _module_device(expert_layer)
+                if expert_device is not None and expert_device.type != "meta" and expert_device != stream.device:
+                    ex_stream = stream.to(expert_device)
+                    expert_args = [
+                        item if idx in (cache_pos, shared_pos) else _move_tensors(item, expert_device)
+                        for idx, item in enumerate(expert_args)
+                    ]
+                    expert_kwargs = {
+                        k: (
+                            v
+                            if k in (cache_arg_name, "shared_kv_states")
+                            else _move_tensors(v, expert_device)
+                        )
+                        for k, v in expert_kwargs.items()
+                    }
+                else:
+                    ex_stream = stream
+
+                output = expert_layer(ex_stream, *expert_args, **expert_kwargs)
+                ex_state = output[0] if isinstance(output, tuple) else output
+                if ex_state.device != hub.device or ex_state.dtype != hub.dtype:
+                    ex_state = ex_state.to(device=hub.device, dtype=hub.dtype)
+                expert_states.append(ex_state)
 
             if hasattr(self, "stitches"):
                 hub, *expert_states = self.stitches([hub] + expert_states)
@@ -308,10 +706,19 @@ def _bts_layer_class(base):
 def bts_stitch_layers(config):
     """The blocks followed by a stitch layer: every stitch_freq blocks and the last one."""
     n_blocks = config.num_hidden_layers
-    stitch_freq = getattr(config, "stitch_freq", 5)
-    stitch_layers = list(getattr(config, "stitch_layers_index", None) or []) or [
-        i for i in range(n_blocks) if i % stitch_freq == 0 and i != 0
-    ]
+    raw_index = getattr(config, "stitch_layers_index", None)
+    if raw_index:
+        invalid = [i for i in raw_index if not isinstance(i, int) or not 0 <= i < n_blocks]
+        if invalid:
+            raise ValueError(
+                f"stitch_layers_index {invalid} is out of range, the model has {n_blocks} blocks"
+            )
+        stitch_layers = sorted(set(raw_index))
+    else:
+        stitch_freq = getattr(config, "stitch_freq", 5)
+        if stitch_freq is None or stitch_freq <= 0:
+            raise ValueError(f"stitch_freq must be a positive integer, got {stitch_freq!r}")
+        stitch_layers = [i for i in range(n_blocks) if i % stitch_freq == 0 and i != 0]
     if n_blocks - 1 not in stitch_layers:
         stitch_layers.append(n_blocks - 1)
     return stitch_layers
@@ -319,6 +726,8 @@ def bts_stitch_layers(config):
 
 def convert_to_bts(decoder, config):
     n_streams = config.num_experts
+    if n_streams < 2:
+        raise ValueError(f"BTS requires at least 2 experts, got num_experts={n_streams}")
     hidden_size = config.hidden_size
     layers = decoder.layers
     weight = decoder.embed_tokens.weight
@@ -359,20 +768,50 @@ def convert_to_bts(decoder, config):
 
 def _copy_unsaved_buffers(decoder):
     """
-    Buffers that are not saved (e.g. the embedding scale of Gemma) are restored by
+    Buffers that are not saved (e.g. the embedding scale of Gemma 3/4) are restored by
     transformers for the hub only: the experts take them from the hub.
     """
+    if not hasattr(decoder, "expert_embed_tokens"):
+        return
     pairs = [(decoder.embed_tokens, copy_) for copy_ in decoder.expert_embed_tokens]
     pairs += [
         (layer, copy_) for layer, copies in zip(decoder.layers, decoder.expert_layers) for copy_ in copies
     ]
+    any_meta = False
     for hub_module, copy_module in pairs:
         hub_buffers = dict(hub_module.named_buffers())
+        target_device = _module_device(copy_module)
         for name, buffer in list(copy_module.named_buffers()):
-            if buffer.is_meta and name in hub_buffers:
-                owner, _, attribute = name.rpartition(".")
-                target = copy_module.get_submodule(owner) if owner else copy_module
-                target._buffers[attribute] = hub_buffers[name].clone()
+            if buffer.is_meta:
+                if name in hub_buffers and not hub_buffers[name].is_meta:
+                    owner, _, attribute = name.rpartition(".")
+                    target = copy_module.get_submodule(owner) if owner else copy_module
+                    cloned = hub_buffers[name].clone()
+                    if target_device is not None and target_device.type != "meta":
+                        cloned = cloned.to(target_device)
+                    target._buffers[attribute] = cloned
+                else:
+                    any_meta = True
+    if not any_meta:
+        decoder.__dict__["_bts_buffers_ready"] = True
+
+
+def _post_embed_transform(decoder, embeds):
+    """Applies post-embedding transforms performed by the hub decoder before layer 0."""
+    # Gemma 1 & 2 scale embeddings by sqrt(hidden_size) inside decoder.forward
+    # (Gemma 3 & 4 scale inside ScaledWordEmbedding, which expert_embed_tokens already copies).
+    if BASE_MODEL_CLASS in ("GemmaForCausalLM", "Gemma2ForCausalLM") and not hasattr(
+        decoder.embed_tokens, "embed_scale"
+    ):
+        normalizer = torch.tensor(
+            decoder.config.hidden_size**0.5, dtype=embeds.dtype, device=embeds.device
+        )
+        embeds = embeds * normalizer
+    if hasattr(decoder, "embedding_multiplier"):
+        embeds = embeds * decoder.embedding_multiplier
+    if hasattr(decoder, "embed_dropout") and isinstance(decoder.embed_dropout, nn.Module):
+        embeds = decoder.embed_dropout(embeds)
+    return embeds
 
 
 def _embed_with_experts(decoder, args, kwargs):
@@ -383,13 +822,30 @@ def _embed_with_experts(decoder, args, kwargs):
         return
     if not decoder.__dict__.get("_bts_buffers_ready"):
         _copy_unsaved_buffers(decoder)
-        decoder.__dict__["_bts_buffers_ready"] = True
-    decoder.__dict__["_bts_expert_embeds"] = [embed(input_ids) for embed in decoder.expert_embed_tokens]
+    embeds = []
+    for embed in decoder.expert_embed_tokens:
+        embed_device = embed.weight.device
+        ids = input_ids if input_ids.device == embed_device else input_ids.to(embed_device)
+        embeds.append(_post_embed_transform(decoder, embed(ids)))
+    decoder.__dict__["_bts_expert_embeds"] = embeds
 
 
 def _end_of_forward(decoder, args, output):
     decoder.__dict__.pop("_bts_expert_embeds", None)
-    decoder.__dict__.pop("_bts_shared_states", None)
+    active = decoder.__dict__.pop("_bts_active_shared_ids", None)
+    if not active:
+        return
+    stores = decoder.__dict__.get("_bts_shared_states")
+    if not stores:
+        return
+    out_tensor = output[0] if isinstance(output, tuple) else getattr(output, "last_hidden_state", output)
+    if isinstance(out_tensor, torch.Tensor) and out_tensor.requires_grad:
+        # Keep expert shared-KV dicts alive through gradient-checkpointed backward recomputation,
+        # and automatically free them when the autograd graph is released.
+        out_tensor.register_hook(_BtsSharedStateCleanup(stores, active))
+    else:
+        for key in active:
+            stores.pop(key, None)
 
 
 def _start_expert_streams(decoder, hub):
@@ -400,8 +856,13 @@ def _start_expert_streams(decoder, hub):
         experts = decoder.__dict__.pop("_bts_expert_embeds", None)
         if experts is None or experts[0].shape[:-1] != hub.shape[:-1]:
             raise ValueError("A BTS model needs input_ids (inputs_embeds alone are not supported)")
-        experts = [embeds.to(hub.dtype) for embeds in experts]
+        experts = [embeds.to(device=hub.device, dtype=hub.dtype) for embeds in experts]
         hub._bts_expert_embeds = experts
+    else:
+        experts = [
+            embeds if (embeds.device == hub.device and embeds.dtype == hub.dtype) else embeds.to(device=hub.device, dtype=hub.dtype)
+            for embeds in experts
+        ]
     return torch.cat([hub] + experts, dim=-1)
 
 
@@ -420,6 +881,9 @@ def convert_to_moe(model, config):
     decoder = model.get_decoder()
     layers = decoder.layers
     routed = []
+    norm_topk_prob = getattr(config, "norm_topk_prob", None)
+    router_bias_update_speed = float(getattr(config, "router_bias_update_speed", 0.0) or 0.0)
+    use_router_bias = bool(getattr(config, "use_router_bias", False))
 
     if config.moe_method == "btx":
         for block_id in config.router_layers_index:
@@ -432,14 +896,27 @@ def convert_to_moe(model, config):
                 if not hasattr(parent, attribute):
                     continue
                 experts = RoutedExperts(
-                    getattr(parent, attribute), config.num_experts, config.num_experts_per_tok
+                    getattr(parent, attribute),
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    norm_topk_prob=norm_topk_prob,
+                    router_bias_update_speed=router_bias_update_speed,
+                    use_router_bias=use_router_bias,
                 )
                 setattr(parent, attribute, experts)
                 routed.append(experts)
     elif config.moe_method == "traditional":
+        has_shared_expert = bool(getattr(config, "has_shared_expert", False))
         for layer in layers:
             layer.mlp = TraditionalMoE(
-                layer.mlp, config.hidden_size, config.num_experts, config.num_experts_per_tok
+                layer.mlp,
+                config.hidden_size,
+                config.num_experts,
+                config.num_experts_per_tok,
+                norm_topk_prob=norm_topk_prob,
+                has_shared_expert=has_shared_expert,
+                router_bias_update_speed=router_bias_update_speed,
+                use_router_bias=use_router_bias,
             )
             routed.append(layer.mlp)
     elif config.moe_method == "bts":
@@ -447,9 +924,13 @@ def convert_to_moe(model, config):
     else:
         raise ValueError(f"Unknown moe_method: {config.moe_method}")
 
-    # alpha weights the load balancing loss averaged over all the routers of the model
-    for module in routed:
-        module.loss_scale = getattr(config, "alpha", 0.0) / len(routed)
+    # alpha and router_z_loss_coef weight the auxiliary losses averaged over all routers
+    if routed:
+        alpha = getattr(config, "alpha", None) or 0.0
+        z_coef = getattr(config, "router_z_loss_coef", None) or 0.0
+        for module in routed:
+            module.loss_scale = alpha / len(routed)
+            module.z_loss_scale = z_coef / len(routed)
     return routed
 
 
@@ -492,12 +973,46 @@ class MixtureKitForCausalLM(_Base):
     config_class = MixtureKitConfig
 
     def __init__(self, config):
+        # Older checkpoints serialized `_attn_implementation_autoset: true` in config.json without
+        # setting `_attn_implementation_internal`, which causes transformers 4.x to skip SDPA
+        # auto-selection and silently fall back to eager attention.
+        if (
+            getattr(config, "_attn_implementation_autoset", False)
+            and getattr(config, "_attn_implementation_internal", None) is None
+            and hasattr(type(self), "_autoset_attn_implementation")
+        ):
+            config = type(self)._autoset_attn_implementation(config)
         super().__init__(config)
         self.__dict__["_routed_modules"] = convert_to_moe(self, config)
+        # Initialize newly added router / stitch weights consistently with post_init()
+        for module in self._routed_modules:
+            if not module.gate.weight.is_meta:
+                self._init_weights(module.gate)
+            if hasattr(module, "shared_expert_gate") and not module.shared_expert_gate.weight.is_meta:
+                nn.init.zeros_(module.shared_expert_gate.weight)
         if config.moe_method == "bts":
+            for layer in self.get_decoder().layers:
+                if hasattr(layer, "stitches"):
+                    for proj in layer.stitches.w_proj:
+                        if not proj.weight.is_meta:
+                            nn.init.eye_(proj.weight)
+                    for gate in layer.stitches.w_gate:
+                        if not gate.weight.is_meta:
+                            nn.init.zeros_(gate.weight)
             # A hub layer runs its expert layers and stitch layer: keep them on one device
             swapped = {type(layer).__name__ for layer in self.get_decoder().layers}
             self._no_split_modules = list(getattr(self, "_no_split_modules", None) or []) + sorted(swapped)
+
+    def tie_weights(self, *args, **kwargs):
+        result = super().tie_weights(*args, **kwargs)
+        if getattr(self.config, "moe_method", None) == "bts":
+            _copy_unsaved_buffers(self.get_decoder())
+        return result
+
+    def _apply(self, fn, recurse=True):
+        if getattr(self.config, "moe_method", None) == "bts":
+            _copy_unsaved_buffers(self.get_decoder())
+        return super()._apply(fn, recurse=recurse)
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs):
         """
@@ -518,16 +1033,90 @@ class MixtureKitForCausalLM(_Base):
 
     def set_load_balancing_alpha(self, alpha: float):
         """Changes the weight of the load balancing loss after loading."""
+        alpha = float(alpha or 0.0)
         self.config.alpha = alpha
+        if self._routed_modules:
+            scale = alpha / len(self._routed_modules)
+            for module in self._routed_modules:
+                module.loss_scale = scale
+
+    def set_router_z_loss_coef(self, coef: float):
+        """Changes the weight of the ST-MoE router z-loss after loading."""
+        coef = float(coef or 0.0)
+        self.config.router_z_loss_coef = coef
+        if self._routed_modules:
+            scale = coef / len(self._routed_modules)
+            for module in self._routed_modules:
+                module.z_loss_scale = scale
+
+    def set_router_bias_update_speed(self, speed: float):
+        """
+        Changes the DeepSeek-V3 auxiliary-loss-free router bias update speed (gamma)
+        after loading, registering `e_score_correction_bias` buffers on each routed
+        module's gate device if needed.
+        """
+        if speed is None:
+            speed = 0.0
+        elif (
+            isinstance(speed, bool)
+            or not isinstance(speed, (int, float))
+            or not math.isfinite(speed)
+            or speed < 0
+        ):
+            raise ValueError(
+                f"router_bias_update_speed must be a non-negative finite number, got {speed!r}"
+            )
+        speed = float(speed)
+        self.config.router_bias_update_speed = speed
+        if speed > 0.0 and self._routed_modules:
+            self.config.use_router_bias = True
         for module in self._routed_modules:
-            module.loss_scale = alpha / len(self._routed_modules)
+            module.router_bias_update_speed = speed
+            if speed > 0.0 and getattr(module, "e_score_correction_bias", None) is None:
+                device = None if module.gate.weight.is_meta else module.gate.weight.device
+                module.register_buffer(
+                    "e_score_correction_bias",
+                    torch.zeros(module.num_experts, device=device, dtype=torch.float32),
+                )
+
+    def _slice_bts_hidden_states(self, outputs):
+        """Slices intermediate packed BTS hidden states back to the hub's hidden_size."""
+        hidden_size = self.config.hidden_size
+        packed_size = self.config.num_experts * hidden_size
+        if isinstance(outputs, tuple):
+            return tuple(
+                tuple(
+                    h[..., :hidden_size] if isinstance(h, torch.Tensor) and h.shape[-1] == packed_size else h
+                    for h in item
+                )
+                if (
+                    isinstance(item, tuple)
+                    and item
+                    and all(isinstance(h, torch.Tensor) for h in item)
+                    and any(h.shape[-1] == packed_size for h in item)
+                )
+                else item
+                for item in outputs
+            )
+        hidden_states = getattr(outputs, "hidden_states", None)
+        if hidden_states is not None:
+            outputs["hidden_states"] = tuple(
+                h[..., :hidden_size] if (h is not None and h.shape[-1] != hidden_size) else h
+                for h in hidden_states
+            )
+        return outputs
 
     # Same signature as the base forward: generate() and Trainer inspect it
     @functools.wraps(_Base.forward)
     def forward(self, *args, **kwargs):
         routed = self._routed_modules
+        attention_mask = _forward_argument(args, kwargs, "attention_mask")
+        is_checkpointing = bool(getattr(self, "is_gradient_checkpointing", False)) and self.training
         for module in routed:
             module.collect_aux_loss = True
+            module._active_token_mask = attention_mask
+            module._cache_bias_for_recompute = is_checkpointing
+        pending_recompute = []
         try:
             outputs = super().forward(*args, **kwargs)
         finally:
@@ -536,35 +1125,101 @@ class MixtureKitForCausalLM(_Base):
             choices = [(m, m.router_choices) for m in routed if m.router_choices is not None]
             for module in routed:
                 module.collect_aux_loss = False
+                module._active_token_mask = None
+                module._cache_bias_for_recompute = False
                 module.router_choices = None
+                tokens = module.__dict__.pop("_pending_recompute_tokens", None)
+                if tokens:
+                    pending_recompute.extend(tokens)
+
+        if pending_recompute:
+            hook_target = None
+            if isinstance(outputs, tuple):
+                for item in outputs:
+                    if isinstance(item, torch.Tensor) and item.requires_grad:
+                        hook_target = item
+                        break
+            else:
+                for attr in ("logits", "loss"):
+                    candidate = getattr(outputs, attr, None)
+                    if isinstance(candidate, torch.Tensor) and candidate.requires_grad:
+                        hook_target = candidate
+                        break
+            if hook_target is not None:
+                hook_target.register_hook(_BiasRecomputeCleanup(pending_recompute))
+            else:
+                for cache_list, token in pending_recompute:
+                    for idx in range(len(cache_list) - 1, -1, -1):
+                        if cache_list[idx][0] == token:
+                            cache_list.pop(idx)
+                            break
+
+        if self.config.moe_method == "bts":
+            outputs = self._slice_bts_hidden_states(outputs)
+
         if not choices:
             return outputs
 
-        # The load balancing loss of the routers, over the tokens of the attention mask
-        attention_mask = _forward_argument(args, kwargs, "attention_mask")
+        # Determine a single target device so multi-GPU (device_map="auto") aggregation never crashes
+        if not isinstance(outputs, tuple) and getattr(outputs, "loss", None) is not None:
+            target_device = outputs.loss.device
+        elif isinstance(outputs, tuple) and outputs and isinstance(outputs[0], torch.Tensor):
+            target_device = outputs[0].device
+        else:
+            target_device = choices[0][1][0].device
+
+        # Load balancing loss and ST-MoE router z-loss over the tokens of the attention mask
+        z_coef = float(getattr(self.config, "router_z_loss_coef", None) or 0.0)
         aux = []
+        z_losses = []
         for module, (logits, top_ids) in choices:
             n_tokens = logits.reshape(-1, logits.shape[-1]).shape[0]
             mask = attention_mask
             if mask is not None and (mask.dim() != 2 or mask.numel() != n_tokens):
                 mask = None  # not one value per token (e.g. a 4D mask): every token counts
-            aux.append(module.loss_scale * switch_load_balancing_loss(logits, top_ids, module.num_experts, mask))
+            if module.loss_scale:
+                lb = module.loss_scale * switch_load_balancing_loss(
+                    logits, top_ids, module.num_experts, mask
+                )
+                aux.append(lb.to(device=target_device, dtype=torch.float))
+            if z_coef > 0.0:
+                z = router_z_loss(logits, mask)
+            else:
+                with torch.no_grad():
+                    z = router_z_loss(logits, mask)
+            z_losses.append(z.to(device=target_device, dtype=torch.float))
 
-        # aux_loss is the unweighted load balancing loss of this batch; added to the loss,
-        # it is weighted like the language modeling loss (see load_balancing_weight)
-        aux_loss = torch.stack([loss.float() for loss in aux]).sum()
+        aux_loss = torch.stack(aux).sum() if aux else None
+        z_loss = torch.stack(z_losses).mean() if z_losses else None
+
         labels = _forward_argument(args, kwargs, "labels")
-        weighted = None
+        extra = None
         if labels is not None:
-            weighted = aux_loss * load_balancing_weight(labels, kwargs.get("num_items_in_batch"))
+            batch_weight = load_balancing_weight(labels, kwargs.get("num_items_in_batch"))
+            if isinstance(batch_weight, torch.Tensor):
+                batch_weight = batch_weight.to(device=target_device, dtype=torch.float)
+            if aux_loss is not None:
+                extra = aux_loss * batch_weight
+            if z_loss is not None and z_coef > 0.0:
+                z_term = (z_coef * z_loss) * batch_weight
+                extra = z_term if extra is None else (extra + z_term)
+
         if isinstance(outputs, tuple):  # return_dict=False: (loss, logits, ...) with labels
-            if weighted is not None:
-                outputs = (outputs[0] + weighted.to(outputs[0].dtype),) + tuple(outputs[1:])
+            if extra is not None:
+                loss_0 = outputs[0]
+                outputs = (loss_0 + extra.to(device=loss_0.device, dtype=loss_0.dtype),) + tuple(
+                    outputs[1:]
+                )
             return outputs
-        # A key (not an attribute): mixed precision rebuilds the outputs from their keys
-        outputs["aux_loss"] = aux_loss
-        if outputs.loss is not None and weighted is not None:
-            outputs["loss"] = outputs.loss + weighted.to(outputs.loss.dtype)
+        # Keys (not attributes): mixed precision rebuilds the outputs from their keys
+        if aux_loss is not None:
+            outputs["aux_loss"] = aux_loss
+        if z_loss is not None:
+            outputs["z_loss"] = z_loss
+        if outputs.loss is not None and extra is not None:
+            outputs["loss"] = outputs.loss + extra.to(
+                device=outputs.loss.device, dtype=outputs.loss.dtype
+            )
         return outputs
 
 
