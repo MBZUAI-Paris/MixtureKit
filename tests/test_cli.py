@@ -82,12 +82,20 @@ def test_model_card_lists_hub_experts(experts, tmp_path):
 
 def test_push_uploads_the_model_and_its_card(experts, tmp_path, monkeypatch):
     import huggingface_hub
+    from huggingface_hub.utils import RepositoryNotFoundError
 
     calls = []
 
     class FakeApi:
         def __init__(self, token=None):
             calls.append(("init", token))
+
+        def repo_info(self, repo_id):
+            from types import SimpleNamespace
+
+            calls.append(("repo_info", repo_id))
+            resp = SimpleNamespace(status_code=404, headers={}, request=None, content=b"")
+            raise RepositoryNotFoundError("not found", response=resp)
 
         def create_repo(self, repo_id, private=False, exist_ok=False):
             calls.append(("create_repo", repo_id, private, exist_ok))
@@ -183,6 +191,7 @@ def test_card_on_lora_adapters_explains_what_to_do(tmp_path):
 
 def test_push_keeps_training_state_and_paths_out_and_respects_private(experts, tmp_path, monkeypatch):
     import huggingface_hub
+    from huggingface_hub.utils import RepositoryNotFoundError
 
     uploads = []
 
@@ -194,9 +203,12 @@ def test_push_keeps_training_state_and_paths_out_and_respects_private(experts, t
             pass
 
         def repo_info(self, repo_id):
+            from types import SimpleNamespace
+
             if repo_id == "me/public":
                 return Info()
-            raise RuntimeError("not found")
+            resp = SimpleNamespace(status_code=404, headers={}, request=None, content=b"")
+            raise RepositoryNotFoundError("not found", response=resp)
 
         def create_repo(self, repo_id, private=False, exist_ok=False):
             pass
@@ -216,3 +228,77 @@ def test_benchmark_command_checks_its_file(tmp_path):
     (tmp_path / "b.yaml").write_text("models: []\n")
     with pytest.raises(SystemExit):
         cli(["benchmark", str(tmp_path / "b.yaml")])
+
+
+def test_build_dry_run_inspect_and_doctor_commands(experts, tmp_path, capsys):
+    config = moe_config("traditional", "dryrunmoe", experts["llama"])
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text(yaml.safe_dump(config))
+    out_dir = tmp_path / "never_created"
+
+    assert cli(["build", str(cfg_file), "--output", str(out_dir), "--dtype", "float32", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert "dry-run" in dry_out and "Mixtral" in dry_out
+    assert not out_dir.exists()
+
+    assert cli(["inspect", str(cfg_file), "--dtype", "float32", "--json"]) == 0
+    inspected = json.loads(capsys.readouterr().out)
+    assert inspected["kind"] == "config" and inspected["export_target"] == "Mixtral"
+
+    assert cli(["doctor", "--json"]) == 0
+    diag = json.loads(capsys.readouterr().out)
+    assert "python_version" in diag and "transformers_version" in diag and "extras" in diag
+
+
+def test_upgrade_command(experts, tmp_path):
+    output, _ = build_with_cli(tmp_path, experts["llama"], "btx")
+    # Already-current checkpoint auto-reads base_model_class from config.json
+    assert cli(["upgrade", str(output)]) == 0
+    # Pre-1.1 checkpoint without base_model_class requires --base-model-class
+    cfg_path = output / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg.pop("base_model_class")
+    cfg.pop("auto_map")
+    cfg.pop("architectures")
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(SystemExit) as err:
+        cli(["upgrade", str(output)])
+    assert "--base-model-class" in str(err.value)
+    assert cli(["upgrade", str(output), "--base-model-class", "LlamaForCausalLM"]) == 0
+    assert json.loads(cfg_path.read_text(encoding="utf-8"))["base_model_class"] == "LlamaForCausalLM"
+
+
+def test_visualize_json_and_csv_export(experts, tmp_path, capsys):
+    output, _ = build_with_cli(tmp_path, experts["llama"], "btx")
+    json_out = tmp_path / "nested" / "trace.json"
+    csv_out = tmp_path / "nested" / "trace.csv"
+    assert (
+        cli([
+            "visualize",
+            str(output),
+            "--text",
+            "the quick brown fox",
+            "--json",
+            str(json_out),
+            "--csv",
+            str(csv_out),
+            "--device",
+            "cpu",
+        ])
+        == 0
+    )
+    stdout = capsys.readouterr().out
+    assert "routing entropy:" in stdout
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["method"] == "btx" and "tokens" in payload and "mean_entropy" in payload
+    csv_lines = csv_out.read_text(encoding="utf-8").strip().splitlines()
+    assert csv_lines[0].startswith("token_index,token,dominant_expert,token_entropy,")
+    assert len(csv_lines) == payload["num_tokens"] + 1
+
+
+def test_invalid_yaml_exits_cleanly(tmp_path):
+    bad = tmp_path / "broken.yaml"
+    bad.write_text("moe_method: [unclosed\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as err:
+        cli(["build", str(bad)])
+    assert str(bad) in str(err.value)

@@ -508,3 +508,381 @@ def test_upgrade_refreshes_the_modeling_files_of_a_current_model(experts, build,
     upgrade_checkpoint(str(path), "LlamaForCausalLM")
     assert modeling.read_text() == current
     assert load(str(path))(input_ids=PROMPT).logits.isfinite().all()
+
+
+def test_fp32_bf16_averaging_is_permutation_invariant_and_accurate(experts, tmp_path):
+    """Shared-weight averaging accumulates in float32 before a single cast to bfloat16."""
+    order_a = experts["llama"]
+    order_b = [experts["llama"][2], experts["llama"][0], experts["llama"][1]]
+    out_a = tmp_path / "bf16_a"
+    out_b = tmp_path / "bf16_b"
+    out_ns = tmp_path / "bf16_ns"
+
+    build_moe(moe_config("traditional", "bf16a", order_a), torch_dtype=torch.bfloat16, output_dir=str(out_a), streaming=True)
+    build_moe(moe_config("traditional", "bf16b", order_b), torch_dtype=torch.bfloat16, output_dir=str(out_b), streaming=True)
+    build_moe(moe_config("traditional", "bf16ns", order_a), torch_dtype=torch.bfloat16, output_dir=str(out_ns), streaming=False)
+
+    wa, wb, wns = read_weights(str(out_a)), read_weights(str(out_b)), read_weights(str(out_ns))
+    key = "model.layers.0.self_attn.q_proj.weight"
+    # Reference exact float32 accumulation of bfloat16 expert weights, cast once to bfloat16
+    raw = [read_weights(p)[key].to(torch.bfloat16).float() for p in order_a]
+    expected = (sum(raw) / len(raw)).to(torch.bfloat16)
+    assert torch.equal(wa[key], expected)
+    assert torch.equal(wa[key], wb[key])
+    assert torch.equal(wa[key], wns[key])
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_extended_vocab_row_weighting(experts, tmp_path, streaming):
+    """Shared vocab rows are averaged over both experts; extended rows keep the extended expert's values."""
+    import shutil
+    from transformers import AutoModelForCausalLM
+
+    bigger = tmp_path / f"bigger_{streaming}"
+    m = AutoModelForCausalLM.from_pretrained(experts["llama"][1])
+    base_vocab = m.config.vocab_size
+    m.resize_token_embeddings(base_vocab + 4)
+    with torch.no_grad():
+        m.model.embed_tokens.weight[base_vocab:].fill_(2.5)
+    m.save_pretrained(bigger)
+    for name in os.listdir(experts["llama"][1]):
+        if name.startswith(("tokenizer", "special_tokens")):
+            shutil.copy(os.path.join(experts["llama"][1], name), bigger)
+
+    out = tmp_path / f"merged_ext_{streaming}"
+    build_moe(
+        moe_config("traditional", f"extvocab_{int(streaming)}", [experts["llama"][0], str(bigger)]),
+        torch_dtype=torch.float32,
+        output_dir=str(out),
+        streaming=streaming,
+    )
+    merged = read_weights(str(out))["model.embed_tokens.weight"]
+    w0 = read_weights(experts["llama"][0])["model.embed_tokens.weight"]
+    w1 = read_weights(str(bigger))["model.embed_tokens.weight"]
+    assert merged.shape[0] == base_vocab + 4
+    assert torch.allclose(merged[:base_vocab], 0.5 * (w0 + w1[:base_vocab]), atol=1e-6)
+    # Extended rows must NOT be diluted by 1/2
+    assert torch.allclose(merged[base_vocab:], torch.full((4, merged.shape[1]), 2.5), atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "strategy,extra",
+    [
+        ("base", {"base_expert": 1}),
+        ("slerp", {"slerp_t": 0.25}),
+        ("ties", {"ties_density": 0.5, "merge_scale": 0.8}),
+        ("task_arithmetic", {"merge_scale": 0.7}),
+        ("average", {"expert_weights": [0.75, 0.25]}),
+    ],
+)
+def test_shared_weights_strategies_streaming_matches_non_streaming(experts, tmp_path, strategy, extra):
+    pair = experts["llama"][:2]
+    cfg_extra = dict(extra)
+    if strategy in ("ties", "task_arithmetic"):
+        cfg_extra["base_model"] = experts["llama"][2]
+    out_s = tmp_path / f"sw_{strategy}_s"
+    out_ns = tmp_path / f"sw_{strategy}_ns"
+    cfg = moe_config("traditional", f"sw_{strategy}", pair, shared_weights=strategy, **cfg_extra)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_s), streaming=True)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_ns), streaming=False)
+
+    ws, wns = read_weights(str(out_s)), read_weights(str(out_ns))
+    assert ws.keys() == wns.keys()
+    for k in ws:
+        assert torch.allclose(ws[k], wns[k], atol=1e-5), (strategy, k)
+    saved_cfg = json.load(open(out_s / "config.json"))
+    assert saved_cfg["shared_weights"] == strategy
+
+    key = "model.layers.0.self_attn.q_proj.weight"
+    w0 = read_weights(pair[0])[key]
+    w1 = read_weights(pair[1])[key]
+    if strategy == "base":
+        assert torch.equal(ws[key], w1)
+    elif strategy == "average":
+        assert torch.allclose(ws[key], 0.75 * w0 + 0.25 * w1, atol=1e-6)
+
+
+@pytest.mark.parametrize("router_init", ["uniform", "random", "cheap_embed", "hidden"])
+def test_router_init_modes_emit_deterministic_gates(experts, tmp_path, router_init):
+    pair = experts["llama"][:2]
+    experts_list = [
+        {"expert_name": "e0", "model_id": pair[0], "positive_prompts": ["the quick brown fox"], "negative_prompts": ["one two three"]},
+        {"expert_name": "e1", "model_id": pair[1], "positive_prompts": ["one two three four"], "negative_prompts": ["the quick brown"]},
+    ]
+    cfg = {
+        "moe_method": "traditional",
+        "model_type": f"rinit_{router_init}",
+        "num_experts_per_tok": 2,
+        "experts": experts_list,
+        "router_init": router_init,
+        "router_seed": 123,
+    }
+    out_s = tmp_path / f"rinit_{router_init}_s"
+    out_ns = tmp_path / f"rinit_{router_init}_ns"
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_s), streaming=True)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_ns), streaming=False)
+
+    ws, wns = read_weights(str(out_s)), read_weights(str(out_ns))
+    gate_keys = [k for k in ws if k.endswith(".gate.weight")]
+    assert len(gate_keys) == 4
+    for k in gate_keys:
+        assert torch.allclose(ws[k], wns[k], atol=1e-5)
+        assert torch.isfinite(ws[k]).all()
+        if router_init == "uniform":
+            assert torch.equal(ws[k], torch.zeros_like(ws[k]))
+
+    model, info = load(str(out_s), output_loading_info=True)
+    assert not info["missing_keys"] and not info["unexpected_keys"]
+    assert model(input_ids=PROMPT).logits.isfinite().all()
+    assert json.load(open(out_s / "config.json"))["router_init"] == router_init
+
+
+@pytest.mark.parametrize("shared_spec", [0, "average"])
+def test_traditional_shared_expert(experts, tmp_path, shared_spec):
+    out_s = tmp_path / f"shared_{shared_spec}_s"
+    out_ns = tmp_path / f"shared_{shared_spec}_ns"
+    cfg = moe_config("traditional", f"tshared_{shared_spec}", experts["qwen3"], shared_expert=shared_spec)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_s), streaming=True)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_ns), streaming=False)
+
+    ws, wns = read_weights(str(out_s)), read_weights(str(out_ns))
+    assert ws.keys() == wns.keys()
+    for k in ws:
+        assert torch.allclose(ws[k], wns[k], atol=1e-6), k
+    assert "model.layers.0.mlp.shared_expert.up_proj.weight" in ws
+    assert torch.equal(ws["model.layers.0.mlp.shared_expert_gate.weight"], torch.zeros(1, 32))
+    assert json.load(open(out_s / "config.json"))["has_shared_expert"] is True
+
+    model = load(str(out_s)).train()
+    model(input_ids=PROMPT, labels=PROMPT).loss.backward()
+    gate_grad = model.model.layers[0].mlp.shared_expert_gate.weight.grad
+    assert gate_grad is not None and gate_grad.abs().sum() > 0
+
+
+def test_router_z_loss_coef_and_moe_loss_function(experts, tmp_path):
+    from MixtureKit.training import moe_loss_function
+
+    out = tmp_path / "zloss"
+    cfg = moe_config("traditional", "zlossmoe", experts["qwen3"], alpha=0.0, router_z_loss_coef=0.05)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out))
+    saved = json.load(open(out / "config.json"))
+    assert saved["router_z_loss_coef"] == pytest.approx(0.05)
+
+    model = load(str(out)).train()
+    outputs = model(input_ids=PROMPT, labels=PROMPT)
+    assert outputs.z_loss is not None and outputs.z_loss.item() > 0
+
+    # Compare model(labels=...) loss with explicit moe_loss_function(model)
+    loss_fn = moe_loss_function(model)
+    explicit = loss_fn(model(input_ids=PROMPT), PROMPT)
+    assert torch.allclose(outputs.loss, explicit, atol=1e-5)
+
+    # Disabling z-loss via set_router_z_loss_coef(0.0) reduces the loss
+    model.set_router_z_loss_coef(0.0)
+    loss_no_z = model(input_ids=PROMPT, labels=PROMPT).loss
+    assert outputs.loss.item() > loss_no_z.item()
+
+    # Missing router_z_loss_coef on config defaults to 0.0 in moe_loss_function (no unintended z_loss)
+    model.set_load_balancing_alpha(1.0)
+    delattr(model.config, "router_z_loss_coef")
+    out_with_labels = model(input_ids=PROMPT, labels=PROMPT)
+    out_explicit = moe_loss_function(model)(model(input_ids=PROMPT), PROMPT)
+    assert torch.allclose(out_with_labels.loss, out_explicit, atol=1e-5)
+
+
+@pytest.mark.parametrize("method", ["btx", "traditional"])
+def test_top1_routing_receives_lm_loss_gradients(experts, tmp_path, method):
+    """Top-1 routing defaults norm_topk_prob=False (Switch Transformer) so LM loss trains routers."""
+    out = tmp_path / f"top1_{method}"
+    cfg = moe_config(method, f"top1_{method}", experts["qwen3"], num_experts_per_tok=1, alpha=0.0)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out))
+    model = load(str(out)).train()
+    routers = [p for n, p in model.named_parameters() if n.endswith(".gate.weight")]
+    assert routers
+    model(input_ids=PROMPT, labels=PROMPT).loss.backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in routers)
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs,match",
+    [
+        ({"model_type": "../evil"}, "Invalid model_type"),
+        ({"model_type": "bad-name"}, "Invalid model_type"),
+        ({"model_type": "llama"}, "already a transformers model type"),
+        ({"moe_method": "unknown"}, "Invalid moe_method"),
+        ({"num_experts_per_tok": 5}, "num_experts_per_tok"),
+        ({"shared_expert": 0}, "only supported when moe_method == 'traditional'"),
+        ({"shared_weights": "slerp"}, "requires exactly 2 experts"),
+        ({"expert_weights": [1.0, 1.0, 1.0], "experts_extra": {"weight": 1.0}}, "not both"),
+    ],
+)
+def test_config_validation_rejects_invalid_inputs(experts, tmp_path, bad_kwargs, match):
+    cfg = moe_config("btx", "validname", experts["llama"])
+    experts_extra = bad_kwargs.pop("experts_extra", None)
+    if experts_extra:
+        cfg["experts"][0].update(experts_extra)
+    cfg.update(bad_kwargs)
+    with pytest.raises(ValueError, match=match):
+        build_moe(cfg, torch_dtype=torch.float32, output_dir=str(tmp_path / "out"))
+
+
+def test_is_routed_uses_exact_segment_matching(experts, tmp_path):
+    """Non-projection containers like 'mlp' or partial substrings like 'gate' must not match in BTX."""
+    for bad_layers in (["mlp"], ["gate"]):
+        cfg = moe_config("btx", "badlayers", experts["llama"], router_layers=bad_layers)
+        with pytest.raises(ValueError):
+            build_moe(cfg, torch_dtype=torch.float32, output_dir=str(tmp_path / f"out_{bad_layers[0]}"))
+
+
+def test_quantized_and_fp8_experts_are_rejected(experts, tmp_path):
+    import shutil
+    from safetensors.torch import save_file
+
+    # 1) quantization_config in config.json
+    q_dir = tmp_path / "quant_expert"
+    shutil.copytree(experts["llama"][0], q_dir)
+    q_cfg = json.load(open(q_dir / "config.json"))
+    q_cfg["quantization_config"] = {"quant_method": "bitsandbytes", "load_in_4bit": True}
+    json.dump(q_cfg, open(q_dir / "config.json", "w"))
+    for streaming in (True, False):
+        with pytest.raises(ValueError, match="quantized"):
+            build_moe(
+                moe_config("traditional", "quantmoe", [str(q_dir), experts["llama"][1]]),
+                torch_dtype=torch.float32,
+                output_dir=str(tmp_path / f"q_out_{streaming}"),
+                streaming=streaming,
+            )
+
+    # 2) Raw FP8 tensor in safetensors is rejected by ExpertCheckpoint streaming
+    if hasattr(torch, "float8_e4m3fn"):
+        from transformers import AutoModelForCausalLM
+        from MixtureKit._streaming import ExpertCheckpoint, NotStreamable
+
+        fp8_dir = tmp_path / "fp8_expert"
+        shutil.copytree(experts["llama"][0], fp8_dir)
+        weights = read_weights(str(fp8_dir))
+        first_key = next(iter(weights))
+        weights[first_key] = weights[first_key].to(torch.float8_e4m3fn)
+        save_file(weights, str(fp8_dir / "model.safetensors"), metadata={"format": "pt"})
+        with pytest.raises(NotStreamable, match="FP8|quantiz|F8"):
+            ExpertCheckpoint(str(fp8_dir), AutoModelForCausalLM, torch.float32)
+
+
+@pytest.mark.parametrize("method", ["traditional", "btx"])
+def test_aux_loss_free_load_balancing_train_eval_and_save_roundtrip(experts, tmp_path, method):
+    """DeepSeek-V3 aux-loss-free balancing updates e_score_correction_bias in train, freezes in eval, and roundtrips."""
+    out_s = tmp_path / f"auxfree_{method}_s"
+    out_ns = tmp_path / f"auxfree_{method}_ns"
+    cfg = moe_config(
+        method,
+        f"auxfree_{method}",
+        experts["qwen3"],
+        alpha=0.0,
+        router_bias_update_speed=0.05,
+    )
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_s), streaming=True)
+    build_moe(cfg, torch_dtype=torch.float32, output_dir=str(out_ns), streaming=False)
+
+    # Streaming and non-streaming emit identical zero fp32 e_score_correction_bias buffers
+    ws, wns = read_weights(str(out_s)), read_weights(str(out_ns))
+    assert ws.keys() == wns.keys()
+    bias_keys = [k for k in ws if k.endswith(".e_score_correction_bias")]
+    assert bias_keys
+    for k in bias_keys:
+        assert ws[k].dtype == torch.float32
+        assert torch.equal(ws[k], torch.zeros(3, dtype=torch.float32))
+        assert torch.equal(ws[k], wns[k])
+
+    saved_cfg = json.load(open(out_s / "config.json"))
+    assert saved_cfg["router_bias_update_speed"] == pytest.approx(0.05)
+    assert saved_cfg["use_router_bias"] is True
+    mk_cfg = json.load(open(out_s / "mixturekit_config.json"))
+    assert mk_cfg["router_bias_update_speed"] == pytest.approx(0.05)
+
+    model, info = load(str(out_s), output_loading_info=True)
+    assert not info["unexpected_keys"]
+    assert not [k for k in info["missing_keys"] if k.endswith(".e_score_correction_bias")]
+
+    # Training forward pass updates e_score_correction_bias away from zero
+    model.train()
+    before = [m.e_score_correction_bias.clone() for m in model._routed_modules]
+    model(input_ids=PROMPT, labels=PROMPT)
+    after_train = [m.e_score_correction_bias.clone() for m in model._routed_modules]
+    assert any(not torch.equal(a, b) for a, b in zip(before, after_train))
+    assert all(b.dtype == torch.float32 and torch.isfinite(b).all() for b in after_train)
+
+    # All-zero attention mask (0 active tokens) does not update biases or produce NaN
+    zero_mask = torch.zeros_like(PROMPT)
+    model(input_ids=PROMPT, attention_mask=zero_mask)
+    for mod, ref in zip(model._routed_modules, after_train):
+        assert torch.equal(mod.e_score_correction_bias, ref)
+
+    # Eval forward pass leaves e_score_correction_bias frozen
+    model.eval()
+    with torch.no_grad():
+        eval_logits = model(input_ids=PROMPT).logits
+    for mod, ref in zip(model._routed_modules, after_train):
+        assert torch.equal(mod.e_score_correction_bias, ref)
+
+    # save_pretrained persists learned biases and reproduces eval logits identically
+    saved_dir = tmp_path / f"auxfree_{method}_saved"
+    model.save_pretrained(saved_dir)
+    reloaded, r_info = load(str(saved_dir), output_loading_info=True)
+    assert not r_info["missing_keys"] and not r_info["unexpected_keys"]
+    for mod, ref in zip(reloaded._routed_modules, after_train):
+        assert torch.equal(mod.e_score_correction_bias, ref)
+    with torch.no_grad():
+        assert torch.equal(reloaded.eval()(input_ids=PROMPT).logits, eval_logits)
+
+    # Setting speed=0.0 freezes updates in train mode while keeping learned biases on save/load
+    reloaded.set_router_bias_update_speed(0.0)
+    reloaded.train()
+    reloaded(input_ids=PROMPT, labels=PROMPT)
+    for mod, ref in zip(reloaded._routed_modules, after_train):
+        assert torch.equal(mod.e_score_correction_bias, ref)
+    frozen_dir = tmp_path / f"auxfree_{method}_frozen"
+    reloaded.save_pretrained(frozen_dir)
+    reloaded_frozen = load(str(frozen_dir)).eval()
+    for mod, ref in zip(reloaded_frozen._routed_modules, after_train):
+        assert torch.equal(mod.e_score_correction_bias, ref)
+
+
+def test_aux_loss_free_default_disabled_dynamic_enable_and_checkpointing(experts, build, tmp_path):
+    from MixtureKit.training import configure_router_balancing
+
+    # Default (router_bias_update_speed == 0) emits no bias buffers and keeps forward intact
+    default_path = build("traditional", experts["qwen3"], "qwen3traditional")
+    default_weights = read_weights(default_path)
+    assert not any(k.endswith(".e_score_correction_bias") for k in default_weights)
+    model_default = load(default_path).eval()
+    assert all(getattr(m, "e_score_correction_bias", None) is None for m in model_default._routed_modules)
+    with torch.no_grad():
+        assert torch.isfinite(model_default(input_ids=PROMPT).logits).all()
+
+    # Dynamic enable via configure_router_balancing and checkpointing parity (no double update on recompute)
+    biases = []
+    for use_gc in (False, True):
+        m = load(default_path)
+        for name, param in m.named_parameters():
+            param.requires_grad_(name.endswith(".gate.weight"))
+        configure_router_balancing(m, alpha=0.0, router_z_loss_coef=0.01, router_bias_update_speed=0.02)
+        if use_gc:
+            m.gradient_checkpointing_enable({"use_reentrant": False})
+            m.enable_input_require_grads()
+        m.train()
+        m(input_ids=PROMPT, labels=PROMPT).loss.backward()
+        biases.append([mod.e_score_correction_bias.clone() for mod in m._routed_modules])
+    assert any(b.abs().sum() > 0 for b in biases[0])
+    for b_no_gc, b_gc in zip(biases[0], biases[1]):
+        assert torch.equal(b_no_gc, b_gc)
+
+    # Validation rejects negative, NaN, and bool speeds
+    for bad in (-0.01, float("nan"), True):
+        with pytest.raises(ValueError, match="router_bias_update_speed"):
+            model_default.set_router_bias_update_speed(bad)
+        with pytest.raises(ValueError, match="router_bias_update_speed"):
+            build_moe(
+                moe_config("traditional", "badbias", experts["llama"], router_bias_update_speed=bad),
+                torch_dtype=torch.float32,
+                output_dir=str(tmp_path / "bad_bias_out"),
+            )

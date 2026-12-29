@@ -142,3 +142,34 @@ def test_load_balancing_loss_leaves_out_padding(experts, build, method):
     unmasked = model(input_ids=padded).aux_loss
     assert torch.allclose(alone, with_padding, atol=1e-6)
     assert not torch.allclose(alone, unmasked, atol=1e-6)
+
+
+def test_moe_loss_function_all_masked_without_num_items_is_finite(experts, build):
+    model = load(build("btx", experts["qwen3"], "qwen3btx")).train()
+    model.set_load_balancing_alpha(1.0)
+    labels = torch.full_like(PROMPT, -100)
+    loss = moe_loss_function(model)(model(input_ids=PROMPT), labels, num_items_in_batch=None)
+    assert torch.isfinite(loss)
+
+
+def test_train_helpers_router_modules_and_collator(experts, build):
+    pytest.importorskip("trl")
+    pytest.importorskip("datasets")
+    from MixtureKit.train import ResponseOnlyCollator, expert_lora_targets, router_modules_to_save
+    from conftest import make_tokenizer
+
+    model = load(build("traditional", experts["qwen3"], "qwen3traditional"))
+    modules = router_modules_to_save(model, is_bts=False)
+    assert modules and all(m.endswith(".gate") for m in modules)
+    assert "gate" not in modules  # exact full paths prevent gate vs gate_proj collision
+
+    lora_targets = expert_lora_targets(model, ["q_proj", "gate_proj"])
+    assert lora_targets and not any(t.endswith(".gate") for t in lora_targets)
+
+    tok = make_tokenizer()
+    collator = ResponseOnlyCollator(tok, response_template="answer")
+    ids = tok.encode("what is one plus two answer three", add_special_tokens=False)
+    batch = collator([{"input_ids": ids}])
+    assert batch["labels"].dtype == torch.long
+    assert (batch["labels"][0, :6] == -100).all()
+    assert (batch["labels"][0, 6:] != -100).all()

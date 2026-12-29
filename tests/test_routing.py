@@ -89,15 +89,28 @@ def test_streamlit_app_runs(experts, build, monkeypatch, app):
     pytest.importorskip("streamlit")
     pytest.importorskip("pandas")
     from streamlit.testing.v1 import AppTest
+    import json
     import os
 
     path = build("btx", experts["llama"], "llamabtx")
     monkeypatch.setenv("MIXTUREKIT_MODEL", path)
+    custom_chips = [
+        {"label": "Fox Demo", "text": "the quick brown fox"},
+        {"label": "Math Demo", "text": "what is one plus two"},
+    ]
+    monkeypatch.setenv("MIXTUREKIT_DEMO_PROMPTS", json.dumps(custom_chips))
     at = AppTest.from_file(os.path.join(os.path.dirname(__file__), "..", app), default_timeout=120).run()
     assert not at.exception, at.exception
+    assert not at.error, at.error
     assert at.title[0].value.startswith("Which expert")
     # The model set by the environment cannot be changed by the visitors (it runs its own code)
     assert at.sidebar.text_input[0].disabled
+    # Demo prompt chips render and clicking one updates the routing text input
+    button_labels = [btn.label for btn in at.button]
+    assert "Fox Demo" in button_labels and "Math Demo" in button_labels
+    at.button(key="demo_prompt_1").click().run()
+    assert not at.exception, at.exception
+    assert at.session_state["routing_text"] == "what is one plus two"
 
 
 def test_token_texts_keep_spaces_symbols_and_typed_special_tokens(experts, build):
@@ -144,3 +157,81 @@ def test_repeated_expert_names_are_numbered():
     assert expert_names(config) == ["qwen #0", "qwen #1", "math"]
     config = SimpleNamespace(num_experts=2, moe_method="bts")
     assert expert_names(config) == ["expert 0 (hub)", "expert 1"]
+
+
+def test_routing_health_metrics_and_exports(experts, build):
+    import csv
+    import io
+    import json
+
+    from MixtureKit.routing import RoutingTrace
+
+    # Synthetic balanced vs collapsed traces verify exact entropy, CV, and dead_experts
+    balanced = RoutingTrace(
+        tokens=["a", "b"],
+        experts=["e0", "e1", "e2"],
+        layers={"layer 0": torch.full((2, 3), 1.0 / 3.0)},
+        method="traditional",
+    )
+    assert balanced.layer_entropy()["layer 0"] == pytest.approx(1.0, abs=1e-5)
+    assert balanced.mean_entropy() == pytest.approx(1.0, abs=1e-5)
+    assert torch.allclose(balanced.token_entropy(), torch.ones(2), atol=1e-5)
+    bal_summary = balanced.summary()
+    assert bal_summary["load_imbalance_cv"] == pytest.approx(0.0, abs=1e-5)
+    assert bal_summary["dead_experts"] == []
+
+    collapsed = RoutingTrace(
+        tokens=["a", "b"],
+        experts=["e0", "e1", "e2"],
+        layers={"layer 0": torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])},
+        method="traditional",
+    )
+    assert collapsed.mean_entropy() == pytest.approx(0.0, abs=1e-5)
+    assert torch.allclose(collapsed.token_entropy(), torch.zeros(2), atol=1e-5)
+    col_summary = collapsed.summary(dead_threshold=0.01)
+    assert col_summary["dead_experts"] == ["e1", "e2"]
+    assert col_summary["load_imbalance_cv"] > 1.0
+
+    # Real model trace JSON & CSV export roundtrip
+    model = load(build("traditional", experts["llama"], "llamatraditional")).eval()
+    trace = trace_routing(model, make_tokenizer(), TEXT)
+    assert 0.0 <= trace.mean_entropy() <= 1.0
+    assert trace.token_entropy().shape == (len(trace.tokens),)
+    assert (trace.token_entropy() >= 0.0).all() and (trace.token_entropy() <= 1.0 + 1e-6).all()
+
+    data = json.loads(trace.to_json())
+    assert data["method"] == "traditional"
+    assert data["num_tokens"] == len(trace.tokens)
+    assert len(data["tokens"]) == len(trace.tokens)
+    assert set(data["layers"]) == set(trace.layers)
+
+    rows = list(csv.reader(io.StringIO(trace.to_csv())))
+    assert rows[0] == ["token_index", "token", "dominant_expert", "token_entropy", *trace.experts]
+    assert len(rows) == len(trace.tokens) + 1
+
+
+def test_trace_routing_restores_train_mode_and_rejects_special_only(experts, build):
+    model = load(build("btx", experts["llama"], "llamabtx")).train()
+    tokenizer = make_tokenizer()
+    assert model.training is True
+    trace_routing(model, tokenizer, TEXT)
+    assert model.training is True
+
+    # Whitespace-only or special-token-only input raises ValueError and restores mode
+    for bad_text in ("   ", ""):
+        with pytest.raises(ValueError):
+            trace_routing(model, tokenizer, bad_text)
+        assert model.training is True
+
+
+def test_to_html_escapes_method():
+    from MixtureKit.routing import RoutingTrace
+
+    trace = RoutingTrace(
+        tokens=["hello"],
+        experts=["e0", "e1"],
+        layers={"layer 0": torch.tensor([[0.6, 0.4]])},
+        method="<script>alert(1)</script>",
+    )
+    page = trace.to_html()
+    assert "<script>" not in page and "&lt;SCRIPT&gt;" in page

@@ -77,3 +77,87 @@ def test_lm_eval_on_a_local_task(experts, build, tmp_path, monkeypatch):
         "tasks": ["tiny_choice"], "include_path": str(tasks), "dtype": "float32", "batch_size": 1,
     })
     assert "tiny_choice (acc)" in markdown and markdown.count("\n| ") == 3
+
+
+def test_non_percentage_metrics_bool_filtering_and_fewshot_zero(tmp_path):
+    from MixtureKit.benchmark import table
+
+    # Reject bools and non-finite floats in main_metric
+    assert main_metric({"acc,none": True, "f1,none": 0.42}) == ("f1", 0.42)
+    assert main_metric({"acc,none": float("nan"), "exact_match,none": float("inf"), "bleu,none": 24.5}) == ("bleu", 24.5)
+    assert main_metric({"flag": False}) == (None, None)
+
+    def evaluate(model_id, settings):
+        return {
+            "wikitext": {"word_perplexity,none": 12.34},
+            "arc": {"acc_norm,none": 0.65},
+        }
+
+    cfg = {
+        "models": [{"name": "m|1", "model_id": "a"}],
+        "tasks": ["wikitext", "arc"],
+        "num_fewshot": 0,
+        "output": str(tmp_path / "sub" / "out.json"),
+    }
+    md = run(cfg, evaluate=evaluate, parameters=lambda _: (1_000_000, 1_000_000))
+    # Perplexity is NOT multiplied by 100; accuracy IS multiplied by 100
+    assert "| m\\|1 | 1.0M | 1.0M | 12.34 | 65.0 |" in md
+    assert "num_fewshot: 0" in md
+    assert "raw units" in md
+    # .json output path writes cached results to .results.json without clobbering output
+    assert (tmp_path / "sub" / "out.json").exists()
+    assert (tmp_path / "sub" / "out.results.json").exists()
+    assert table({"tasks": ["wikitext"], "models": [{"name": "m", "model_id": "a"}], "num_fewshot": 0, "limit": None, "apply_chat_template": False},
+                 {"m": {"parameters": 100, "active_parameters": 100, "tasks": {"wikitext": {"word_perplexity,none": 8.5}}}}).endswith("Raw scores, lm-evaluation-harness (num_fewshot: 0).\n")
+
+
+def test_incremental_task_caching(tmp_path):
+    seen_tasks = []
+
+    def evaluate(model_id, settings):
+        seen_tasks.append(list(settings["tasks"]))
+        return {t: {"acc,none": 0.5} for t in settings["tasks"]}
+
+    base = {
+        "models": [{"name": "m", "model_id": "a"}],
+        "tasks": ["t1"],
+        "output": str(tmp_path / "bench.md"),
+    }
+    run(base, evaluate=evaluate, parameters=lambda _: (1000, 1000))
+    run(base | {"tasks": ["t1", "t2"]}, evaluate=evaluate, parameters=lambda _: (1000, 1000))
+    assert seen_tasks == [["t1"], ["t2"]]
+
+
+def test_count_parameters_multimodal_and_native_moe(experts, build, tmp_path):
+    from MixtureKit.export import export_native
+    from conftest import load
+
+    # Multimodal checkpoint (Gemma3 vision + text) does not fail in count_parameters
+    mm_total, mm_active = count_parameters(experts["gemma3mm"][0])
+    assert mm_total > 0 and mm_total == mm_active
+
+    # Native exported Mixtral MoE reports active < total
+    merged = build("traditional", experts["llama"], "llamatraditional")
+    trained = tmp_path / "trained"
+    load(merged).save_pretrained(trained)
+    native = tmp_path / "mixtral"
+    export_native(str(trained), str(native))
+    nat_total, nat_active = count_parameters(str(native))
+    assert nat_active < nat_total
+
+
+def test_evaluate_passes_dict_model_args_for_comma_paths(monkeypatch):
+    import sys
+    import types
+    from MixtureKit.benchmark import DEFAULTS, _evaluate
+
+    captured = {}
+    fake_lm_eval = types.SimpleNamespace(
+        simple_evaluate=lambda **kwargs: (captured.update(kwargs) or {"results": {"t": {"acc,none": 0.5}}})
+    )
+    monkeypatch.setitem(sys.modules, "lm_eval", fake_lm_eval)
+    path_with_comma = "/tmp/models/exp,v1=test"
+    out = _evaluate(path_with_comma, DEFAULTS | {"tasks": ["t"], "device": "cpu"})
+    assert out == {"t": {"acc,none": 0.5}}
+    assert isinstance(captured["model_args"], dict)
+    assert captured["model_args"]["pretrained"] == path_with_comma

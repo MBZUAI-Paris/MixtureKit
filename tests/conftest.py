@@ -5,7 +5,6 @@ of a randomly initialized model sharing one word-level tokenizer.
 
 import os
 import tempfile
-import warnings
 from pathlib import Path
 
 import pytest
@@ -13,18 +12,17 @@ import torch
 import transformers
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
+    AutoModelForCausalLM,
     Gemma3Config,
     Gemma3ForConditionalGeneration,
     Gemma3TextConfig,
     LlamaConfig,
     PreTrainedTokenizerFast,
+    Qwen2Config,
     Qwen3Config,
 )
-from transformers import AutoModelForCausalLM
 
 from MixtureKit import build_moe
-
-warnings.filterwarnings("ignore")
 
 WORDS = "the quick brown fox jumps over lazy dog hello world what is plus answer one two three four".split()
 SPECIAL = ["<pad>", "<unk>", "<bos>", "<eos>"]
@@ -59,6 +57,8 @@ def family_config(family, vocab_size, **extra):
     )
     if family == "llama":
         return LlamaConfig(**common)
+    if family == "qwen2":
+        return Qwen2Config(**common)
     if family == "qwen3":
         return Qwen3Config(head_dim=16, **common)
     if family == "gemma3":
@@ -97,6 +97,15 @@ def experts(tmp_path_factory):
             model.save_pretrained(path)
             tokenizer.save_pretrained(path)
             paths[family].append(str(path))
+    # Tiny Qwen2 experts for Qwen2-MoE native export tests
+    qwen2_cfg = family_config("qwen2", len(tokenizer))
+    paths["qwen2"] = []
+    for idx in range(N_EXPERTS):
+        torch.manual_seed(4000 + idx)
+        path = root / f"qwen2_{idx}"
+        AutoModelForCausalLM.from_config(qwen2_cfg).save_pretrained(path)
+        tokenizer.save_pretrained(path)
+        paths["qwen2"].append(str(path))
     # Multimodal Gemma3 (vision tower + language model), merged through the language model
     text = family_config("gemma3", len(tokenizer)).to_dict()
     vision = dict(
