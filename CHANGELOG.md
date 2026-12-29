@@ -9,6 +9,43 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **True multimodal VLM MoE composition (`preserve_vision: true`)**:
+  Composing multimodal Vision-Language checkpoints (such as Gemma 3 VLM experts) with
+  `preserve_vision: true` preserves the full multimodal wrapper, vision tower, and
+  multimodal projector alongside the routed MoE language layers so checkpoints load with
+  `AutoModelForImageTextToText` + `AutoProcessor` for native image + text inference. Added
+  flagship recipe `examples/configs/vlm_gemma3_moe.yaml`.
+- **Activation-aware RegMean shared-weight merging (`shared_weights: activation`)**:
+  Merges shared 2D linear projections in FP32 using low-memory diagonal per-input-channel
+  activation energies (`E[x^2]`, O(in_features) memory) collected via forward pre-hooks over
+  `calibration_prompts` (falling back to experts' `positive_prompts` when omitted), cleanly
+  falling back to FP32 weighted averaging for norms, biases, and embeddings.
+- **Batched expert execution (`use_batched_experts: true`)**:
+  Optional vectorized batched expert dispatch for routed MoE layers that eliminates
+  per-expert Python loop overhead for faster GPU/MPS forward passes while matching
+  sequential expert dispatch numerically.
+- **OLMoE native export, explicit `--target` override & `--verify-logits` parity check**:
+  - Added native **`OlmoeForCausalLM`** (`olmoe`) export support for Llama and Qwen3
+    traditional MoEs (with automatic QK-norm adaptation) alongside `MixtralForCausalLM`,
+    `Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM`, and `GraniteMoeForCausalLM`.
+  - Added `--target` (`target=...` in `export_native` / `native_config`) to explicitly
+    select the target native MoE architecture (`mixtral`, `qwen2_moe`, `qwen3_moe`,
+    `granite_moe`, `olmoe`).
+  - Added `--verify-logits` (`verify_logits=True` in `export_native`) to run a
+    deterministic CPU forward pass through both the MixtureKit source checkpoint and the
+    exported native checkpoint (`trust_remote_code=False`) and verify numerical logit parity
+    before committing.
+- **Multi-prompt corpus routing & interactive HTML Routing Reports (`RoutingCorpus` / `trace_corpus()` / `--prompts-file`)**:
+  - Added `MixtureKit.routing.trace_corpus()` and `RoutingCorpus` (also exported from
+    top-level `MixtureKit`) for corpus-level and domain-tagged routing analysis
+    (`specialization_matrix()`, `domain_purity()`, `mean_entropy()`, `expert_share()`,
+    `dead_experts()`, `coactivation_matrix()`, `summary()`, `to_report_html()`, `to_json()`,
+    `to_csv()`).
+  - Added `mixturekit visualize MODEL --prompts-file FILE --html report.html` to generate
+    self-contained zero-dependency interactive HTML Routing Gallery reports with corpus KPIs
+    (including domain purity), Domain × Expert specialization heatmaps, and clickable
+    domain-filtered prompt tabs. Added domain-tagged prompt corpus
+    `examples/corpus_prompts.yaml` (`chat`, `code`, `math`, `multilingual`).
 - **Zero-disk streaming LoRA-to-MoE composition (`base_model` + per-expert `adapter_id`)**:
   Compose a single `base_model` checkpoint and multiple LoRA adapters directly into a
   Traditional, BTX, or BTS MoE by fusing `W_base + (lora_alpha / r) * (B @ A)` tensor by
@@ -124,9 +161,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     native `Qwen3MoeForCausalLM` export → `llama.cpp` GGUF & Ollama).
   - Added `examples/ablation_matrix.yaml` (Traditional average vs. TIES + Ridge, BTX, and
     BTS sweep) and `examples/upcycle_qwen3.yaml` (Qwen3-0.6B dense-to-MoE upcycling reference).
-  - Added flagship configs `examples/configs/lora_to_moe_qwen3.yaml`,
-    `examples/configs/qwen3_3x_coder_math_chat.yaml`, and
-    `examples/configs/qwen2_shared_expert.yaml`.
+  - Added flagship configs `examples/configs/vlm_gemma3_moe.yaml`,
+    `examples/configs/lora_to_moe_qwen3.yaml`,
+    `examples/configs/qwen3_3x_coder_math_chat.yaml`,
+    `examples/configs/qwen2_shared_expert.yaml`, and domain-tagged prompt corpus
+    `examples/corpus_prompts.yaml`.
   - Added `MixtureKit/py.typed` package marker and verified compatibility across
     `transformers` 4.52–5.27+.
 

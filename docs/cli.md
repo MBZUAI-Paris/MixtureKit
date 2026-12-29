@@ -11,11 +11,13 @@ mixturekit calibrate MODEL [--data FILE] [--method ridge|prototype] [--ridge-alp
 mixturekit train CONFIG.yaml
 mixturekit prune MODEL [--output DIR] [--drop EXPERT ...] [--prompts FILE]
                        [--threshold 0.01] [--device cuda|mps|cpu] [--dry-run] [--json]
-mixturekit visualize MODEL [--compare MODEL_B] [--text TEXT] [--html FILE] [--json FILE]
-                           [--csv FILE] [--device cuda|mps|cpu] [--port 8501]
+mixturekit visualize MODEL [--compare MODEL_B] [--text TEXT] [--prompts-file FILE]
+                           [--html FILE] [--json FILE] [--csv FILE]
+                           [--device cuda|mps|cpu] [--port 8501]
 mixturekit card MODEL [--repo-id ORG/NAME]
 mixturekit push MODEL ORG/NAME [--private]
-mixturekit export MODEL OUTPUT [--verify] [--fused-experts] [--gguf-script]
+mixturekit export MODEL OUTPUT [--target TARGET] [--verify] [--verify-logits]
+                               [--fused-experts] [--gguf-script]
 mixturekit upcycle MODEL MODEL_TYPE [--num-splits 4] [--top-k 2] [--strategy importance|contiguous]
                                     [--shared-expert] [--router-init random|uniform|none]
                                     [--dtype bfloat16|float16|float32] [--output DIR] [--json]
@@ -26,11 +28,14 @@ mixturekit benchmark CONFIG.yaml
 
 `build`
 : Merges the experts described in the YAML file (see {doc}`configuration`) — including
-  zero-disk streaming LoRA-to-MoE configs (`base_model` + per-expert `adapter_id`) and
-  `shared_weights: dare_ties` — and saves the configuration it was built from, with the
-  datatype used, as `mixturekit_config.json`. `--dry-run` validates the configuration and
-  prints estimated parameter counts, disk size, shard count, peak streaming RAM, and export
-  eligibility without downloading or loading weights. `--push-to-hub` uploads the result.
+  multimodal VLM MoE configs (`preserve_vision: true`), zero-disk streaming LoRA-to-MoE
+  configs (`base_model` + per-expert `adapter_id`), activation-aware RegMean merging
+  (`shared_weights: activation` + `calibration_prompts`), `shared_weights: dare_ties`, and
+  batched expert execution (`use_batched_experts: true`) — and saves the configuration it
+  was built from, with the datatype used, as `mixturekit_config.json`. `--dry-run` validates
+  the configuration and prints estimated parameter counts, disk size, shard count, peak
+  streaming RAM, and export eligibility without downloading or loading weights.
+  `--push-to-hub` uploads the result.
 
 `inspect`
 : Inspects a YAML build configuration (meta-device skeleton) or a merged model checkpoint
@@ -69,12 +74,19 @@ mixturekit benchmark CONFIG.yaml
 
 `visualize`
 : Opens the routing app (optionally pre-loaded with `--compare MODEL_B` for side-by-side
-  Before vs. After comparison), or with `--text`, `--html`, `--json`, or `--csv` prints the
-  share of every expert plus routing entropy, load imbalance CV, and dead-expert warnings,
-  and writes the requested view/export files (see {doc}`visualizer`). Passing
-  `--compare MODEL_B --text "..."` computes a Before-vs-After routing diff (token flip rate,
-  entropy and CV deltas, recovered dead experts) and writes a side-by-side comparison HTML.
-  Needs `mixturekit[vis]` for the app.
+  Before vs. After comparison), or runs headless CLI analysis:
+  - With `--text`, `--html`, `--json`, or `--csv`: prints the share of every expert plus
+    routing entropy, load imbalance CV, and dead-expert warnings, and writes the requested
+    view/export files (see {doc}`visualizer`).
+  - With `--prompts-file FILE` (YAML/JSON domain-tagged prompt corpus such as
+    `examples/corpus_prompts.yaml`, or a plain list/text file of prompts): traces the full
+    corpus via `trace_corpus()`, prints corpus-wide and per-domain expert shares, and writes
+    a self-contained **interactive HTML Routing Report** (`--html report.html`, plus optional
+    `--json` and `--csv`) with domain-by-expert specialization heatmaps and prompt filters.
+  - With `--compare MODEL_B --text "..."`: computes a Before-vs-After routing diff (token
+    flip rate, entropy and CV deltas, recovered dead experts) and writes a side-by-side
+    comparison HTML.
+  Needs `mixturekit[vis]` for the interactive Streamlit app.
 
 `card`
 : Writes the model card (`README.md`) of a merged model.
@@ -88,12 +100,17 @@ mixturekit benchmark CONFIG.yaml
 
 `export`
 : Writes a traditional MoE of Llama, Mistral, Qwen2, Qwen3 or Granite experts as a native
-  Mixtral, Qwen2-MoE, Qwen3-MoE or Granite-MoE model (see {doc}`export`). `--verify`
-  checks that the exported checkpoint loads natively with zero missing/unexpected keys
-  before committing the output directory. `--fused-experts` writes transformers 5.x fused
-  3D expert tensors (`*.experts.gate_up_proj` and `*.experts.down_proj`). `--gguf-script`
-  writes a router-safe `convert_to_gguf.sh` (pinning router gates to FP32) and an Ollama
-  `Modelfile` inside the exported directory.
+  Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE or **OLMoE** (`OlmoeForCausalLM`, via
+  `--target olmoe` for Llama/Qwen3) model (see {doc}`export`). `--target` explicitly selects
+  or overrides the native target architecture (`mixtral`, `qwen2_moe`, `qwen3_moe`,
+  `granite_moe`, or `olmoe`). `--verify` checks on the `meta` device that the exported
+  checkpoint loads natively with zero missing/unexpected keys before committing the output
+  directory. `--verify-logits` runs a deterministic CPU forward pass through both the
+  MixtureKit checkpoint and the exported native model (`trust_remote_code=False`) to verify
+  numerical logit parity. `--fused-experts` writes transformers 5.x fused 3D expert tensors
+  (`*.experts.gate_up_proj` and `*.experts.down_proj`). `--gguf-script` writes a router-safe
+  `convert_to_gguf.sh` (pinning router gates to FP32) and an Ollama `Modelfile` inside the
+  exported directory.
 
 `upcycle`
 : Sparse-upcycles a single dense causal LM checkpoint into a fine-grained `traditional`

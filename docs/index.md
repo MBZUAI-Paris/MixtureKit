@@ -9,15 +9,19 @@ experts for every token, and shows which expert every token uses.
 ```bash
 pip install "mixturekit[train,vis]"
 mixturekit build examples/configs/lora_to_moe_qwen3.yaml --dry-run  # preview sizes & RAM
-mixturekit build examples/configs/lora_to_moe_qwen3.yaml            # zero-disk LoRA -> MoE (or full checkpoints)
+mixturekit build examples/configs/lora_to_moe_qwen3.yaml            # zero-disk LoRA -> MoE (or VLM: vlm_gemma3_moe.yaml)
 # or upcycle a single dense model: mixturekit upcycle Qwen/Qwen3-0.6B qwen3_upcycled --num-splits 4 --top-k 2 --shared-expert
 mixturekit calibrate models_merge/qwen3_lora_moe --method ridge --output qwen3_lora_moe-cal
 # or full gradient router training: mixturekit train my_training.yaml
-mixturekit visualize models_merge/qwen3_lora_moe --compare qwen3_lora_moe-cal --text "Prove O(log n) binary search."
-mixturekit export qwen3_lora_moe-cal qwen3_lora_moe-native --verify --gguf-script
+mixturekit visualize qwen3_lora_moe-cal --prompts-file examples/corpus_prompts.yaml --html report.html
+mixturekit export qwen3_lora_moe-cal qwen3_lora_moe-native --verify --verify-logits --gguf-script
 mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve  # vLLM, SGLang, FastAPI & Ollama
 ```
 
+- **True multimodal VLM MoE composition (`preserve_vision: true`)**: compose multimodal
+  Vision-Language checkpoints (such as Gemma 3 VLM experts) while keeping the vision tower
+  and multimodal projector intact alongside MoE language layers, loading natively with
+  `AutoModelForImageTextToText` and `AutoProcessor`. See {doc}`configuration`.
 - **Zero-disk streaming LoRA-to-MoE**: compose one `base_model` and per-expert `adapter_id`
   LoRA adapters directly into an MoE by fusing `W_base + (alpha / r) * (B @ A)` tensor by
   tensor—no intermediate merged checkpoints on disk, no `peft` required, and O(single tensor)
@@ -25,30 +29,36 @@ mixturekit serve-config qwen3_lora_moe-native qwen3_lora_moe-serve  # vLLM, SGLa
 - **Three ways to compose experts + dense-to-MoE upcycling**: Branch-Train-MiX (BTX),
   Mixtral-style MoE (with optional shared expert), Branch-Train-Stitch (BTS), and
   fine-grained sparse upcycling (`mixturekit upcycle`). See {doc}`methods`.
-- **Low memory merges & flexible shared-weight strategies**: the experts are read and the merged
-  model written tensor by tensor with FP32 accumulation (`average`, `base`, `slerp`,
-  `task_arithmetic`, `ties`, `dare_ties`), plus optional zero-shot/deterministic `router_init`,
-  nucleus routing (`router_top_p`), and Switch-style capacity caps (`expert_capacity_factor`).
+- **Low memory merges & activation-aware shared-weight strategies**: experts are read and
+  the merged model written tensor by tensor with FP32 accumulation (`average`, `base`,
+  `slerp`, `task_arithmetic`, `ties`, `dare_ties`, and RegMean **`activation`** merging over
+  `calibration_prompts`), plus optional zero-shot/deterministic `router_init`, nucleus
+  routing (`router_top_p`), Switch-style capacity caps (`expert_capacity_factor`), and
+  vectorized batched expert execution (`use_batched_experts: true`).
 - **Plain transformers models**: a merged model loads with
-  `AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True)`, MixtureKit not needed,
-  tested on transformers 4.52–5.27+.
+  `AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True)` (or
+  `AutoModelForImageTextToText.from_pretrained(...)` when `preserve_vision: true`),
+  MixtureKit not needed, tested on transformers 4.52–5.27+.
 - **Fast router calibration, full training & live telemetry**: calibrate routers in seconds with
   `mixturekit calibrate` (closed-form `ridge` or `prototype` fitting) or run
   `mixturekit train` with load balancing (`alpha`), DeepSeek-V3 auxiliary-loss-free
   balancing (`router_bias_update_speed`), optional ST-MoE router z-loss
   (`router_z_loss_coef`), live `RouterHealthCallback` training telemetry, and optional LoRA on
   the experts.
-- **Routing visualizer, before-vs-after diff, pruning & automated ablations**: an app,
-  shareable HTML, JSON/CSV export, entropy/CV/dead-expert/co-activation metrics, before-vs-after
-  diffs (`--compare`, `RoutingTrace.compare()`, `compare_html()`), `mixturekit prune` to drop
-  dead or underused experts, `mixturekit ablate` for multi-variant comparison matrices, plus
+- **Routing visualizer, interactive corpus reports, diff, pruning & ablations**: an app,
+  single-prompt HTML/JSON/CSV exports, multi-prompt **interactive HTML Routing Reports**
+  (`--prompts-file`, `trace_corpus()`, `RoutingCorpus`) with domain-by-expert heatmaps,
+  entropy/CV/dead-expert/co-activation metrics, before-vs-after diffs (`--compare`,
+  `RoutingTrace.compare()`, `compare_html()`), `mixturekit prune` to drop dead or underused
+  experts, `mixturekit ablate` for multi-variant comparison matrices, plus
   `mixturekit inspect`, `doctor`, and `upgrade`.
 - **Hub ready**: `mixturekit push` uploads the model with a generated model card.
 - **Native export & serving bundles**: a traditional MoE of Llama, Mistral, Qwen2, Qwen3 or
-  Granite experts becomes a native Mixtral, Qwen2-MoE, Qwen3-MoE or Granite-MoE model
-  (`--verify`, `--fused-experts`, and `--gguf-script` supported), and `mixturekit serve-config`
-  generates ready-to-run vLLM, SGLang, FastAPI (`/v1/routing`), and Ollama / GGUF bundles.
-  See {doc}`export`.
+  Granite experts becomes a native Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE or **OLMoE**
+  (`OlmoeForCausalLM`, via `--target olmoe` for Llama/Qwen3) model (`--target`, `--verify`,
+  `--verify-logits`, `--fused-experts`, and `--gguf-script` supported), and
+  `mixturekit serve-config` generates ready-to-run vLLM, SGLang, FastAPI (`/v1/routing`), and
+  Ollama / GGUF bundles. See {doc}`export`.
 
 [Try it in Colab](https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/build_your_own_moe.ipynb):
 merge two Qwen3-0.6B models, train the routers and look at the routing in about 15 minutes on a free GPU
@@ -58,9 +68,11 @@ Ridge calibration → native `Qwen3MoeForCausalLM` → GGUF & Ollama), open the
 [Unsloth → MixtureKit → GGUF notebook](https://colab.research.google.com/github/MBZUAI-Paris/MixtureKit/blob/main/examples/unsloth_to_mixturekit_gguf.ipynb)
 or the [Hugging Face Cookbook (MixtureKit & TRL) notebook](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/huggingface_cookbook_mixturekit_trl.ipynb),
 or start from the flagship configs
+[`vlm_gemma3_moe.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/vlm_gemma3_moe.yaml),
 [`lora_to_moe_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/lora_to_moe_qwen3.yaml),
 [`qwen3_3x_coder_math_chat.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen3_3x_coder_math_chat.yaml),
 [`qwen2_shared_expert.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen2_shared_expert.yaml),
+[`corpus_prompts.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/corpus_prompts.yaml),
 [`upcycle_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/upcycle_qwen3.yaml),
 and [`ablation_matrix.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/ablation_matrix.yaml).
 

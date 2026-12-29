@@ -1,0 +1,35 @@
+# Domain-tagged prompt corpus for MixtureKit interactive HTML Routing Reports.
+#
+# Run corpus routing analysis and generate a self-contained interactive report:
+#   mixturekit visualize models_merge/qwen3_lora_moe \
+#     --prompts-file examples/corpus_prompts.yaml \
+#     --html report.html
+#
+# Optional structured exports:
+#   mixturekit visualize models_merge/qwen3_lora_moe \
+#     --prompts-file examples/corpus_prompts.yaml \
+#     --html report.html --json report.json --csv report.csv
+
+chat:
+  - "Summarize the main takeaways from a quarterly product review in three concise bullet points."
+  - "Write a friendly, professional email explaining a two-day delay on a project deliverable."
+  - "Explain how photosynthesis converts sunlight into chemical energy in plain language."
+  - "Plan a three-day cultural itinerary for a first-time visitor to Kyoto."
+
+code:
+  - "Write a Python async worker pool with bounded concurrency and graceful shutdown."
+  - "Implement a thread-safe LRU cache in TypeScript with O(1) get and put operations."
+  - "Debug a Rust borrow-checker lifetime error in a zero-copy JSON parser."
+  - "Optimize a slow PostgreSQL query using composite indexes and EXPLAIN ANALYZE."
+
+math:
+  - "Prove by induction that the sum of the first n odd integers equals n squared."
+  - "Compute the definite integral of x^2 * exp(-x) from 0 to infinity step by step."
+  - "Find all eigenvalues and eigenvectors of the 2x2 matrix [[4, 1], [2, 3]]."
+  - "Solve a constrained optimization problem using Lagrange multipliers."
+
+multilingual:
+  - "Bonjour ! Pouvez-vous résumer les avantages des modèles Mixture-of-Experts en français ?"
+  - "مرحباً! كيف يختار الموجه الخبير المناسب لكل رمز أثناء الاستدلال؟"
+  - "Hola, explica la diferencia entre el aprendizaje supervisado y el aprendizaje por refuerzo."
+  - "こんにちは！大規模言語モデルのルーティング可視化について簡単に教えてください。"

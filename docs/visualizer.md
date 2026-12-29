@@ -62,6 +62,46 @@ self-contained side-by-side comparison HTML card (`routing_diff.html`) with KPI 
 flipped-token outlines, and per-expert mean load comparison bars. You can also launch the
 interactive app with `--compare MODEL_B` to inspect diffs interactively.
 
+## Interactive HTML Routing Reports (`--prompts-file`)
+
+Evaluate routing specialization across a full multi-domain prompt suite—not just one sentence
+at a time—using `--prompts-file` with a domain-tagged YAML/JSON prompt file (such as
+[`examples/corpus_prompts.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/corpus_prompts.yaml))
+or a plain text file (one prompt per line):
+
+```bash
+mixturekit visualize models_merge/qwen3_lora_moe \
+    --prompts-file examples/corpus_prompts.yaml \
+    --html report.html --json report.json --csv report.csv
+```
+
+A domain-tagged YAML file maps each domain label to its evaluation prompts:
+
+```yaml
+chat:
+  - "Summarize the main takeaways from a quarterly product review in three concise bullet points."
+code:
+  - "Write a Python async worker pool with bounded concurrency and graceful shutdown."
+math:
+  - "Prove by induction that the sum of the first n odd integers equals n squared."
+multilingual:
+  - "Bonjour ! Pouvez-vous résumer les avantages des modèles Mixture-of-Experts en français ?"
+```
+
+`mixturekit visualize --prompts-file` traces every prompt via `trace_corpus()`, prints
+corpus-wide and per-domain expert shares (with domain purity, mean entropy, and dead-expert
+checks), and generates a self-contained zero-dependency **interactive HTML Routing Gallery
+Report** (`report.html`, via `RoutingCorpus.to_report_html()`) featuring:
+
+- **Corpus KPI overview**: total prompts, total tokens, mean normalized entropy, **domain
+  purity** (0 = uniform, 1 = pure single-expert specialization), and dead-expert count across
+  the full suite.
+- **Domain × Expert specialization heatmap**: shows mean routing weight across all tokens and
+  layers per domain (`chat`, `code`, `math`, `multilingual`) with each domain's primary expert
+  outlined.
+- **Interactive prompt gallery**: filter by domain pill and click any prompt tab to inspect
+  its color-coded per-token expert trace with hover tooltips—no running server required.
+
 ## HTML, JSON and CSV exports
 
 ```bash
@@ -76,7 +116,7 @@ exports for downstream analysis.
 ## In Python or a notebook
 
 ```python
-from MixtureKit.routing import load_model, trace_routing
+from MixtureKit.routing import load_model, trace_corpus, trace_routing
 
 model, tokenizer = load_model("models_merge/gemmax")
 trace = trace_routing(model, tokenizer, "Bonjour ! صباح الخير")
@@ -92,6 +132,24 @@ trace.coactivation_matrix()  # (experts, experts) fraction of (layer, token) pos
 trace.to_json()            # JSON with summary, per-token weights and per-layer loads
 trace.to_csv()             # RFC-4180 CSV of per-token weights and token entropy
 trace.layers               # layer -> (tokens, experts) weights
+
+# Multi-prompt corpus routing analysis & interactive HTML Routing Report
+corpus = trace_corpus(
+    model,
+    tokenizer,
+    {
+        "chat": ["Summarize this meeting in three bullet points."],
+        "code": ["Write a Python async worker pool with bounded concurrency."],
+        "math": ["Prove by induction that the sum of the first n odd integers is n^2."],
+        "multilingual": ["Bonjour ! صباح الخير"],
+    },
+)
+corpus.specialization_matrix()  # domain -> {expert_name: mean routing share}
+corpus.domain_purity()          # normalized [0, 1] domain-to-expert separation score
+corpus.summary()                # corpus KPIs, specialization_matrix, coactivation_matrix, per_prompt
+report_html = corpus.to_report_html(title="Routing Report · gemmax")
+report_json = corpus.to_json()
+report_csv = corpus.to_csv()
 
 # Before-vs-After comparison against a second checkpoint (e.g. calibrated or trained)
 model_b, tok_b = load_model("models_merge/gemmax-cal")

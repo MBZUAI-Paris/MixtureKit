@@ -18,8 +18,56 @@
 | `expert_capacity_factor` | BTX, traditional: optional Switch-style per-expert token capacity multiplier (`> 0.0`, `null` by default for unlimited capacity); caps each expert at `ceil(factor * n_tokens * top_k / num_experts)` using deterministic stable sorting, dropping overflow assignments cleanly; adjustable at runtime via `model.set_expert_capacity_factor(...)` |
 | `norm_topk_prob` | BTX, traditional: renormalize top-k probabilities (`true` for `top_k > 1`, `false` for `top_k = 1` by default) |
 | `shared_expert` | Traditional only: add an always-active shared MLP (`int` expert index, `expert_name`, `model_id`, or `"average"`), gated by a zero-initialized `shared_expert_gate` |
+| `preserve_vision` | BTX, traditional (multimodal VLM checkpoints such as Gemma 3): `false` by default (merges the text language model only); set `true` (or pass `preserve_vision=True` to `build_moe`) to keep and merge the vision tower and multimodal projector so the resulting MoE loads with `AutoModelForImageTextToText` + `AutoProcessor` for image + text inference |
+| `use_batched_experts` | BTX, traditional: execute routed experts via batched matrix operations during inference instead of a Python per-expert loop (`false` by default; `true` lowers dispatch overhead on GPU/MPS while preserving numerical parity; toggleable at runtime via `model.set_use_batched_experts(...)`) |
 | `stitch_freq` | BTS: a stitch layer every `stitch_freq` blocks (and on the last block), 5 by default |
 | `stitch_layers_index` | BTS: the blocks followed by a stitch layer, instead of `stitch_freq` |
+
+## Multimodal VLM MoE composition (`preserve_vision: true`)
+
+By default (`preserve_vision: false`), multimodal checkpoints such as Gemma 3 are merged
+through their text-only language model (`Gemma3ForCausalLM`), dropping the vision encoder.
+Set `preserve_vision: true` to compose a **true Vision-Language MoE** that retains the vision
+tower (`vision_tower.*`) and multimodal projector (`multi_modal_projector.*`) while turning
+the language backbone's feed-forward (or BTX) layers into routed experts:
+
+```yaml
+moe_method: traditional
+model_type: gemma3_vlm_moe
+preserve_vision: true
+use_batched_experts: true
+shared_weights: activation
+calibration_prompts:
+  - "Describe the key visual elements and text in a technical diagram."
+  - "Summarize the main findings of a clinical chest X-ray report."
+  - "Expliquez en français le fonctionnement d'un modèle Mixture-of-Experts."
+router_init: cheap_embed
+experts:
+  - expert_name: general
+    model_id: google/gemma-3-4b-it
+    positive_prompts: ["Describe the objects and setting in this photograph..."]
+  - expert_name: medical
+    model_id: google/medgemma-4b-it
+    positive_prompts: ["Interpret the radiographic findings in this chest X-ray..."]
+  - expert_name: french
+    model_id: Sufi2425/FrenchGemma-3-4B-Instruct
+    positive_prompts: ["Résumez cet article scientifique en trois points clés..."]
+```
+
+The merged checkpoint saves the full multimodal config, modeling wrapper, and processor files,
+so it loads directly for image + text inference without MixtureKit installed:
+
+```python
+from transformers import AutoModelForImageTextToText, AutoProcessor
+
+processor = AutoProcessor.from_pretrained("models_merge/gemma3_vlm_moe")
+model = AutoModelForImageTextToText.from_pretrained(
+    "models_merge/gemma3_vlm_moe", trust_remote_code=True
+)
+```
+
+See the full flagship recipe in
+[`examples/configs/vlm_gemma3_moe.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/vlm_gemma3_moe.yaml).
 
 ## Zero-disk streaming LoRA-to-MoE (`base_model` + `adapter_id`)
 
@@ -62,15 +110,45 @@ are merged in float32 accumulation before casting to the target dtype:
 
 | Key | Meaning |
 | --- | --- |
-| `shared_weights` | `average` (default), `base`, `slerp` (2 experts), `task_arithmetic`, `ties`, or `dare_ties` |
+| `shared_weights` | `average` (default), `base`, `slerp` (2 experts), `task_arithmetic`, `ties`, `dare_ties`, or **`activation`** (RegMean activation-aware merging) |
 | `base_expert` | Reference expert for `base` (int index, `expert_name`, or `model_id`; `0` by default) |
 | `base_model` | Base anchor model id or path for `task_arithmetic` / `ties` / `dare_ties`, and the shared base checkpoint for per-expert `adapter_id` LoRA-to-MoE composition |
+| `calibration_prompts` | Top-level list of prompt strings used by `shared_weights: activation` to collect per-input-channel activation energies (`E[x^2]`) across experts (falls back to experts' `positive_prompts` if omitted) |
+| `activation_eps` | Diagonal stabilization constant `eps` for `shared_weights: activation` (`1e-6` by default) |
+| `activation_max_length` | Maximum token length per prompt during `shared_weights: activation` energy collection (`256` by default) |
 | `expert_weights` | Top-level list of non-negative weights (mutually exclusive with per-expert `weight`) |
 | `slerp_t` | Interpolation factor in `[0, 1]` for `slerp` |
 | `ties_density` | Fraction of largest task-vector parameters kept in `(0, 1]` for `ties` and `dare_ties` (`0.5` by default) |
 | `dare_drop_rate` | Drop probability `p` in `[0, 1)` for `dare_ties`: randomly zeros `p` of task-vector parameters and rescales survivors by `1 / (1 - p)` before TIES sign-election (`0.5` is a common default) |
 | `merge_seed` | Deterministic RNG seed for stochastic DARE masking in `dare_ties` (`42` by default) |
 | `merge_scale` / `ties_scale` | Scaling factor applied to task vectors (`1.0` by default) |
+
+### Activation-aware RegMean merging (`shared_weights: activation`)
+
+Standard parameter-space averaging (`average`, `ties`, `dare_ties`) treats every input
+channel of a shared attention or projector weight matrix equally, even when specialists rely
+on different input features. With `shared_weights: activation`, MixtureKit runs low-memory
+forward pre-hooks over `calibration_prompts` to collect per-input-channel activation energies
+`E[x^2]` (`O(in_features)` memory per `nn.Linear` layer) and merges each 2D shared linear
+weight `(out_features, in_features)` in FP32 by column-wise activation weighting:
+
+```text
+w_i(c)   = (base_weight_i * (energy_i[c] + eps)) / sum_j(base_weight_j * (energy_j[c] + eps))
+W_merged = sum_i W_i * w_i[None, :]
+```
+
+where `base_weight_i` reflects `expert_weights` (uniform by default) and `eps` provides
+diagonal numerical stabilization. Non-2D shared tensors (norms, biases, embeddings) and any
+layers without complete activation stats fall back cleanly to FP32 weighted averaging.
+
+## Batched expert execution (`use_batched_experts`)
+
+Set `use_batched_experts: true` in your build config (or `build_moe` dict) — or toggle it at
+runtime via `model.set_use_batched_experts(True)` — to replace the sequential per-expert
+Python dispatch loop during inference with vectorized batched expert execution (`torch.bmm` /
+padded batched dispatch). This reduces kernel-launch and Python loop overhead on CUDA and
+Apple Silicon (MPS) as `num_experts` and batch sizes grow, while maintaining numerical parity
+with sequential dispatch.
 
 ## Router initialization (`router_init`)
 
@@ -130,6 +208,11 @@ path = build_moe(config, torch_dtype=torch.bfloat16)
 
 ## Flagship recipes
 
+- [`examples/configs/vlm_gemma3_moe.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/vlm_gemma3_moe.yaml):
+  flagship multimodal Gemma 3 4B VLM MoE (`general`, `medical`, `french`) demonstrating
+  `preserve_vision: true` (SigLIP vision tower + multimodal projector preserved for
+  `AutoModelForImageTextToText`), `shared_weights: activation` RegMean merging over
+  `calibration_prompts`, and `use_batched_experts: true`.
 - [`examples/configs/lora_to_moe_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/lora_to_moe_qwen3.yaml):
   zero-disk streaming LoRA-to-MoE recipe (`base_model` + per-expert `adapter_id`, no `peft`
   required, O(single tensor) RAM) with FP32 `dare_ties` shared merging (`dare_drop_rate`,
@@ -141,6 +224,9 @@ path = build_moe(config, torch_dtype=torch.bfloat16)
 - [`examples/configs/qwen2_shared_expert.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/configs/qwen2_shared_expert.yaml):
   3-expert Qwen 2.5 Traditional MoE with `shared_expert: 0` and DeepSeek-V3 auxiliary-loss-free
   balancing (`router_bias_update_speed: 0.001`), ready for native `Qwen2MoeForCausalLM` export.
+- [`examples/corpus_prompts.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/corpus_prompts.yaml):
+  domain-tagged prompt corpus (`chat`, `code`, `math`, `multilingual`) ready for
+  `mixturekit visualize MODEL --prompts-file examples/corpus_prompts.yaml --html report.html`.
 - [`examples/unsloth_to_mixturekit_gguf.ipynb`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/unsloth_to_mixturekit_gguf.ipynb):
   end-to-end Unsloth specialist LoRA → MixtureKit build → Ridge router calibration → routing
   diagnostics → native `Qwen3MoeForCausalLM` export → `llama.cpp` GGUF and Ollama.

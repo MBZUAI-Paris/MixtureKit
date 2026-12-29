@@ -1,18 +1,21 @@
-# Export to Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE and GGUF
+# Export to Mixtral, Qwen2-MoE, Qwen3-MoE, Granite-MoE, OLMoE and GGUF
 
 A **traditional** MoE of Llama, Mistral, Qwen2, Qwen3 or Granite experts maps directly to a
 native transformers MoE architecture. `mixturekit export` writes it as that native model
 (atomically staged before replacing the target directory):
 
-| Experts | Native model | Notes |
-| --- | --- | --- |
-| Llama, Mistral | `MixtralForCausalLM` | `w1`/`w2`/`w3` expert layout |
-| Qwen2 | `Qwen2MoeForCausalLM` | Exports `shared_expert` when enabled, or a zeroed minimal shared expert for exact parity |
-| Qwen3 | `Qwen3MoeForCausalLM` | `mlp.gate` and `mlp.experts.N.*` layout |
-| Granite | `GraniteMoeForCausalLM` | Streams stacked `input_linear` / `output_linear` per layer |
+| Experts | `--target` | Native model | Notes |
+| --- | --- | --- | --- |
+| Llama, Mistral | `mixtral` | `MixtralForCausalLM` | `w1`/`w2`/`w3` expert layout |
+| Qwen2 | `qwen2_moe` | `Qwen2MoeForCausalLM` | Exports `shared_expert` when enabled, or a zeroed minimal shared expert for exact parity |
+| Qwen3 | `qwen3_moe` | `Qwen3MoeForCausalLM` | `mlp.gate` and `mlp.experts.N.*` layout |
+| Granite | `granite_moe` | `GraniteMoeForCausalLM` | Streams stacked `input_linear` / `output_linear` per layer |
+| Llama, Qwen3 | `olmoe` | `OlmoeForCausalLM` | Explicit OLMoE target (`--target olmoe`); `mlp.gate` + `mlp.experts.N.*` with automatic QK-norm adaptation |
 
 ```bash
-mixturekit export models_merge/llama3moe llama3moe-mixtral --verify --gguf-script
+mixturekit export models_merge/llama3moe llama3moe-mixtral --verify --verify-logits --gguf-script
+# Explicitly export Llama or Qwen3 experts to native OLMoE:
+mixturekit export models_merge/qwen3moe qwen3moe-olmoe --target olmoe --verify --verify-logits
 # For transformers 5.x native fused 3D expert tensors:
 mixturekit export models_merge/llama3moe llama3moe-mixtral-fused --verify --fused-experts
 ```
@@ -23,15 +26,27 @@ from MixtureKit.export import export_native, gguf_quantization_plan
 export_native(
     "models_merge/llama3moe",
     "llama3moe-mixtral",
-    verify=True,
+    target=None,              # optional override: "mixtral", "qwen2_moe", "qwen3_moe", "granite_moe", "olmoe"
+    verify=True,              # meta-device key & shape verification under trust_remote_code=False
+    verify_logits=True,       # forward-pass numerical logit parity check against the source MoE
     fused_experts=False,      # True writes transformers 5.x fused 3D expert tensors
     write_gguf_script=True,   # writes router-safe convert_to_gguf.sh and Ollama Modelfile
 )
 ```
 
+With `--target` (`target=...`), you can override the auto-detected target architecture when
+multiple native formats are compatible (for example, exporting a compatible traditional MoE to
+`--target olmoe` for `OlmoeForCausalLM` or `--target mixtral` for `MixtralForCausalLM`).
+
 With `--verify` (`verify=True`), MixtureKit loads the staged export via native transformers
 (`trust_remote_code=False`) on the `meta` device and confirms zero missing or unexpected keys
 before committing to the output directory.
+
+With `--verify-logits` (`verify_logits=True`), MixtureKit loads both the source MixtureKit
+checkpoint (`trust_remote_code=True`) and the staged native checkpoint
+(`trust_remote_code=False`) on CPU, runs a deterministic forward pass, and verifies numerical
+logit parity (`max_abs_diff <= 1e-4` in FP32, `<= 1e-2` in lower precision) before atomically
+committing the output directory.
 
 With `--fused-experts` (`fused_experts=True`), MixtureKit stream-stacks expert weights per
 layer into transformers 5.x native fused 3D tensors (`*.experts.gate_up_proj` of shape
@@ -87,14 +102,18 @@ The weights are written tensor by tensor, like a merge.
 ## Limitations
 
 - BTX models (one router per projection) and BTS models (every expert runs) have no native
-  equivalent and cannot be exported; neither can experts of other families (e.g. Gemma 3).
+  equivalent and cannot be exported; neither can experts of unsupported families (e.g.
+  Gemma 3) or multimodal `preserve_vision: true` VLM wrappers (which carry a vision tower and
+  multimodal projector).
 - `shared_expert` is only supported when exporting to `Qwen2MoeForCausalLM`.
 - Llama experts with biases in their projections, and Qwen3 experts with
   `use_sliding_window` / `sliding_attention`, are refused.
 - Top-1 routing (`num_experts_per_tok: 1`, `norm_topk_prob: false`) preserves Switch Transformer
-  probabilities in MixtureKit, Qwen2-MoE and Qwen3-MoE, while Mixtral and Granite-MoE always
-  renormalize top-k weights (`export_native` emits a warning when exporting top-1 to Mixtral or
-  Granite-MoE).
+  probabilities in MixtureKit, Qwen2-MoE, Qwen3-MoE and OLMoE, while Mixtral and Granite-MoE
+  always renormalize top-k weights (`export_native` emits a warning when exporting top-1 to
+  Mixtral or Granite-MoE).
+- `OlmoeForCausalLM` (`--target olmoe`) requires a transformers version that includes
+  `OlmoeConfig` / `OlmoeForCausalLM`.
 - llama.cpp itself ignores Mistral's sliding window and only supports SiLU Llama
   projections, as for the dense models; Qwen3 experts with `attention_bias` export for
   transformers but do not load in llama.cpp.

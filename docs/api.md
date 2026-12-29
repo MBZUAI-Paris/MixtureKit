@@ -12,6 +12,12 @@
 .. autofunction:: MixtureKit.upcycle.upcycle_dense_to_moe
 ```
 
+`build_moe` supports multimodal VLM composition (`preserve_vision: true` to preserve vision
+towers and multimodal projectors for `AutoModelForImageTextToText`), activation-aware RegMean
+shared merging (`shared_weights: "activation"` with `calibration_prompts`), and vectorized
+batched expert dispatch (`use_batched_experts: true`). See {doc}`configuration` for the full
+schema and flagship recipes.
+
 ## Inspection and diagnostics
 
 ```{eval-rst}
@@ -23,14 +29,18 @@
 
 ```{eval-rst}
 .. automodule:: MixtureKit.routing
-   :members: load_model, trace_routing, RoutingTrace, expert_names, available_devices, default_device
+   :members: load_model, trace_routing, RoutingTrace, trace_corpus, RoutingCorpus, expert_names, available_devices, default_device
 ```
 
 Key `RoutingTrace` diagnostics and comparison methods include `RoutingTrace.compare()` (token
 flip rate, entropy and load-imbalance CV deltas, and recovered dead experts between two traces),
 `RoutingTrace.compare_html()` (self-contained side-by-side HTML diff card), and
 `RoutingTrace.coactivation_matrix()` (symmetric `(E, E)` expert pair co-activation rates, also
-included in `RoutingTrace.summary()`). See {doc}`visualizer` for usage examples.
+included in `RoutingTrace.summary()`). `trace_corpus()` returns a `RoutingCorpus` with
+`specialization_matrix()`, `domain_purity()`, `mean_entropy()`, `expert_share()`,
+`dead_experts()`, `coactivation_matrix()`, `summary()`, `to_report_html()`, `to_json()`, and
+`to_csv()`. See {doc}`visualizer` for single-prompt, corpus report, and comparison usage
+examples.
 
 ## Model cards and the Hub
 
@@ -44,7 +54,16 @@ included in `RoutingTrace.summary()`). See {doc}`visualizer` for usage examples.
 ```{eval-rst}
 .. automodule:: MixtureKit.export
    :members: export_native, native_config, gguf_quantization_plan
+```
 
+`export_native` and `native_config` support native targets `MixtralForCausalLM` (`mixtral`),
+`Qwen2MoeForCausalLM` (`qwen2_moe`), `Qwen3MoeForCausalLM` (`qwen3_moe`),
+`GraniteMoeForCausalLM` (`granite_moe`), and `OlmoeForCausalLM` (`olmoe`). Pass `target=...`
+to override target auto-detection, `verify=True` for `meta`-device key/shape validation, and
+`verify_logits=True` for end-to-end forward-pass numerical logit equivalence verification.
+See {doc}`export`.
+
+```{eval-rst}
 .. automodule:: MixtureKit.serve
 
 .. py:function:: MixtureKit.serve.generate_serving_bundle(model_dir: str, output_dir: str, *, quant: str = 'Q4_K_M', port: int = 8000, tensor_parallel_size: int = 1) -> dict
