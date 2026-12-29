@@ -28,6 +28,7 @@ __all__ = [
     "RouterHealthCallback",
     "RoutingCorpus",
     "trace_corpus",
+    "create_studio_app",
 ]
 
 _LAZY_EXPORTS = {
@@ -53,6 +54,7 @@ _LAZY_EXPORTS = {
     "RouterHealthCallback": (".training", "RouterHealthCallback"),
     "RoutingCorpus": (".routing", "RoutingCorpus"),
     "trace_corpus": (".routing", "trace_corpus"),
+    "create_studio_app": (".studio_api", "create_app"),
 }
 
 

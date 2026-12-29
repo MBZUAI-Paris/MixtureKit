@@ -13,7 +13,8 @@ The `mixturekit` command.
     mixturekit steer MODEL --pos FILE --neg FILE [--top-n 5] [--device DEV] [--json]
     mixturekit compress MODEL OUTPUT [--rank 16] [--base-strategy mean|expert_0] [--json]
     mixturekit expand MODEL OUTPUT [--add-experts 1] [--source EXPERT ...] [--prompts FILE] [--noise-std 1e-4] [--seed 42] [--device DEV] [--json]
-    mixturekit visualize MODEL [--compare OTHER] [--text "..." | --prompts-file FILE] [--html routing.html --json out.json --csv out.csv]
+    mixturekit studio [MODEL] [--compare MODEL_B] [--device DEV] [--host 127.0.0.1] [--port 7860] [--lock-model]
+    mixturekit visualize MODEL [--compare OTHER] [--backend auto|studio|streamlit] [--text "..." | --prompts-file FILE] [--html routing.html --json out.json --csv out.csv]
     mixturekit card MODEL [--repo-id ORG/NAME]
     mixturekit push MODEL ORG/NAME [--private]
     mixturekit export MODEL OUTPUT [--target TARGET] [--verify] [--verify-logits] [--fused-experts] [--gguf-script]
@@ -423,6 +424,75 @@ def _format_corpus_csv(corpus: Any) -> str:
     return buf.getvalue()
 
 
+def _studio_dist_index() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "_studio_dist", "index.html")
+
+
+def _studio_missing_deps() -> List[str]:
+    return [pkg for pkg in ("fastapi", "uvicorn") if importlib.util.find_spec(pkg) is None]
+
+
+def _studio_available() -> bool:
+    return not _studio_missing_deps() and os.path.isfile(_studio_dist_index())
+
+
+def _launch_studio(
+    *,
+    model: Optional[str] = None,
+    compare_model: Optional[str] = None,
+    device: Optional[str] = None,
+    host: str = "127.0.0.1",
+    port: int = 7860,
+    lock_model: Optional[bool] = None,
+) -> int:
+    missing = _studio_missing_deps()
+    if missing:
+        sys.exit(
+            f'MixtureKit Studio needs {", ".join(missing)}: install the vis extra, '
+            'pip install "mixturekit[vis]"'
+        )
+    try:
+        from .studio_api import run_studio
+    except ImportError as error:
+        sys.exit(
+            f'MixtureKit Studio could not be loaded ({error}): install the vis extra, '
+            'pip install "mixturekit[vis]"'
+        )
+
+    params = py_inspect.signature(run_studio).parameters
+    kwargs: Dict[str, Any] = {}
+    for candidates, default_name, value in (
+        (("default_model", "model", "model_id"), "default_model", model),
+        (("compare_model", "compare", "model_b"), "compare_model", compare_model),
+        (("device",), "device", device),
+        (("host",), "host", host),
+        (("port",), "port", port),
+        (("lock_model", "locked"), "lock_model", lock_model),
+    ):
+        key = _pick_param(params, candidates, default_name)
+        if key is not None:
+            kwargs[key] = value
+
+    try:
+        result = run_studio(**kwargs)
+    except KeyboardInterrupt:
+        return 0
+    except (ValueError, FileNotFoundError, OSError) as error:
+        sys.exit(str(error))
+    return int(result) if isinstance(result, int) else 0
+
+
+def _studio(args: argparse.Namespace) -> int:
+    return _launch_studio(
+        model=args.model,
+        compare_model=args.compare,
+        device=args.device,
+        host=args.host,
+        port=args.port,
+        lock_model=True if args.lock_model else None,
+    )
+
+
 def _visualize(args: argparse.Namespace) -> int:
     prompts_file = getattr(args, "prompts_file", None)
     cli_mode = any(
@@ -431,6 +501,20 @@ def _visualize(args: argparse.Namespace) -> int:
     )
     compare_model = getattr(args, "compare", None)
     if not cli_mode:
+        backend = getattr(args, "backend", "auto") or "auto"
+        use_studio = backend == "studio" or (backend == "auto" and _studio_available())
+        if use_studio:
+            studio_port = args.port if args.port is not None else 7860
+            return _launch_studio(
+                model=args.model,
+                compare_model=compare_model,
+                device=args.device,
+                host="127.0.0.1",
+                port=studio_port,
+                lock_model=None,
+            )
+
+        streamlit_port = args.port if args.port is not None else 8501
         missing = [pkg for pkg in ("streamlit", "pandas") if importlib.util.find_spec(pkg) is None]
         if missing:
             sys.exit(
@@ -438,7 +522,7 @@ def _visualize(args: argparse.Namespace) -> int:
                 'pip install "mixturekit[vis]"'
             )
         app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "visualizer_app.py")
-        command = [sys.executable, "-m", "streamlit", "run", app, "--server.port", str(args.port), "--"]
+        command = [sys.executable, "-m", "streamlit", "run", app, "--server.port", str(streamlit_port), "--"]
         command += [args.model] + (["--device", args.device] if args.device else [])
         call_kwargs: Dict[str, Any] = {}
         if compare_model:
@@ -2271,6 +2355,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     expand.set_defaults(handler=_expand)
 
+    studio = commands.add_parser(
+        "studio",
+        help="launch MixtureKit Studio (React + FastAPI interactive MoE routing workbench)",
+    )
+    studio.add_argument(
+        "model",
+        nargs="?",
+        default=None,
+        help="optional local directory or Hub id of a merged model to pre-load",
+    )
+    studio.add_argument(
+        "--compare",
+        metavar="MODEL_B",
+        help="optional second model (local directory or Hub id) for Before-vs-After routing diff",
+    )
+    studio.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
+    studio.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="host interface to bind (default: 127.0.0.1)",
+    )
+    studio.add_argument(
+        "--port",
+        type=int,
+        default=7860,
+        help="port of MixtureKit Studio (default: 7860)",
+    )
+    studio.add_argument(
+        "--lock-model",
+        action="store_true",
+        help="lock the pre-loaded model so visitors cannot load arbitrary checkpoints",
+    )
+    studio.set_defaults(handler=_studio)
+
     visualize = commands.add_parser(
         "visualize", help="see which experts every token is routed to"
     )
@@ -2279,6 +2397,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--compare",
         metavar="OTHER_MODEL",
         help="optional second model (local directory or Hub id) for Before-vs-After routing diff",
+    )
+    visualize.add_argument(
+        "--backend",
+        choices=("auto", "studio", "streamlit"),
+        default="auto",
+        help="interactive UI backend when launching the app: auto (Studio if available, else Streamlit), studio, or streamlit (default: auto)",
     )
     visualize.add_argument("--text", help="route this text and write an HTML view instead of opening the app")
     visualize.add_argument(
@@ -2299,7 +2423,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="write the routing trace (or domain x expert matrix) as CSV to this path",
     )
     visualize.add_argument("--device", help="cuda, mps or cpu (default: the first available)")
-    visualize.add_argument("--port", type=int, default=8501, help="port of the app (default: 8501)")
+    visualize.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="port of the app (default: 7860 for Studio, 8501 for Streamlit)",
+    )
     visualize.set_defaults(handler=_visualize)
 
     card = commands.add_parser("card", help="write the model card (README.md) of a merged model")

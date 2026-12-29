@@ -63,10 +63,17 @@ train = [
 bench = [
   "lm_eval>=0.4.8",
 ]
-# The routing visualizer app (mixturekit visualize MODEL)
+# MixtureKit Studio (mixturekit studio [MODEL])
+studio = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+]
+# The routing visualizer apps: MixtureKit Studio + Streamlit fallback (mixturekit visualize MODEL)
 vis = [
+  "fastapi>=0.115",
   "pandas",
   "streamlit>=1.49",
+  "uvicorn>=0.30",
 ]
 test = [
   "accelerate>=1.1.0",
@@ -99,6 +106,7 @@ Changelog = "https://github.com/MBZUAI-Paris/MixtureKit/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["MixtureKit"]
+artifacts = ["MixtureKit/_studio_dist/**"]
 
 [tool.hatch.version]
 source = "vcs"
