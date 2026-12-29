@@ -15,7 +15,12 @@ mixturekit visualize MODEL [--text TEXT] [--html FILE] [--json FILE] [--csv FILE
                            [--device cuda|mps|cpu] [--port 8501]
 mixturekit card MODEL [--repo-id ORG/NAME]
 mixturekit push MODEL ORG/NAME [--private]
-mixturekit export MODEL OUTPUT [--verify]
+mixturekit export MODEL OUTPUT [--verify] [--fused-experts] [--gguf-script]
+mixturekit upcycle MODEL MODEL_TYPE [--num-splits 4] [--top-k 2] [--strategy importance|contiguous]
+                                    [--shared-expert] [--router-init random|uniform|none]
+                                    [--dtype bfloat16|float16|float32] [--output DIR] [--json]
+mixturekit ablate CONFIG.yaml [--output DIR] [--device cuda|mps|cpu] [--json]
+mixturekit serve-config MODEL OUTPUT [--quant Q4_K_M] [--port 8000] [--tp 1] [--json]
 mixturekit benchmark CONFIG.yaml
 ```
 
@@ -81,7 +86,35 @@ mixturekit benchmark CONFIG.yaml
 : Writes a traditional MoE of Llama, Mistral, Qwen2, Qwen3 or Granite experts as a native
   Mixtral, Qwen2-MoE, Qwen3-MoE or Granite-MoE model (see {doc}`export`). `--verify`
   checks that the exported checkpoint loads natively with zero missing/unexpected keys
-  before committing the output directory.
+  before committing the output directory. `--fused-experts` writes transformers 5.x fused
+  3D expert tensors (`*.experts.gate_up_proj` and `*.experts.down_proj`). `--gguf-script`
+  writes a router-safe `convert_to_gguf.sh` (pinning router gates to FP32) and an Ollama
+  `Modelfile` inside the exported directory.
+
+`upcycle`
+: Sparse-upcycles a single dense causal LM checkpoint into a fine-grained `traditional`
+  MoE by partitioning each MLP's intermediate neurons into `--num-splits` routed experts
+  (default `4`, `--top-k 2`), using `importance` (FP32 L2-norm scoring + snake
+  interleaving) or `contiguous` splitting. Pass `--shared-expert` to retain an
+  always-active shared expert alongside the routed experts, `--router-init` (`random`,
+  `uniform`, or `none`), `--dtype`, `--output`, and `--json` (see
+  `examples/upcycle_qwen3.yaml`).
+
+`ablate`
+: Runs an automated multi-variant MoE ablation sweep from a YAML or JSON config (see
+  `examples/ablation_matrix.yaml`), building and optionally calibrating each variant
+  (Traditional, BTX, BTS), profiling routing health and forward latency, and writing
+  `ablation.md`, `ablation.csv`, and `ablation.json` to `--output`. Pass `--device` and
+  `--json` as needed.
+
+`serve-config`
+: Inspects a MixtureKit or native exported MoE checkpoint and generates a ready-to-run
+  serving bundle in `OUTPUT`: `serve_vllm.sh`, `serve_sglang.sh`, OpenAI-compatible
+  `serve_fastapi.py` (with `/v1/chat/completions`, `/v1/routing`, and `/health` working
+  for Traditional, BTX, and BTS), router-safe `convert_gguf.sh` + Ollama `Modelfile`
+  (for native or export-eligible traditional MoEs), and `README.md`. Configure GGUF
+  quantization (`--quant`, default `Q4_K_M`), HTTP port (`--port`, default `8000`),
+  tensor parallel size (`--tp`, default `1`), and `--json`.
 
 `benchmark`
 : Scores merged models and their experts with lm-evaluation-harness (see {doc}`benchmark`).

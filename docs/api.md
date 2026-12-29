@@ -1,11 +1,15 @@
 # API
 
-## Building
+## Building and upcycling
 
 ```{eval-rst}
 .. autofunction:: MixtureKit.build_moe
 
 .. autofunction:: MixtureKit.upgrade_checkpoint
+
+.. py:module:: MixtureKit.upcycle
+
+.. autofunction:: MixtureKit.upcycle.upcycle_dense_to_moe
 ```
 
 ## Inspection and diagnostics
@@ -29,16 +33,39 @@
    :members: model_card, write_model_card, push_to_hub
 ```
 
-## Export
+## Export and serving
 
 ```{eval-rst}
 .. automodule:: MixtureKit.export
-   :members: export_native, native_config
+   :members: export_native, native_config, gguf_quantization_plan
+
+.. automodule:: MixtureKit.serve
+
+.. py:function:: MixtureKit.serve.generate_serving_bundle(model_dir: str, output_dir: str, *, quant: str = 'Q4_K_M', port: int = 8000, tensor_parallel_size: int = 1) -> dict
+
+   Generate a ready-to-run production serving directory tailored to ``model_dir``.
+
+   Inspects ``config.json`` (``moe_method``, ``architectures``, ``base_model_class``,
+   ``num_experts``, ``num_experts_per_tok``) and writes ``README.md``,
+   ``serve_vllm.sh``, ``serve_sglang.sh``, OpenAI-compatible ``serve_fastapi.py``
+   (with ``/v1/chat/completions``, ``/v1/routing``, and ``/health`` across Traditional,
+   BTX, and BTS), plus router-safe ``convert_gguf.sh`` and an Ollama ``Modelfile``
+   for native-exported or export-eligible traditional MoEs.
+
+   :param model_dir: Local directory of the MixtureKit or native exported MoE model.
+   :param output_dir: Destination directory for the generated serving bundle.
+   :param quant: Target ``llama.cpp`` GGUF quantization type (default ``"Q4_K_M"``).
+   :param port: HTTP serving port for vLLM, SGLang, and FastAPI (default ``8000``).
+   :param tensor_parallel_size: Tensor parallel degree for vLLM / SGLang (default ``1``).
+   :returns: Dictionary with ``output_dir``, ``model_kind``, ``export_target``, and ``files_written``.
 ```
 
-## Benchmarks
+## Ablations and benchmarks
 
 ```{eval-rst}
+.. automodule:: MixtureKit.ablation
+   :members: run_ablation, default_variants, format_ablation_markdown
+
 .. automodule:: MixtureKit.benchmark
    :members: run, count_parameters, main_metric
 ```
@@ -47,7 +74,7 @@
 
 ```{eval-rst}
 .. automodule:: MixtureKit.training
-   :members: moe_loss_function, load_balancing_weight, mark_trained
+   :members: moe_loss_function, load_balancing_weight, configure_router_balancing, mark_trained
 ```
 
 ## Router calibration

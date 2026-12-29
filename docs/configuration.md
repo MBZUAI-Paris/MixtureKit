@@ -14,6 +14,8 @@
 | `alpha` | BTX, traditional: the weight of the load balancing loss, `0` (the default) to disable it; `0.01` is a common choice (requires `num_experts_per_tok < num_experts` for non-zero gradient) |
 | `router_bias_update_speed` | BTX, traditional: DeepSeek-V3 auxiliary-loss-free load balancing update step size (`0.0` by default to disable; e.g. `0.001` dynamically nudges per-expert routing biases during training so you can set `alpha: 0.0` without load-balancing gradient interference) |
 | `router_z_loss_coef` | BTX, traditional: optional ST-MoE router z-loss weight (`0.0` by default; e.g. `0.001`) |
+| `router_top_p` | BTX, traditional: optional nucleus (top-p) dynamic routing threshold in `(0.0, 1.0]` (`null` by default to use fixed top-k); keeps the smallest prefix of top-k experts whose cumulative probability reaches `router_top_p` (always at least 1 expert per token); adjustable at runtime via `model.set_router_top_p(...)` |
+| `expert_capacity_factor` | BTX, traditional: optional Switch-style per-expert token capacity multiplier (`> 0.0`, `null` by default for unlimited capacity); caps each expert at `ceil(factor * n_tokens * top_k / num_experts)` using deterministic stable sorting, dropping overflow assignments cleanly; adjustable at runtime via `model.set_expert_capacity_factor(...)` |
 | `norm_topk_prob` | BTX, traditional: renormalize top-k probabilities (`true` for `top_k > 1`, `false` for `top_k = 1` by default) |
 | `shared_expert` | Traditional only: add an always-active shared MLP (`int` expert index, `expert_name`, `model_id`, or `"average"`), gated by a zero-initialized `shared_expert_gate` |
 | `stitch_freq` | BTS: a stitch layer every `stitch_freq` blocks (and on the last block), 5 by default |
@@ -102,3 +104,13 @@ path = build_moe(config, torch_dtype=torch.bfloat16)
 - [`examples/unsloth_to_mixturekit_gguf.ipynb`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/unsloth_to_mixturekit_gguf.ipynb):
   end-to-end Unsloth specialist LoRA → MixtureKit build → Ridge router calibration → routing
   diagnostics → native `Qwen3MoeForCausalLM` export → `llama.cpp` GGUF and Ollama.
+- [`examples/huggingface_cookbook_mixturekit_trl.ipynb`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/huggingface_cookbook_mixturekit_trl.ipynb):
+  Hugging Face Cookbook walkthrough covering `--dry-run`, `build_moe` (TIES + `cheap_embed`),
+  Ridge calibration, TRL `SFTTrainer` + `moe_loss_function` + DeepSeek-V3 balancing,
+  `trace_routing` audit, `prune_experts`, verified native export (`--gguf-script`), and
+  `generate_serving_bundle`.
+- [`examples/upcycle_qwen3.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/upcycle_qwen3.yaml):
+  dense-to-MoE fine-grained upcycling reference (`mixturekit upcycle Qwen/Qwen3-0.6B qwen3_upcycled --num-splits 4 --top-k 2 --shared-expert`).
+- [`examples/ablation_matrix.yaml`](https://github.com/MBZUAI-Paris/MixtureKit/blob/main/examples/ablation_matrix.yaml):
+  multi-variant ablation matrix for `mixturekit ablate` comparing Traditional (average vs.
+  TIES + Ridge calibration), BTX, and BTS on the same parent specialists.

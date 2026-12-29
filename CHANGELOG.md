@@ -9,6 +9,34 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Dense-to-MoE fine-grained sparse upcycling (`mixturekit upcycle` / `MixtureKit.upcycle`)**:
+  `upcycle_dense_to_moe` splits a single dense causal LM's MLP intermediate neurons into
+  fine-grained routed experts (DeepSeekMoE / Qwen3-MoE style) with `importance` (FP32 L2-norm
+  scoring + snake interleaving) or `contiguous` partitioning, optional always-active
+  `shared_expert_splits` (`--shared-expert`), and tensor-by-tensor streaming.
+- **Automated multi-variant ablation harness (`mixturekit ablate` / `MixtureKit.ablation`)**:
+  `run_ablation` builds, optionally calibrates (`ridge` / `prototype`), inspects parameter
+  activity, and profiles routing health (entropy, CV, dead experts) and forward latency
+  across Traditional, BTX, and BTS variants from a single YAML/dict specification, emitting
+  `ablation.md`, `ablation.csv`, and `ablation.json`.
+- **Production serving bundle generator (`mixturekit serve-config` / `MixtureKit.serve`)**:
+  `generate_serving_bundle` inspects any MixtureKit or native exported MoE checkpoint and
+  writes tailored `serve_vllm.sh`, `serve_sglang.sh`, OpenAI-compatible `serve_fastapi.py`
+  (with live `/v1/routing` telemetry across Traditional, BTX, and BTS), router-safe
+  `convert_gguf.sh`, Ollama `Modelfile`, and `README.md`.
+- **Fused 3D expert export & router-safe GGUF scripts (`mixturekit export --fused-experts --gguf-script`)**:
+  - `export_native(..., fused_experts=True)` stream-stacks expert weights per layer into
+    transformers 5.x native fused 3D tensors (`*.experts.gate_up_proj`, `*.experts.down_proj`),
+    verified end-to-end by `--verify`.
+  - `export_native(..., write_gguf_script=True)` and `gguf_quantization_plan(...)` emit
+    router-safe `llama.cpp` conversion/quantization scripts pinning router gates to FP32
+    (`--tensor-type ffn_gate_inp=f32`) plus Ollama `Modelfile` and MLX conversion commands.
+- **Dynamic nucleus routing (`router_top_p`) & capacity-factor dropping (`expert_capacity_factor`)**:
+  BTX and Traditional routers now support dynamic top-p probability mass selection
+  (`router_top_p` in `(0.0, 1.0]`, keeping at least 1 expert per token) and Switch-style
+  per-expert token capacity caps (`expert_capacity_factor > 0.0` with deterministic stable
+  sorting), configurable in build YAML or at runtime via `model.set_router_top_p(...)` and
+  `model.set_expert_capacity_factor(...)`.
 - **Fast router calibration (`mixturekit calibrate` / `MixtureKit.calibrate`)**:
   Closed-form, gradient-free router calibration (`ridge` and `prototype` solvers on
   per-expert calibration prompts or build-config `positive_prompts`) to specialize routers
@@ -61,13 +89,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the CLI, Python API, and Streamlit visualizer app.
   - Added `--json` and `--csv` export flags to `mixturekit visualize` (`trace.to_json()` /
     `trace.to_csv()`).
-- **Practitioner recipes, end-to-end notebook & PEP 561 typing**:
+- **Practitioner recipes, cookbook notebooks & PEP 561 typing**:
+  - Added `examples/huggingface_cookbook_mixturekit_trl.ipynb` (*Compose, Calibrate, Train,
+    Inspect, and Deploy a Mixture-of-Experts with MixtureKit & TRL* — dry-run → TIES +
+    `cheap_embed` build → Ridge calibration → TRL `SFTTrainer` + `moe_loss_function` +
+    DeepSeek-V3 balancing → routing audit → `prune_experts` → verified native export with
+    GGUF script → `generate_serving_bundle`).
   - Added `examples/unsloth_to_mixturekit_gguf.ipynb` (Unsloth specialist LoRA fine-tuning →
     MixtureKit TIES + `cheap_embed` MoE → Ridge calibration → routing diagnostics →
     native `Qwen3MoeForCausalLM` export → `llama.cpp` GGUF & Ollama).
+  - Added `examples/ablation_matrix.yaml` (Traditional average vs. TIES + Ridge, BTX, and
+    BTS sweep) and `examples/upcycle_qwen3.yaml` (Qwen3-0.6B dense-to-MoE upcycling reference).
   - Added flagship configs `examples/configs/qwen3_3x_coder_math_chat.yaml` and
     `examples/configs/qwen2_shared_expert.yaml`.
-  - Added `MixtureKit/py.typed` package marker.
+  - Added `MixtureKit/py.typed` package marker and verified compatibility across
+    `transformers` 4.52–5.27+.
 
 ### Changed
 
